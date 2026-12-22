@@ -671,6 +671,40 @@ int main()
         CHECK(idle.rangesInFlight(0,1,&ranges)==kIOReturnNotReady && ranges==0);
         ++historyCases;
     }
+    /* Compositor-priority scheduling & non-compositor global in-flight cap: range 0 (WindowServer)
+     * bypasses the cap while non-compositor ranges (>= 1) receive NativeAdrenoSubmitRetry with the
+     * oldest active non-compositor fence until a slot retires. */
+    {
+        Path p;
+        CHECK(exposed(p)==kIOReturnSuccess);
+        p.submit.setAppInflightCap(2);
+        CHECK(p.submit.appInflightCap()==2);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,256};
+        uint32_t f1=0,f2=0,f3=0,fws=0,retry=0;
+        CHECK(p.submit.submit(&buffer,1,1*8,&f1,&retry,10)==kIOReturnSuccess && f1==1);
+        CHECK(p.submit.submit(&buffer,1,2*8,&f2,&retry,11)==kIOReturnSuccess && f2==2);
+        /* 3rd non-compositor submission hits cap=2 and returns Retry pointing at oldest app fence (f1). */
+        retry=0;
+        CHECK(p.submit.submit(&buffer,1,3*8,&f3,&retry,12)==NativeAdrenoSubmitRetry && retry==f1);
+        /* WindowServer (range 0) bypasses the non-compositor cap and submits immediately. */
+        CHECK(p.submit.submit(&buffer,1,0,&fws,&retry,1,NativeAdrenoRingSourceRender)==kIOReturnSuccess && fws==3);
+        /* Same non-compositor range submitting again while capped also returns Retry (never premature Busy). */
+        retry=0;
+        CHECK(p.submit.submit(&buffer,1,1*8,&f3,&retry,10)==NativeAdrenoSubmitRetry && retry==f1);
+        /* Completing f1 retires the oldest app job and unblocks the next non-compositor submission. */
+        complete(f1,cp.regs[0x0807]);
+        CHECK(p.submit.submit(&buffer,1,3*8,&f3,&retry,12)==kIOReturnSuccess && f3==4);
+        /* Next non-compositor submission now retries on f2 (new oldest active app fence). */
+        retry=0;
+        CHECK(p.submit.submit(&buffer,1,4*8,&fws,&retry,13)==NativeAdrenoSubmitRetry && retry==f2);
+        /* Setting cap=0 disables pacing immediately. */
+        p.submit.setAppInflightCap(0);
+        CHECK(p.submit.submit(&buffer,1,4*8,&fws,&retry,13)==kIOReturnSuccess && fws==5);
+        complete(fws,cp.regs[0x0807]);
+        CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==0);
+        CHECK(p.submit.detach()==kIOReturnSuccess);
+        ++cases;
+    }
     std::printf("PASS: %u fence history cases (the client range of each issued fence for the page-fault attribution: in-flight "
         "intervals, empty, past the issued fence, a kernel fence unknown, kept after retirement, forgotten after 64 and by a new "
         "attachment, more than 64 refused) and the stamp source passed through\n",historyCases);

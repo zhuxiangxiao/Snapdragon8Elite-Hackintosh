@@ -44,8 +44,11 @@ constexpr uint32_t key4(char a, char b, char c, char d)
   return uint32_t(uint8_t(a)) << 24 | uint32_t(uint8_t(b)) << 16 | uint32_t(uint8_t(c)) << 8 | uint32_t(uint8_t(d));
 }
 constexpr uint32_t kKeyMSHP = key4('M', 'S', 'H', 'P');   // High Power Mode supported (byte, 1)
+constexpr uint32_t kKeyCHLS = key4('C', 'H', 'L', 'S');   // Charge Limit State (ui16, 2-byte big-endian: 0x0050 = 80%, 0x0000 = off)
 constexpr uint32_t kTypeUi8 = key4('u', 'i', '8', ' ');
+constexpr uint32_t kTypeUi16 = key4('u', 'i', '1', '6');
 constexpr uint8_t kAttrRead = 0x80;                          // readable; no 0x04 (byte order) bit: a single byte either way
+constexpr uint8_t kAttrReadWrite = 0xc0;                     // readable + writable ('CHLS')
 
 // The four characters of a key for a log line ('?' for anything not printable).
 inline void keyText(uint32_t key, char out[5])
@@ -67,8 +70,19 @@ inline void putU32(uint8_t *p, uint32_t v)
 }
 
 struct Config {
-  bool mshp = true;   // piano-smc-mshp: answer 'MSHP' (0: every key not found, the service still there: the "SMC without keys" A/B)
+  bool mshp = true;       // piano-smc-mshp: answer 'MSHP' (0: every key not found)
+  bool chls = false;      // piano-smc-chls: answer/bridge 'CHLS' (false in default Config() so MSHP-only matrix tests stay pure)
+  uint16_t chlsWord = 0;  // big-endian value served on 'CHLS' read (e.g. 0x0050 for 80% stop, 0x0000 when unlimited)
 };
+
+constexpr uint32_t decodeChlsPercent(uint16_t word)
+{
+  const uint8_t lo = uint8_t(word & 0xffu);
+  const uint8_t hi = uint8_t((word >> 8) & 0xffu);
+  if (lo >= 50u && lo < 100u) return lo;
+  if (lo == 0u && hi >= 50u && hi < 100u) return hi;
+  return 0u;
+}
 
 // The client types the service lets open (piano-smc): bit N = type N. IOKit.framework's callSMCFunction and powerd open type 1
 // (all the Energy Mode path needs); libSMC (CoreBrightness, thermalmonitord's sensor exchange and other libSMC users) opens type 0,
@@ -78,16 +92,19 @@ constexpr bool typeAllowed(uint32_t mask, uint32_t type) { return type < 32 && (
 
 // What one selector-2 call was, for the counters and the log.
 struct Call {
-  int ret = 0;          // 0 answered; kBadSize when the structure sizes are refused (the kext returns kIOReturnBadArgument)
+  int ret = 0;              // 0 answered; kBadSize when the structure sizes are refused (the kext returns kIOReturnBadArgument)
   uint32_t key = 0;
   uint8_t command = 0;
   uint8_t result = 0;
-  bool mshp = false;    // the MSHP byte was given (command 5) or its size (command 9)
+  bool mshp = false;        // the MSHP byte was given (command 5) or its size (command 9)
+  bool chls = false;        // 'CHLS' answered (command 5, 6, or 9)
+  bool chlsWritten = false; // 'CHLS' written (command 6)
+  uint16_t chlsWriteWord = 0;
 };
 constexpr int kBadSize = -1;
 
 // One selector-2 call: `in` (inBytes) is answered into `out` (outBytes). The output starts as a copy of the input (the rest zero),
-// so a caller sees its own key and command back, as with Apple's driver; then the result, and for 'MSHP' the key info or the byte.
+// so a caller sees its own key and command back, as with Apple's driver; then the result, and for 'MSHP'/'CHLS' the key info or data.
 // `out` may be the same buffer as `in`.
 inline Call answer(const Config &config, const uint8_t *in, size_t inBytes, uint8_t *out, size_t outBytes)
 {
@@ -98,6 +115,9 @@ inline Call answer(const Config &config, const uint8_t *in, size_t inBytes, uint
   }
   c.key = getU32(in + kKeyAt);
   c.command = in[kCommandAt];
+  const uint8_t inByte0 = inBytes > kBytesAt ? in[kBytesAt] : 0;
+  const uint8_t inByte1 = inBytes > kBytesAt + 1 ? in[kBytesAt + 1] : 0;
+  const uint32_t inDataSize = getU32(in + kDataSizeAt);
   if (out != in) {
     const size_t n = inBytes < outBytes ? inBytes : outBytes;
     for (size_t i = 0; i < n; ++i) out[i] = in[i];
@@ -108,6 +128,26 @@ inline Call answer(const Config &config, const uint8_t *in, size_t inBytes, uint
   // Nothing of the caller's data is reflected: the data bytes are the answer's.
   for (size_t i = kBytesAt; i < outBytes; ++i) out[i] = 0;
   out[kStatusAt] = 0;
+  if (config.chls && c.key == kKeyCHLS &&
+      (c.command == kCmdKeyInfo ||
+       (c.command == kCmdRead && outBytes >= kBytesAt + 2) ||
+       (c.command == kCmdWrite && inBytes >= kBytesAt + 1))) {
+    c.chls = true;
+    putU32(out + kDataTypeAt, kTypeUi16);
+    out[kDataAttrAt] = kAttrReadWrite;
+    putU32(out + kDataSizeAt, 2);
+    if (c.command == kCmdRead) {
+      out[kBytesAt] = uint8_t(config.chlsWord >> 8);
+      out[kBytesAt + 1] = uint8_t(config.chlsWord & 0xffu);
+    } else if (c.command == kCmdWrite) {
+      c.chlsWritten = true;
+      c.chlsWriteWord = (inDataSize == 1 || inBytes < kBytesAt + 2)
+                            ? uint16_t(inByte0)
+                            : (uint16_t(inByte0) << 8 | uint16_t(inByte1));
+    }
+    out[kResultAt] = c.result = kSuccess;
+    return c;
+  }
   const bool ours = config.mshp && c.key == kKeyMSHP && (c.command == kCmdKeyInfo || c.command == kCmdRead);
   if (!ours) {
     putU32(out + kDataSizeAt, 0);

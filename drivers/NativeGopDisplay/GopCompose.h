@@ -229,6 +229,56 @@ struct RowSource {
   uint32_t width = 0, height = 0, format = 0;
 };
 
+// IOMFB layer capability policy for Pipe 0 (composed desktop) and Pipe 1 (hardware cursor).
+// Publishing MaxNumLayers=2 ONLY when the DMA4 hardware cursor plane is enabled AND capping Pipe 1
+// to cursorMaxDim x cursorMaxDim (256x256) allows SkyLight to detach the cursor onto Layer 1 while
+// strictly blocking CoreAnimation from detaching fullscreen video or window layers onto Pipe 1.
+// When hwCursor is disabled (e.g. piano-dpu-hwcursor=0 or external display), every field matches
+// the legacy single-plane contract bit-for-bit.
+struct LayerCaps {
+  bool hwCursorPlane = false;
+  uint32_t maxNumLayers = 1u;
+  uint32_t pipeWidth[kLayers] = {};
+  uint32_t pipeHeight[kLayers] = {};
+  uint64_t maxSrcTotal = 0u;
+};
+
+inline LayerCaps layerCaps(bool external, bool flipMode, bool hwCursor, bool cursorEnabled,
+                           uint32_t maxSrcW, uint32_t maxSrcH, uint32_t cursorMaxDim)
+{
+  LayerCaps c{};
+  c.hwCursorPlane = !external && flipMode && hwCursor && cursorEnabled && cursorMaxDim > 0u;
+  c.maxNumLayers = c.hwCursorPlane ? 2u : 1u;
+  c.pipeWidth[0] = maxSrcW;
+  c.pipeHeight[0] = maxSrcH;
+  c.pipeWidth[1] = c.hwCursorPlane ? cursorMaxDim : 0u;
+  c.pipeHeight[1] = c.hwCursorPlane ? cursorMaxDim : maxSrcH;
+  for (unsigned i = 2; i < kLayers; ++i) {
+    c.pipeWidth[i] = 0u;
+    c.pipeHeight[i] = c.hwCursorPlane ? 0u : maxSrcH;
+  }
+  c.maxSrcTotal = external
+      ? 0ull
+      : uint64_t(maxSrcW) * maxSrcH + (c.hwCursorPlane ? uint64_t(cursorMaxDim) * cursorMaxDim : 0ull);
+  return c;
+}
+
+// Runtime defense-in-depth for Layer 1: accept cursor-sized 'BGRA' overlays (including accessibility
+// cursors up to 2x cursorMaxDim for safe software fallback), and reject oversized non-cursor layers
+// when the hardware cursor plane is active so a rogue fullscreen video/window can never hijack Layer 1.
+inline bool allowLayer1Overlay(uint64_t width, uint64_t height, uint32_t format,
+                               bool hwCursorPlane, uint32_t cursorMaxDim)
+{
+  if (!width || !height || width > 16384u || height > 16384u || format != kFormatBGRA)
+    return false;
+  if (hwCursorPlane && cursorMaxDim > 0u) {
+    const uint64_t maxAcceptDim = uint64_t(cursorMaxDim) * 2u;
+    if (width > maxAcceptDim || height > maxAcceptDim)
+      return false;
+  }
+  return true;
+}
+
 // The overlay: layer 1, WindowServer's cursor.
 struct Overlay {
   bool visible = false;        // layer 1 has a surface
@@ -477,6 +527,74 @@ struct Job {
   uint64_t content = 0;   // unchanged by refresh/retry; one presentation per new swap state
   uint64_t holdWatermark = 0;   // active GPU display-hold watermark at swap admission (0: none)
 };
+// The GPU's DisplayHold watermark (or newest fence) captured in swap_submit under the swap-wait lock, so the copy
+// worker waits against the work actually outstanding when this swap was admitted — never against whatever the GPU
+// happens to hold when the job runs (a live snapshot at program time raced the family's hold retirement).
+struct SwapSync {
+  bool valid = false;
+  uint32_t swapID = 0;
+  uint64_t holdWatermark = 0;
+  bool fenced = false;
+  uint32_t fence = 0;
+};
+
+// swapID -> SwapSync in 16 slots (swapID & 15), under the caller's swap-wait lock (the one SwapChainTimeline lives
+// under): record refuses empty records so they never clobber a live hash-collision slot; cancel/take act on an ID
+// match only, and take clears on success.
+struct SwapSyncTable {
+  static constexpr unsigned kSlots = 16;
+  SwapSync slots[kSlots]{};
+  void reset() { for (auto &s : slots) s = SwapSync{}; }
+  void record(uint32_t swapID, uint64_t holdWatermark, bool fenced, uint32_t fence) {
+    if (!swapID || (!holdWatermark && !fenced))
+      return;
+    SwapSync &s = slots[swapID % kSlots];
+    s.valid = true;
+    s.swapID = swapID;
+    s.holdWatermark = holdWatermark;
+    s.fenced = fenced;
+    s.fence = fence;
+  }
+  void cancel(uint32_t swapID) {
+    SwapSync &s = slots[swapID % kSlots];
+    if (s.valid && s.swapID == swapID)
+      s = SwapSync{};
+  }
+  bool take(uint32_t swapID, SwapSync *out) {
+    SwapSync &s = slots[swapID % kSlots];
+    if (!s.valid || s.swapID != swapID)
+      return false;
+    if (out)
+      *out = s;
+    s = SwapSync{};
+    return true;
+  }
+};
+
+// Which ring-0 seqnos a hold wait already covered: a merged job's own fence only needs a wait when the hold branch
+// retired everything it covered and the fence is newer than what ring 0 already waited (signed wrap-safe compare).
+struct HoldFenceCover {
+  uint32_t waitedRing0 = 0;
+  bool hasRing0 = false;
+  void noteWaited(uint32_t ring, uint32_t seqno) {
+    if (ring == 0 && seqno && (!hasRing0 || static_cast<int32_t>(seqno - waitedRing0) > 0)) {
+      waitedRing0 = seqno;
+      hasRing0 = true;
+    }
+  }
+  bool needsFence(const Job &job, bool holdRetired) const {
+    return holdRetired && job.fenced &&
+           (!hasRing0 || static_cast<int32_t>(job.fence - waitedRing0) > 0);
+  }
+  static void syncJobFence(Job &job, bool tracedFenced, uint32_t tracedFence) {
+    if (!tracedFenced)
+      return;
+    if (!job.fenced || static_cast<int32_t>(tracedFence - job.fence) > 0) {
+      job.fenced = true;
+      job.fence = tracedFence;
+    }
+  }
+};
 // A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the fence of whichever has one, the
 // union of what both had to compose of layer 0 (the frames merged were never drawn, so each one's change is still to show).
 inline Job mergeJobs(const Job &older, const Job &newer)
@@ -497,6 +615,7 @@ inline Job mergeJobs(const Job &older, const Job &newer)
 }
 struct Slot {   // the copy thread's one waiting job (under the caller's lock)
   bool busy = false;
+  bool coalescing = false;   // held true while swap_begin_gated drains a ready due multi-swap burst
   Job job;
 };
 enum class Offer : uint8_t {Taken, Merged, Dropped};
@@ -535,6 +654,7 @@ enum DeferMode : uint32_t {
 };
 struct Admission {
   bool hadJob = false;
+  bool coalesced = false;   // superseded by a ready due main-frame swap behind it and completed at once
   Offer offer = Offer::Taken;
   Job displaced;            // with Offer::Merged: its references to drop
   uint64_t waitSerial = 0;  // the swap completes once the job with this serial (and so every earlier one) is done; 0: now
@@ -544,23 +664,40 @@ struct Admission {
 // A swap's job into the slot and its completion rule in one step under the caller's lock, so the copy thread cannot take a waiting
 // job (that may read a surface this swap releases) between the check and the offer: the offer merges it into this swap's job, whose
 // snapshot holds only the surfaces on screen after the swap.
-inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const LayerChange &change, uint32_t defer)
+// coalesceSuperseded: another ready, due main-frame swap is already queued behind this swap in kSwapQueueFirst; when the copy thread
+// is not reading any surface this swap releases, hold slot.coalescing = true until that replacing swap arrives and complete this one now.
+// asyncHwCursor: cursor-only swaps under DMA4 hardware cursor complete without stalling kCurrentSwap when no released surface is mid-read.
+inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const LayerChange &change, uint32_t defer,
+                           bool coalesceSuperseded = false, bool asyncHwCursor = false,
+                           const void *flippedSurface = nullptr)
 {
+  const bool hadPendingFull = slot.busy && slot.job.kind == Job::kFull;
   Admission a;
   if (job.kind != Job::kNone) {
     a.hadJob = true;
     a.offer = offer(slot, job, &a.displaced);
   }
+  const bool busyHazard = readsReleased(busy, change);
+  const bool flippedHazard = flippedSurface != nullptr && change.released[0] == flippedSurface;
+  const bool isMainSwap = job.kind == Job::kFull && change.base;
+  if (coalesceSuperseded && isMainSwap && !busyHazard && !flippedHazard) {
+    slot.coalescing = slot.busy;
+    a.coalesced = true;
+    return a;
+  }
+  slot.coalescing = false;
   if (defer == kDeferNever) return a;
-  if (defer == kDeferAlways && a.hadJob) a.waitSerial = job.serial;
-  if (readsReleased(busy, change) && busy.serial > a.waitSerial) a.waitSerial = busy.serial;
+  const bool cursorFast = asyncHwCursor && job.kind == Job::kCursor && !change.base && !change.baseOff &&
+                          !busy.serial && !hadPendingFull;
+  if (defer == kDeferAlways && a.hadJob && !cursorFast) a.waitSerial = job.serial;
+  if (busyHazard && busy.serial > a.waitSerial) a.waitSerial = busy.serial;
   a.abortBusy = busy.refresh && a.waitSerial && a.waitSerial >= busy.serial;
   return a;
 }
 // The copy thread takes the waiting job (under the lock) and is busy with it until finishJob.
 inline bool takeJob(Slot &slot, Busy &busy, Job *job)
 {
-  if (!slot.busy) return false;
+  if (!slot.busy || slot.coalescing) return false;
   *job = slot.job;
   slot.busy = false;
   slot.job = Job();
@@ -586,14 +723,16 @@ struct PanelState {   // the copy thread's
   Rect sinceFull;         // the bounding box of the frames' damage composed since the last whole composition (a refresh's area)
 };
 struct Plan {
-  bool tryFlip = false;      // offer the base to the DPU first (flip mode, a swap's full job, no cursor on the panel)
+  bool tryFlip = false;      // offer the base to the DPU first (flip mode, a swap's full job)
+  bool tryHwCursor = false;  // stage DMA4 hardware cursor alongside tryFlip when cursor is non-empty
+  bool onlyHwCursor = false; // cursor-only update over an already-flipped surface via DMA4 (fallback rect[0]=whole if refused)
   unsigned count = 0;        // the rectangles to compose into the boot framebuffer (when not flipped)
   Rect rect[3];
   bool full = false;         // rect[0] is the whole panel (statistics and thumbnails come from those)
   bool damage = false;       // a frame (or its refresh) composed from its damage: frameRect and the cursor's rectangles
   Rect frameRect;            // with damage: the part of layer 0 recomposed (possibly empty)
   bool bootBack = false;     // then ask the DPU for the boot framebuffer back (flip mode)
-  bool cursorForced = false; // flip mode composes because a cursor is on the panel (the DPU has no cursor pipe yet)
+  bool cursorForced = false; // flip mode composes because a cursor is on the panel without DMA4 hardware cursor
 };
 // One more rectangle of a damage plan: every rectangle it overlaps is folded into it (again while it grows), then it is added. Composing
 // a pixel twice would be harmless, but costs; a plan gets at most three (the frame's damage and the cursor's two).
@@ -621,17 +760,31 @@ inline void addRect(Plan &plan, const Rect &r)
 // refresh: the frame on screen was), no whole composition is due. Then a frame whose job knows its damage, on a boot framebuffer that
 // is on the panel and holds the composition, recomposes only that damage and the cursor's old and new rectangles; every other frame
 // the whole panel, as before.
-inline Plan planJob(const PanelState &panel, const Job &job, const Rect &cursor, const Rect &whole, bool damageOk = false)
+inline Plan planJob(const PanelState &panel, const Job &job, const Rect &cursor, const Rect &whole,
+                    bool damageOk = false, bool hwCursorOk = false)
 {
   Plan plan;
   if (job.kind == Job::kNone) return plan;
   if (panel.flipped && job.refresh) return plan;   // the DPU reads the surface itself every frame
   const bool fullJob = job.kind == Job::kFull;
   if (fullJob || panel.flipped || (!panel.current && job.base)) {
-    if (panel.flipped && !fullJob && cursor.empty()) return plan;   // still no cursor over the flipped surface
-    if (job.flip && !job.refresh && fullJob && job.base && cursor.empty()) plan.tryFlip = true;
-    plan.cursorForced = job.flip && !cursor.empty();
-    if (damageOk && fullJob && !job.frameAll && panel.current && !panel.flipped) {
+    if (panel.flipped && !fullJob) {
+      if (hwCursorOk) {
+        plan.onlyHwCursor = true;
+        plan.rect[0] = whole;
+        plan.count = 1;
+        plan.full = true;
+        plan.bootBack = true;
+        return plan;
+      }
+      if (cursor.empty()) return plan;   // still no cursor over the flipped surface
+    }
+    if (job.flip && !job.refresh && fullJob && job.base && (cursor.empty() || hwCursorOk)) {
+      plan.tryFlip = true;
+      plan.tryHwCursor = hwCursorOk && !cursor.empty();
+    }
+    plan.cursorForced = job.flip && !cursor.empty() && !hwCursorOk;
+    if (damageOk && fullJob && !job.frameAll && panel.current && !panel.flipped && !plan.tryHwCursor) {
       plan.damage = true;
       plan.frameRect = intersect(job.refresh ? panel.sinceFull : job.frameDamage, whole);
       addRect(plan, plan.frameRect);
@@ -667,7 +820,7 @@ inline void abortedJob(PanelState &panel, const Plan &plan, const Rect &cursor)
 }
 inline void commitJob(PanelState &panel, const Plan &plan, bool flipped, const Rect &cursor)
 {
-  if (plan.tryFlip && flipped) {
+  if ((plan.tryFlip || plan.onlyHwCursor) && flipped) {
     panel.flipped = true;
     panel.current = false;
     panel.cursor = Rect();

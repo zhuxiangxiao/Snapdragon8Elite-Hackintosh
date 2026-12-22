@@ -476,10 +476,18 @@ GaugeReading readBus(GaugeBus &b, bool readTimes = false)
   GaugeReading g = readGauge(bus, readTimes);
   givePin(b.sda);
   givePin(b.scl);
-  if (g.wordRereads)
-    IOLog("PianoPower: GaugeWordReobserveV1 pack=%s first=%#x/%u tried=%#x credible=%#x reads=%u final-valid=%u soc=%d mv=%d error=%u failed=%#x\n",
-          b.name, g.firstRetryCommand, g.firstRetryValue, g.wordRetryMask, g.wordRetryValid, g.wordRereads,
-          unsigned(g.ok), g.socPct, g.voltageMv, unsigned(g.error), g.failedCommand);
+  if (g.wordRereads) {
+    static uint32_t sGaugeReobserveLogs;
+    static uint64_t sGaugeReobserveLastMs;
+    const uint64_t tMs = nowMs();
+    const uint32_t n = __atomic_add_fetch(&sGaugeReobserveLogs, 1u, __ATOMIC_RELAXED);
+    if (n <= 8u || tMs - sGaugeReobserveLastMs >= 60000ull) {
+      sGaugeReobserveLastMs = tMs;
+      IOLog("PianoPower: GaugeWordReobserveV1 pack=%s first=%#x/%u tried=%#x credible=%#x reads=%u final-valid=%u soc=%d mv=%d error=%u failed=%#x (count=%u)\n",
+            b.name, g.firstRetryCommand, g.firstRetryValue, g.wordRetryMask, g.wordRetryValid, g.wordRereads,
+            unsigned(g.ok), g.socPct, g.voltageMv, unsigned(g.error), g.failedCommand, n);
+    }
+  }
   return g;
 }
 
@@ -677,6 +685,8 @@ class PianoPower : public IOService {
  public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+                                void *param3, void *param4) override;
   IOReturn setProperties(OSObject *properties) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
   void systemWillShutdown(IOOptionBits specifier) override;
@@ -792,6 +802,36 @@ bool PianoPower::start(IOService *provider)
     note("policy: joined the power tree (%#x): sleep hands the charger over, a wake sends everything again", r);
   }
   return true;
+}
+
+IOReturn PianoPower::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
+                                          void *param3, void *param4)
+{
+  if (functionName && functionName->isEqualTo("piano-power-charge-limit")) {
+    if (!fPolicyOn || !fConfigLock) return kIOReturnUnsupported;
+    IOLockLock(fConfigLock);
+    if (param2) {
+      *static_cast<uint32_t *>(param2) = fLink.cfg.limit ? uint32_t(fLink.cfg.stop_pct) : 0u;
+    }
+    if (param1 && gArgs.write) {
+      const uint32_t pct = *static_cast<const uint32_t *>(param1);
+      const uint32_t en = (pct >= 50u && pct < 100u) ? 1u : 0u;
+      const uint32_t stop = en ? pct : 80u;
+      const uint32_t resume = stop >= 45u ? (stop - 5u) : 40u;
+      PianoChargeConfig checked = fLink.cfg;
+      if (piano_charge_config_transaction(&checked, en, stop, resume, fLink.cfg.hv, 0) == 0 &&
+          !__atomic_load_n(&fConfigPending, __ATOMIC_ACQUIRE)) {
+        fConfigRequest = {en, stop, resume, fLink.cfg.hv, 0u, fConfigRevision};
+        __atomic_store_n(&fConfigPending, true, __ATOMIC_RELEASE);
+        IOLockUnlock(fConfigLock);
+        thread_wakeup((event_t)this);
+        return kIOReturnSuccess;
+      }
+    }
+    IOLockUnlock(fConfigLock);
+    return kIOReturnSuccess;
+  }
+  return IOService::callPlatformFunction(functionName, waitForFunction, param1, param2, param3, param4);
 }
 
 // Only this complete, versioned transaction is writable. Hardware writes remain

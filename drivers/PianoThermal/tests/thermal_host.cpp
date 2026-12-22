@@ -1517,6 +1517,34 @@ int main(int argc, char **argv)
   testBoosts();
   testFullopp();
   testMemlat();
+  {
+    PolicyConfig cfg;
+    cfg.warmDeci = 850;
+    cfg.warmHystDeci = 50;
+    cfg.warmHoldMs = 500;
+    TsensModel model;
+    model.all(450);
+    Monitor m;
+    Policy p(cfg);
+    auto stepAt = [&](uint64_t tMs, int32_t deci) {
+      model.all(450);
+      model.status[1][0] = statusWord(deci, true);
+      m.poll(model.io());
+      return p.update(m, tMs);
+    };
+    // Brief 10 ms spikes to 88.8 C (< 500 ms dwell) must NOT enter State::warm:
+    CHECK(stepAt(1000, 888).after == State::normal);
+    CHECK(stepAt(1200, 888).after == State::normal);
+    CHECK(stepAt(1490, 888).after == State::normal);
+    // Dropping back below 85.0 C resets the streak:
+    CHECK(stepAt(1495, 840).after == State::normal);
+    CHECK(stepAt(1600, 888).after == State::normal);
+    CHECK(stepAt(2050, 888).after == State::normal);
+    // Sustained >= 500 ms enters State::warm and holds until < 80.0 C (warmDeci - warmHystDeci):
+    CHECK(stepAt(2100, 888).after == State::warm);
+    CHECK(stepAt(2120, 810).after == State::warm);
+    CHECK(stepAt(2140, 799).after == State::normal);
+  }
   if (failures) {
     std::printf("thermal_host: %d FAILED\n", failures);
     return 1;

@@ -56,6 +56,19 @@ void readSmcArgs()
   if (gSmc.level > 2) gSmc.level = 2;
   gSmc.typeMask = typeMaskForLevel(gSmc.level);
   gSmc.config.mshp = smcBootArg("piano-smc-mshp", 1) != 0;
+  gSmc.config.chls = smcBootArg("piano-smc-chls", 1) != 0;
+}
+
+void syncPowerChargeLimit(const uint32_t *setPct, uint32_t *outPct)
+{
+  if (OSDictionary *m = IOService::serviceMatching("PianoPower")) {
+    if (IOService *pwr = IOService::copyMatchingService(m)) {
+      (void)pwr->callPlatformFunction("piano-power-charge-limit", false,
+                                      const_cast<uint32_t *>(setPct), outPct, nullptr, nullptr);
+      pwr->release();
+    }
+    m->release();
+  }
 }
 
 void smcNote(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -226,6 +239,7 @@ bool AppleSMC::start(IOService *provider)
   setProperty("IOUserClientClass", "AppleSMCClient");
   setProperty("piano-smc", gSmc.level, 32);
   setProperty("piano-smc-mshp", gSmc.config.mshp ? 1u : 0u, 32);
+  setProperty("piano-smc-chls", gSmc.config.chls ? 1u : 0u, 32);
   setProperty("piano-smc-client-types", gSmc.typeMask, 32);
   if (!gOidSmcRegistered) {
     bzero(&gOidSmc, sizeof gOidSmc);
@@ -342,7 +356,20 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
     outBytes = args->structureOutputSize;
     if (inBytes >= kMinBytes && inBytes <= kMaxBytes && outBytes >= kMinBytes && outBytes <= kMaxBytes) {
       memcpy(buf, args->structureInput, inBytes);
-      c = answer(gSmc.config, buf, inBytes, buf, outBytes);
+      Config cfgSnap = gSmc.config;
+      if (cfgSnap.chls && getU32(buf + kKeyAt) == kKeyCHLS && buf[kCommandAt] == kCmdRead) {
+        uint32_t livePct = 0;
+        syncPowerChargeLimit(nullptr, &livePct);
+        if (livePct >= 50u && livePct < 100u) cfgSnap.chlsWord = uint16_t(livePct);
+      }
+      c = answer(cfgSnap, buf, inBytes, buf, outBytes);
+      if (c.ret == 0 && c.chlsWritten) {
+        const uint32_t reqPct = decodeChlsPercent(c.chlsWriteWord);
+        IOLockLock(gSmcLock);
+        gSmc.config.chlsWord = reqPct ? c.chlsWriteWord : 0;
+        IOLockUnlock(gSmcLock);
+        syncPowerChargeLimit(&reqPct, nullptr);
+      }
       if (c.ret == 0) memcpy(args->structureOutput, buf, outBytes);
     }
   }
@@ -355,12 +382,14 @@ IOReturn AppleSMCClient::externalMethod(uint32_t selector, IOExternalMethodArgum
   if (c.ret) {
     badCount = ++gCounters.bad;
     if (r) badCount = ++r->bad;
-  } else if (c.mshp) {
-    ++gCounters.mshp;
-    if (r) {
-      ++r->mshp;
-      firstMshp = !r->mshpLogged;
-      r->mshpLogged = true;
+  } else if (c.mshp || c.chls) {
+    if (c.mshp) {
+      ++gCounters.mshp;
+      if (r) {
+        ++r->mshp;
+        firstMshp = !r->mshpLogged;
+        r->mshpLogged = true;
+      }
     }
   } else {
     ++gCounters.notFound;

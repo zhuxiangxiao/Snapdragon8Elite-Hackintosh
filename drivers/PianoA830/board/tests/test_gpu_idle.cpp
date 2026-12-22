@@ -33,14 +33,14 @@ int main()
   CHECK(p.waitMs(t, false) == 1 && p.waitMs(t, true) == 1);
   CHECK(p.waitMs(t + kMailboxActiveUs, false) == 16 && p.waitMs(t + kMailboxActiveUs, true) == kMailboxDarkMsDefault);
 
-  // Requests with the doorbell: trusted at the 8th, then a look every 100 ms lit (250 dark), active or not.
+  // Requests with the doorbell: trusted at the 8th, then a look every 1000 ms lit (250 dark), active or not.
   MailboxPace d;
   t = 1000;
   for (unsigned i = 1; i < kTrustAfter; ++i, t += 100000) CHECK(!d.request(t, true) && !d.trusted());
   CHECK(d.waitMs(t, false) == 1);
   CHECK(d.request(t, true) && d.trusted());
   CHECK(d.waitMs(t, false) == kTrustedMs && d.waitMs(t + 10 * kMailboxActiveUs, false) == kTrustedMs);
-  CHECK(d.waitMs(t, true) == kMailboxDarkMsDefault);
+  CHECK(d.waitMs(t, true) == kTrustedMs && d.waitMs(t + 10 * kMailboxActiveUs, true) == kTrustedMs);
   // An occasional race (a request found just before its ring): still trusted while at most one in 64.
   for (unsigned i = 0; i < 64 * 2; ++i, t += 1000) d.request(t, true);
   CHECK(!d.request(t, false) && d.trusted());
@@ -49,7 +49,7 @@ int main()
   for (unsigned i = 0; i < 8 && !changed; ++i, t += 1000) changed = d.request(t, false);
   CHECK(changed && !d.trusted() && d.waitMs(t, false) == 1);
 
-  // piano-gpu-mailbox-dark-ms=0: the dark wait is the lit one (16 ms; trusted: 100 ms).
+  // piano-gpu-mailbox-dark-ms=0: the dark wait is the lit one (16 ms; trusted: 1000 ms).
   MailboxPace z;
   z.darkMs = 0;
   CHECK(z.waitMs(0, true) == 16);
@@ -73,6 +73,13 @@ int main()
   CHECK(w == 4);
   w = screenWord(w, true);
   CHECK(w == 7 && (w & 1u) && (w >> 1) == 3);
+
+  // mailboxShouldSleep: the g.lock re-check before a long trusted wait — a new ring or an
+  // unacked request keeps the poller awake, a quiet mailbox sleeps.
+  CHECK(mailboxShouldSleep(0, 0, 0, 0, 0));
+  CHECK(!mailboxShouldSleep(1, 0, 0, 0, 0));
+  CHECK(!mailboxShouldSleep(0, 0, 8, 7, 5));
+  CHECK(mailboxShouldSleep(0, 0, 7, 7, 0));
 
   std::printf("PASS test_gpu_idle: %u checks\n", checks);
   return 0;

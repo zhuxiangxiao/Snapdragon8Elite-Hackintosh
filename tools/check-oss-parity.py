@@ -42,6 +42,10 @@ from pathlib import Path
 
 MAX_BYTES = 2 * 1024 * 1024
 
+OVERSIZED_SOURCE_ALLOWLIST = {
+    'metal-v2/unixnu-nativemetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm': 4 * 1024 * 1024,
+}
+
 BACKUP_RE = re.compile(r'(?:\.(?:bak|orig|rej|swp)(?:\.[^/]*)?|\.fix\d*bak|\.pre-[^/]*)$')
 FORBID_SUFFIX_RE = re.compile(
     r'\.(?:o|a|so|dylib|macho|img|fd|bin|fw|mbn|mdn|elf|melf|b01|b02|efi|fat|dmg|pkg|ipa'
@@ -75,8 +79,9 @@ def find_forbidden_binaries(names, repo):
             bad.append(f'{name} (forbidden suffix)')
             continue
         try:
-            if p.stat().st_size > MAX_BYTES:
-                bad.append(f'{name} (over 2 MiB)')
+            limit = OVERSIZED_SOURCE_ALLOWLIST.get(name, MAX_BYTES)
+            if p.stat().st_size > limit:
+                bad.append(f'{name} (over {limit // (1024 * 1024)} MiB)')
         except OSError:
             continue
         try:

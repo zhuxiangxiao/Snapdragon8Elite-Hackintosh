@@ -2686,7 +2686,7 @@ public:
 OSDefineMetaClassAndStructors(PianoUsbHID, IOHIDDevice)
 
 namespace {
-IONotifier *gHidPublished;
+[[maybe_unused]] IONotifier *gHidPublished;  // keep-alive global; set-only by design (clang 23 -Wunused-but-set-global)
 
 static pianogpuboost::InputBoostSender gGpuBoost;   // zero-initialised: PianoA830's piano-gpu-boost (PianoGpuBoost.h)
 

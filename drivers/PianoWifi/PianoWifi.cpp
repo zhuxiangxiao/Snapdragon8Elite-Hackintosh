@@ -1129,7 +1129,7 @@ constexpr RscLayout rscLayoutFor(uint32_t drvId)
 }
 constexpr uint32_t kAmcEnable = 1u << 16, kAmcTrigger = 1u << 24, kMsgidWriteResp = 8u | 1u << 8 | 1u << 16,
                    kCmdCompleted = 1u << 16;
-IOMemoryMap *gRscMap;
+[[maybe_unused]] IOMemoryMap *gRscMap;
 uintptr_t gRscVa;
 RscLayout gRsc;
 uint32_t gRscId;
@@ -1420,7 +1420,7 @@ void reportLink(const LinkState &l)
 // The endpoint's stream (0x1401) through a bypass context bank, exactly as PianoDwc3 gives stream 0x40 and NativeUfs the UFS one
 // (SmmuStream.h): a free group and a free bank, nothing of an existing UFS / GPU / USB entry touched, and an entry the firmware
 // already left that bypasses is kept as it is. piano-wifi-smmu=2 does the root port's stream (0x1400) as well; 0 skips both.
-IOMemoryMap *gSmmuMap;
+[[maybe_unused]] IOMemoryMap *gSmmuMap;
 uintptr_t gSmmuVa;
 unsigned gEndpointBank = ~0u, gSmmuPages = 0;   // stream 0x1401's bypass bank (level 3's tail), for the fault report
 
@@ -1466,7 +1466,7 @@ bool smmuStream(uint16_t stream)
 // The DMA window: one physically contiguous range below 2^36 (what ath12k and the 13T's cnss2 both allow this chip), the cacheable
 // alias cleaned out of the caches once and then only ever reached through a write-combined mapping, as PianoDwc3's gadget memory
 // is: the endpoint's stream bypasses the SMMU, so a bus address is a physical address and nothing keeps the two views coherent.
-IOBufferMemoryDescriptor *gDmaBuffer;
+[[maybe_unused]] IOBufferMemoryDescriptor *gDmaBuffer;
 IOMemoryMap *gDmaMap;
 Arena gArena;
 uint64_t gDmaPa;
@@ -1531,7 +1531,7 @@ bool dmaWindow()
 // The page table is a buffer of its own, not part of the window: the chip can reach every byte of the window, and its own
 // translation tables must not be among them. The table is cacheable and cleaned to the point of coherency once, as the SMMU's
 // walker is not coherent with the CPU's caches (the bank walks non-cacheable).
-IOBufferMemoryDescriptor *gIovaTable;
+[[maybe_unused]] IOBufferMemoryDescriptor *gIovaTable;
 iova::Window gIovaWindow;
 iova::Plan gIovaPlan;
 
@@ -1606,7 +1606,7 @@ bool iovaWindow()
   return true;
 }
 
-IOMemoryMap *gBarMap;
+[[maybe_unused]] IOMemoryMap *gBarMap;
 uintptr_t gBarVa;
 uint32_t gBarBytes;
 
@@ -1747,7 +1747,7 @@ void noteIdentity(const char *when, const MhiBoot &b)
 constexpr uint32_t kMsiSinkFill = 0xa5a5a5a5u;
 constexpr uint16_t kMsiSinkData = 0x4d53;
 uint8_t *gMsiSinkVa;
-uint64_t gMsiSinkBus;
+[[maybe_unused]] uint64_t gMsiSinkBus;
 MsiSetup gMsi;
 RasDes gRasRoot, gRasEndpoint;
 
@@ -2276,7 +2276,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
 // window, and every wait is bounded by piano-wifi-qmitimeout.
 QcomQrtr gRouter;
 WlfwClient gClient;
-unsigned gQrtrUnrouted;
+[[maybe_unused]] unsigned gQrtrUnrouted;
 // The firmware's service as it was announced: the instance word this family uses (WifiHw.h), or, when only another instance of
 // service 69 is announced, that one (logged; the chip's own host looks the service up by its instance, which this driver has from
 // the documents, not from a boot).
@@ -4253,7 +4253,8 @@ piano_wifi_net_client gNetClient;
 piano_wifi_queue_handler gQueueHandler;
 bool gTxWaiting;              // under gTxLock
 uint32_t gTxBudget, gNoBuffer, gRingFull, gTxStalls, gTxResumes;
-bool gNetAttached, gNetToldUp, gNetToldAny;
+bool gNetAttached, gNetToldUp;
+[[maybe_unused]] bool gNetToldAny;
 NetQueue *gTxQueue;      // frames of en0 and EAPOL frames of the port, allocated at netRegister()
 uint32_t gNetSendDown, gNetSendFull, gNetSendSize, gNetSendOk;   // piano_wifi_net_send's answers (atomics)
 
@@ -4324,7 +4325,8 @@ NetLink gNetLink;
 kern_ctl_ref gCtlRef;
 bool gCtlRegistered;
 uint32_t gCtlUnit;                // the connected client's unit, 0 none
-uint32_t gCtlConnects, gCtlRefused, gCtlBadMessages;
+uint32_t gCtlConnects, gCtlBadMessages;
+[[maybe_unused]] uint32_t gCtlRefused;
 bool gPortLinkWanted;             // a LINK message is due (a connect, LINK_QUERY)
 bool gPortAuthorizeWanted, gPortLeaveWanted;
 uint32_t gPortAuthorizeSeq, gPortLeaveSeq;

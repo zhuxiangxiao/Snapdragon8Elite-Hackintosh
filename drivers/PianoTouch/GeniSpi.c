@@ -1,5 +1,49 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "GeniSpi.h"
+#include <stdint.h>
+
+#if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE) || defined(PIANO_KEXT_NAME)
+extern void delay_for_interval(uint32_t interval, uint32_t scaleFactor);
+#define GENI_HAS_KERNEL_SLEEP 1
+#define GENI_MICROSECOND_SCALE 1000u
+#else
+#define GENI_HAS_KERNEL_SLEEP 0
+#endif
+
+static void copy_to_dma_buf(volatile uint8_t *dst, const uint8_t *src, size_t len) {
+    size_t i = 0;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0u) {
+        volatile uint64_t *d64 = (volatile uint64_t *)(uintptr_t)dst;
+        const uint64_t *s64 = (const uint64_t *)(const void *)src;
+        size_t words = len >> 3;
+        for (size_t w = 0; w < words; w++) d64[w] = s64[w];
+        i = words << 3;
+    }
+    for (; i < len; i++) dst[i] = src[i];
+}
+
+static void fill_dma_canary(volatile uint8_t *dst, size_t len) {
+    size_t i = 0;
+    if (((uintptr_t)dst & 7u) == 0u) {
+        volatile uint64_t *d64 = (volatile uint64_t *)(uintptr_t)dst;
+        size_t words = len >> 3;
+        for (size_t w = 0; w < words; w++) d64[w] = 0x5a5a5a5a5a5a5a5aULL;
+        i = words << 3;
+    }
+    for (; i < len; i++) dst[i] = 0x5a;
+}
+
+static void copy_from_dma_buf(uint8_t *dst, const volatile uint8_t *src, size_t len) {
+    size_t i = 0;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0u) {
+        uint64_t *d64 = (uint64_t *)(void *)dst;
+        const volatile uint64_t *s64 = (const volatile uint64_t *)(uintptr_t)src;
+        size_t words = len >> 3;
+        for (size_t w = 0; w < words; w++) d64[w] = s64[w];
+        i = words << 3;
+    }
+    for (; i < len; i++) dst[i] = src[i];
+}
 
 static uint32_t rd(struct geni_spi *s, uint32_t reg) { return s->se.rd(s->se.ctx, reg); }
 static void wr(struct geni_spi *s, uint32_t reg, uint32_t v) { s->se.wr(s->se.ctx, reg, v); }
@@ -221,15 +265,13 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
     if (len > d->size) return GENI_ERR_PARAM;
     uint32_t cmd = 0;
     if (tx) {
-        volatile uint8_t *tv = d->tx_virt;   // volatile: the buffer may be an uncached device-type mapping, so no merged stores
-        for (size_t i = 0; i < len; i++) tv[i] = tx[i];
+        copy_to_dma_buf(d->tx_virt, tx, len);
         if (d->clean) d->clean(d->ctx, d->tx_virt, len);
         cmd |= GENI_M_CMD_TX_ONLY;
         wr(s, SE_SPI_TX_TRANS_LEN, (uint32_t)len);
     }
     if (rx) {
-        volatile uint8_t *rv0 = d->rx_virt;
-        for (size_t i = 0; i < len; i++) rv0[i] = 0x5a;   // canary: bytes the engine never wrote stay recognisable
+        fill_dma_canary(d->rx_virt, len);   // canary: bytes the engine never wrote stay recognisable
         if (d->clean_inval) d->clean_inval(d->ctx, d->rx_virt, len);
         cmd |= GENI_M_CMD_RX_ONLY;
         wr(s, SE_SPI_RX_TRANS_LEN, (uint32_t)len);
@@ -265,6 +307,14 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
         if (ts & GENI_DMA_DONE) tx_done = 1;
         if (rs & GENI_DMA_DONE) rx_done = 1;
         if (tx_done && rx_done) { status = 0; break; }
+#if GENI_HAS_KERNEL_SLEEP
+        // Full touch matrix frames (~5.4 KiB @ 19.2 MHz = ~2.25 ms wire time): yield the CPU once
+        // via XNU timer sleep instead of burning ~2.5 ms in 300x IODelay(1) busy-spins at priority 81.
+        if (n == 0 && len >= 1024u) {
+            delay_for_interval(2000u, GENI_MICROSECOND_SCALE);
+            continue;
+        }
+#endif
         if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);
     }
     s->last_tx_in = tx ? rd(s, SE_DMA_TX_LEN_IN) : 0;
@@ -272,8 +322,7 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
     if (status == 0) {
         if (rx) {
             if (d->inval) d->inval(d->ctx, d->rx_virt, len);
-            volatile uint8_t *rv = d->rx_virt;
-            for (size_t i = 0; i < len; i++) rx[i] = rv[i];
+            copy_from_dma_buf(rx, d->rx_virt, len);
         }
         return 0;
     }

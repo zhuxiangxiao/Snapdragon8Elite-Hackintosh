@@ -315,6 +315,57 @@ class MakePianoAdtIdentityTests(unittest.TestCase):
         variables = nvv3.variables(props['nvram-proxy-data'])
         self.assertEqual(list(variables), [(EFI_GUID, 'ROM')])
 
+    def test_finalize_adt_identity_bytes_32b_serial_16b_udid_and_dual_bt(self):
+        config = {
+            'payload': {'adt': {'chip_id': '6050'}},
+            'adt': {
+                'root': {'string': {'serial-number': 'ABCD123456', 'model': 'Mac17,11'}},
+                'chosen': {'bytes': {'unique-device-id': '00' * 16}},
+            },
+        }
+        bt_mac = bytes.fromhex('021122334455')
+        self.mod.finalize_adt_identity_bytes(
+            config, unique_chip_id='47554e5941480001', bt_addr=bt_mac)
+        self.assertNotIn('serial-number', config['adt']['root']['string'])
+        serial_bytes = bytes.fromhex(config['adt']['root']['bytes']['serial-number'])
+        self.assertEqual(len(serial_bytes), 32)
+        self.assertEqual(serial_bytes, b'ABCD123456' + b'\x00' * 22)
+        self.assertEqual(serial_bytes.split(b'\x00', 1)[0], b'ABCD123456')
+
+        udid_bytes = bytes.fromhex(config['adt']['chosen']['bytes']['unique-device-id'])
+        expected_udid = hashlib.sha256(
+            b'piano-fairplay-udid-v1' + struct.pack('<IQ', 0x6050, 0x47554e5941480001)
+        ).digest()[:16]
+        self.assertEqual(len(udid_bytes), 16)
+        self.assertEqual(udid_bytes, expected_udid)
+        self.assertNotEqual(udid_bytes, bytes(16))
+        self.assertEqual(bytes.fromhex(config['adt']['chosen']['bytes']['mac-address-bluetooth0']),
+                         bt_mac)
+
+    def test_unique_device_id_override_priority_and_redaction(self):
+        env_file = Path(self._tmp.name) / 'machine.env'
+        file_hex = '112233445566778899aabbccddeeff00'
+        env_hex = 'aabbccddeeff00112233445566778899'
+        flag_hex = 'fedcba9876543210fedcba9876543210'
+        env_file.write_text(f'PIANO_UNIQUE_DEVICE_ID={file_hex}\n')
+
+        ns_file = types.SimpleNamespace(machine_env=env_file, unique_device_id=None)
+        self.assertEqual(self.mod.unique_device_id_override(ns_file, environ={}),
+                         bytes.fromhex(file_hex))
+        self.assertEqual(self.mod.unique_device_id_override(
+            ns_file, environ={'PIANO_UNIQUE_DEVICE_ID': env_hex}), bytes.fromhex(env_hex))
+        ns_flag = types.SimpleNamespace(machine_env=env_file, unique_device_id=flag_hex)
+        self.assertEqual(self.mod.unique_device_id_override(
+            ns_flag, environ={'PIANO_UNIQUE_DEVICE_ID': env_hex}), bytes.fromhex(flag_hex))
+
+        # Invalid or all-zero overrides must fail closed without echoing private input.
+        ns_none = types.SimpleNamespace(machine_env=None, unique_device_id=None)
+        for bad in ('SEKRIT-BAD-UDID-VALUE', '00' * 16):
+            with self.assertRaises(SystemExit) as ctx:
+                self.mod.unique_device_id_override(
+                    ns_none, environ={'PIANO_UNIQUE_DEVICE_ID': bad})
+            self.assertNotIn('SEKRIT', str(ctx.exception))
+
 
 class SyncRuntimeEn0Tests(unittest.TestCase):
     """--fix-wifi-en0 against the REAL macOS NetworkInterfaces.plist schema (a top-level dict

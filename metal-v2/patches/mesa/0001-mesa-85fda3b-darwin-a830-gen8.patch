@@ -127,6 +127,57 @@ diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
                    delay = (consumer_alu && matching_size)
                               ? compiler->delay_slots.alu_to_alu
 
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -584,14 +584,23 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+    dst_sz = alu->def.num_components;
+    assert(dst_sz == 1 || ir3_supports_vectorized_nir_op(alu->op));
+ 
++   static int keep_loop_fmad = -1;
++   int klf = __atomic_load_n(&keep_loop_fmad, __ATOMIC_RELAXED);
++   if (klf == -1) {
++      const char *env_klf = getenv("NM_IR3_KEEP_LOOP_FMAD");
++      klf = (env_klf && env_klf[0] == '0') ? 0 : 1;
++      __atomic_store_n(&keep_loop_fmad, klf, __ATOMIC_RELAXED);
++   }
++
+    bool use_shared = !alu->def.divergent &&
+       ctx->compiler->info->props.has_scalar_alu &&
++      !(klf && ctx->loop_depth > 0 && alu->op == nir_op_fmad) &&
+       /* it probably isn't worth emulating these with scalar-only ops */
+       alu->op != nir_op_udot_4x8_uadd &&
+       alu->op != nir_op_udot_4x8_uadd_sat &&
+       alu->op != nir_op_sdot_4x8_iadd &&
+       alu->op != nir_op_sdot_4x8_iadd_sat &&
+       alu->op != nir_op_sudot_4x8_iadd &&
+       alu->op != nir_op_sudot_4x8_iadd_sat;
+ 
+    struct ir3_instruction **def = ir3_get_def(ctx, &alu->def, dst_sz);
+
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -318,11 +318,14 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+       progress |= OPT(s, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
+ 
+       static int gcm = -1;
+-      if (gcm == -1)
+-         gcm = debug_get_num_option("GCM", 0);
+-      if (gcm == 1)
++      int gcm_val = __atomic_load_n(&gcm, __ATOMIC_RELAXED);
++      if (gcm_val == -1) {
++         gcm_val = (int)debug_get_num_option("GCM", 0);
++         __atomic_store_n(&gcm, gcm_val, __ATOMIC_RELAXED);
++      }
++      if (gcm_val == 1)
+          progress |= OPT(s, nir_opt_gcm, true);
+-      else if (gcm == 2)
++      else if (gcm_val == 2)
+          progress |= OPT(s, nir_opt_gcm, false);
+       nir_opt_peephole_select_options peephole_select_options = {
+          .limit = 16,
+
 diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
 --- a/src/util/cache_ops_aarch64.c
 +++ b/src/util/cache_ops_aarch64.c

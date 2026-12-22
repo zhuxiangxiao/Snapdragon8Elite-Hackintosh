@@ -1,9 +1,9 @@
 diff --git a/k27/kc-build273-piano.py b/k27/kc-build273-piano.py
 new file mode 100644
-index 0000000..a097f5b
+index 0000000..44e22a4
 --- /dev/null
 +++ b/k27/kc-build273-piano.py
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,81 @@
 +#!/usr/bin/env python3
 +"""scripts/kc-build.py for the macOS 27 kernelcache: same arguments (KC KERNEL OUTPUT --keep ... --native ...), with kc27's layout.
 +
@@ -36,8 +36,7 @@ index 0000000..a097f5b
 +# The slot is the second of AMFI's __DATA_CONST,__got in the 27.2 vma2 kernelcache (0xfffffe0007b439c8 in 27.0.1's).
 +# The slot is found by its target (Apple's _PAGE_SHIFT_CONST) in AMFI's segments, so any base collection works: 0xfffffe0007b439c8 in
 +# 27.0.1's vma2 collection, 0xfffffe00081d4630 in 27.3's mac17j one (the second slot of AMFI's __DATA_CONST,__got in both).
-+def amfi_page_shift_slot(path):
-+    kc = module.fileset_kc.Kernelcache(Path(path).read_bytes())
++def amfi_page_shift_slot(kc):
 +    old = kc.macho('com.apple.kernel')
 +    shift_const = {value for name, kind, sect, desc, value in kc.symbols(old) if name == '_PAGE_SHIFT_CONST'}
 +    amfi = [(s['va'], s['va'] + s['size']) for s in kc.macho('com.apple.driver.AppleMobileFileIntegrity')['segments']
@@ -49,7 +48,27 @@ index 0000000..a097f5b
 +    return sites[0]
 +
 +
-+module.KEPT_POINTER_REBINDS = [(amfi_page_shift_slot([a for a in sys.argv[1:] if not a.startswith('-')][0]), '_k27_amfi_page_shift')]
++def sandbox_sysctlbyname_slot(kc):
++    old = kc.macho('com.apple.kernel')
++    targets = {value for name, kind, sect, desc, value in kc.symbols(old)
++               if name in {'_sysctlbyname', '_kernel_sysctlbyname'} and (kind & 0x0e) == 0x0e and not (kind & 0xe0)}
++    if not targets:
++        raise SystemExit('com.apple.kernel does not define _sysctlbyname')
++    sandbox = [(s['va'], s['va'] + s['size']) for s in kc.macho('com.apple.security.sandbox')['segments']
++               if s['size'] and s['name'] != '__LINKEDIT']
++    sites = [site for site, value, target, *_ in kc.chained_sites()
++             if target in targets and any(a <= site < b for a, b in sandbox)]
++    if len(sites) != 1:
++        raise SystemExit(f'com.apple.security.sandbox has {len(sites)} pointers to _sysctlbyname, expected one')
++    print(f'Sandbox _sysctlbyname slot {sites[0]:#x} -> _k27_sandbox_sysctlbyname')
++    return sites[0]
++
++
++_kc_input = module.fileset_kc.Kernelcache(Path([a for a in sys.argv[1:] if not a.startswith('-')][0]).read_bytes())
++module.KEPT_POINTER_REBINDS = [
++    (amfi_page_shift_slot(_kc_input), '_k27_amfi_page_shift'),
++    (sandbox_sysctlbyname_slot(_kc_input), '_k27_sandbox_sysctlbyname'),
++]
 +
 +# Symbols of the native kexts as linked (for k27/sym.py), next to the output: OUTPUT.natives.json {symbol: address}.
 +natives = {}

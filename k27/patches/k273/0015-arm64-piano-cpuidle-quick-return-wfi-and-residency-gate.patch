@@ -1,0 +1,82 @@
+diff --git a/osfmk/arm64/piano_pm.c b/osfmk/arm64/piano_pm.c
+index daed751..a384a94 100644
+--- a/osfmk/arm64/piano_pm.c
++++ b/osfmk/arm64/piano_pm.c
+@@ -109,6 +109,7 @@ struct piano_idle_cpu {
+ 	const struct piano_pm_state *table;
+ 	uint32_t cluster_mask;                  /* the CPUs of this CPU's cluster */
+ 	uint64_t residency_abs[PIANO_IDLE_LEVELS];
++	uint64_t residency_ticks[PIANO_IDLE_LEVELS]; /* target residency in counter ticks */
+ 	uint64_t entries[PIANO_IDLE_LEVELS];
+ 	uint64_t ticks[PIANO_IDLE_LEVELS];      /* time in the state, counter ticks */
+ 	uint64_t rejected[PIANO_IDLE_LEVELS];
+@@ -134,6 +135,7 @@ bool piano_cpuidle_on;                     /* the idle loop calls piano_cpuidle_
+ static int piano_cpuidle_max;              /* piano-cpuidle=N: the deepest level allowed */
+ static _Atomic int piano_cpuidle_cur;      /* the level in force (machdep.piano_cpuidle_level) */
+ static bool piano_cpuidle_pd;              /* piano-cpuidle-pd=1 */
++static uint32_t piano_cpuidle_quick_wfi = 1; /* piano-cpuidle-quick-wfi=1/0 */
+ static uint32_t piano_cpuidle_period = 60; /* piano-cpuidle-period=S */
+ static uint64_t piano_resume_pa;           /* the entry point for a power-down: the reset vector */
+ static uint64_t piano_quick_ticks = 192;   /* 10 us of the 19.2 MHz counter (set from CNTFRQ at boot) */
+@@ -379,9 +381,14 @@ piano_pm_probe(void)
+ static void
+ piano_idle_cpu_setup(cpu_data_t *cdp, struct piano_idle_cpu *pc)
+ {
++	uint64_t cntfrq = __builtin_arm_rsr64("CNTFRQ_EL0");
++	if (cntfrq == 0) {
++		cntfrq = 19200000ULL;
++	}
+ 	pc->table = cdp->cpu_cluster_type == CLUSTER_TYPE_P ? piano_pm_states_p : piano_pm_states_e;
+ 	for (int l = 0; l < PIANO_IDLE_LEVELS; l++) {
+ 		nanoseconds_to_absolutetime((uint64_t)pc->table[l].residency_us * NSEC_PER_USEC, &pc->residency_abs[l]);
++		pc->residency_ticks[l] = ((uint64_t)pc->table[l].residency_us * cntfrq) / 1000000ULL;
+ 	}
+ 	const ml_topology_info_t *t = ml_get_topology_info();
+ 	pc->cluster_mask = 0;
+@@ -479,17 +486,28 @@ piano_idle_do(cpu_data_t *cdp, struct piano_idle_cpu *pc, int level, uint32_t po
+ 			__builtin_arm_dsb(DSB_SY);
+ 			__builtin_arm_wfi();
+ 			level = 0;
+-		} else if (piano_counter() - called < piano_quick_ticks && __builtin_arm_rsr64("ISR_EL1") == 0) {
+-			/* Back at once with nothing pending: a CPU_SUSPEND that did not suspend would turn the idle loop into a spin
+-			 * of SMCs, so 64 of these in a row turn the level off for this CPU (WFI blocks until an interrupt). */
+-			pc->consecutive[level] = 0;
+-			if (++pc->quick[level] >= 64) {
+-				pc->disabled[level] = 1;
+-				pc->last_error = 1;   /* "quick": shown in the summary as last error 1 */
+-			}
+ 		} else {
+-			pc->consecutive[level] = 0;
+-			pc->quick[level] = 0;
++			uint64_t slept = piano_counter() - called;
++			if (slept < piano_quick_ticks && __builtin_arm_rsr64("ISR_EL1") == 0) {
++				/* Back at once with nothing pending: a CPU_SUSPEND that did not suspend would turn the idle loop into a spin
++				 * of SMCs, so 64 of these turn the level off for this CPU, and every quick return falls back to WFI immediately
++				 * so the core blocks until an interrupt instead of spinning in idle_thread. */
++				pc->consecutive[level] = 0;
++				if (++pc->quick[level] >= 64) {
++					pc->disabled[level] = 1;
++					pc->last_error = 1;   /* "quick": shown in the summary as last error 1 */
++				}
++				if (piano_cpuidle_quick_wfi) {
++					__builtin_arm_dsb(DSB_SY);
++					__builtin_arm_wfi();
++					level = 0;
++				}
++			} else {
++				pc->consecutive[level] = 0;
++				if (slept >= pc->residency_ticks[level]) {
++					pc->quick[level] = 0;
++				}
++			}
+ 		}
+ 	} else {
+ 		__builtin_arm_dsb(DSB_SY);
+@@ -748,6 +766,7 @@ piano_cpuidle_init(void)
+ 		}
+ 	}
+ 	PE_parse_boot_argn("piano-cpuidle-pd", &pd, sizeof(pd));
++	PE_parse_boot_argn("piano-cpuidle-quick-wfi", &piano_cpuidle_quick_wfi, sizeof(piano_cpuidle_quick_wfi));
+ 	PE_parse_boot_argn("piano-cpuidle-period", &piano_cpuidle_period, sizeof(piano_cpuidle_period));
+ 	piano_cpuidle_pd = pd == 1;
+ 	piano_pm_domains_setup((int)level);

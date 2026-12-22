@@ -842,15 +842,11 @@ IOReturn NativeAdrenoMemory::allocateBacking(size_t bytes,unsigned bits,bool con
      * aligned chunks so ArmSmmu4KPagedMap emits ARMv8 L2 2 MiB block PTEs. Any chunk refusal or budget hit
      * falls back transparently to the pageable 4 KiB path below. */
     if(vm && !contiguous && huge2mUser()) {
-        /* r9.16 review #1: size gate FIRST so skip_wc counts only size-qualified write-combine candidates
-         * (the ">95% of large BOs are WC" RCA), not every 4 KiB WC BO. Attempt semantics unchanged. */
         if(bytes<NativeAdrenoHuge2mBytes || bytes>NativeAdrenoHuge2mMaxBoBytes) {
             __atomic_fetch_add(&huge2mSkipSize,1u,__ATOMIC_RELAXED);
-        } else if(wc) {
-            __atomic_fetch_add(&huge2mSkipWc,1u,__ATOMIC_RELAXED);
         } else {
             __atomic_fetch_add(&huge2mTry,1u,__ATOMIC_RELAXED);
-            const IOReturn hst=allocateHuge2m(bytes,limit);
+            const IOReturn hst=allocateHuge2m(bytes,limit,wc);
             /* r9.16 review #4: a quarantined failure returns without a clean 4 KiB fallback; count it separately
              * so try == ok + fb + quar stays exact and the pt4 readout never looks unbalanced. */
             if(hst==kIOReturnSuccess)__atomic_fetch_add(&huge2mOk,1u,__ATOMIC_RELAXED);
@@ -1043,6 +1039,21 @@ IOReturn NativeAdrenoMemory::makeWriteCombined()
         kIOReturnSuccess:kIOReturnNotReady;
     /* A VM object owns its cache attribute, including its user mappings. It was chosen before prepare(). */
     if(unmapped_)return prepared_ && !quarantined_ && write_combined_?kIOReturnSuccess:kIOReturnNotReady;
+    if(huge2m_bytes_) {
+        if(!prepared_ || quarantined_ || device_references_ || !span_count_ || !parts_)return kIOReturnNotReady;
+        if(write_combined_)return kIOReturnSuccess;
+        for(uint32_t i=0;i<part_count_;++i) {
+            void *va=parts_[i]?parts_[i]->getBytesNoCopy():nullptr;
+            const size_t len=parts_[i]?parts_[i]->getLength():0;
+            if(!va || !len)return kIOReturnNotReady;
+            const IOReturn cst=NativeAdrenoMaintainOwnedPages(va,len,NativeAdrenoCleanInvalidate);
+            if(cst)return cst;
+        }
+        const IOReturn pst=NativeAdrenoSetPagesCacheMode(spans_,span_count_,true);
+        if(pst)return pst;
+        write_combined_=true;
+        return kIOReturnSuccess;
+    }
     /* A write-combined pool's BO only takes the flag (a BO cut from several of its extents has no kernel mapping). */
     if(pooled_ && pool.write_combined && prepared_ && !quarantined_ && !device_references_ && !write_combined_ && span_count_)
         {write_combined_=true;return kIOReturnSuccess;}
@@ -1145,9 +1156,10 @@ IOReturn NativeAdrenoMemory::publishForDevice(size_t offset,size_t bytes,bool wr
     if(!backed() || !prepared_ || quarantined_)return kIOReturnNotReady;
     if(!bytes || ((offset|bytes)&4095) || offset>bytes_ || bytes>bytes_-offset)return kIOReturnBadArgument;
     if(device_ || tier_)return kIOReturnSuccess;   /* Device views are uncached, and tier BOs have no CPU view. */
-    if(imported_ || !mapping_ || (unmapped_ && !write_combined_))return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
+    if(imported_)return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
     if(write_combined_)   /* no CPU mapping should cache these pages; if one does, reach its lines through the physical pages */
         return include_write_combined?maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean):kIOReturnSuccess;
+    if(!mapping_ || unmapped_)return maintainImported(offset,bytes,writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
     return NativeAdrenoMaintainOwnedPages(static_cast<unsigned char *>(mapping_)+offset,bytes,
         writes?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
 }
@@ -1158,8 +1170,8 @@ IOReturn NativeAdrenoMemory::acquireDeviceWrites(size_t offset,size_t bytes)
     if(device_)return kIOReturnSuccess;
     /* Imported pages may hold the owner's unrelated dirty lines next to the GPU's writes: clean as well as invalidate. */
     if(imported_)return maintainImported(offset,bytes,NativeAdrenoCleanInvalidate);
-    if(!mapping_ || (unmapped_ && !write_combined_))return maintainImported(offset,bytes,NativeAdrenoInvalidate);
     if(write_combined_)return kIOReturnSuccess;
+    if(!mapping_ || unmapped_)return maintainImported(offset,bytes,NativeAdrenoInvalidate);
     return NativeAdrenoMaintainOwnedPages(static_cast<unsigned char *>(mapping_)+offset,bytes,NativeAdrenoInvalidate);
 }
 /* Imported pages have no kernel mapping here (and write-combined ones only a non-cacheable one); maintain each span's part of
@@ -1278,7 +1290,7 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned 
  * Each 2 MiB chunk collapses into 1 physical span so ArmSmmu4KPagedMap emits an ARMv8 L2 2 MiB block
  * PTE (512x fewer TLB entries). Any allocation or budget failure cleans up cleanly and returns non-zero
  * so allocateBacking() transparently falls back to the pageable 4 KiB path. */
-IOReturn NativeAdrenoMemory::allocateHuge2m(size_t bytes,uint64_t limit)
+IOReturn NativeAdrenoMemory::allocateHuge2m(size_t bytes,uint64_t limit,bool wc)
 {
     const size_t fullChunks=bytes>>21;
     const size_t tailBytes=bytes&(NativeAdrenoHuge2mBytes-1);
@@ -1389,8 +1401,14 @@ IOReturn NativeAdrenoMemory::allocateHuge2m(size_t bytes,uint64_t limit)
         void *va=parts_[i]->getBytesNoCopy();
         const size_t chunkBytes=parts_[i]->getLength();
         bzero(va,chunkBytes);
-        status=NativeAdrenoMaintainOwnedPages(va,chunkBytes,NativeAdrenoClean);
+        status=NativeAdrenoMaintainOwnedPages(va,chunkBytes,wc?NativeAdrenoCleanInvalidate:NativeAdrenoClean);
         if(status!=kIOReturnSuccess) {failure_.status=status;(void)release();return status;}
+    }
+    if(wc) {
+        failure_.stage="huge2m-wcomb";
+        status=NativeAdrenoSetPagesCacheMode(spans_,span_count_,true);
+        if(status!=kIOReturnSuccess) {failure_.status=status;(void)release();return status;}
+        write_combined_=true;
     }
     failure_={};
     __atomic_fetch_add(&native_adreno_pool_stats[5],1u,__ATOMIC_RELAXED);

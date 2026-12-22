@@ -39,8 +39,12 @@ extern "C" {
 /* Adreno 830 private-memory hardware constants                                */
 /* -------------------------------------------------------------------------- */
 
-#define NMV2_A830_NUM_SP_CORES         6u   /* 3 slices x 2 SP/slice (num_ccu=6) */
+#define NMV2_A830_NUM_SP_CORES         8u    /* Gen8 physical SP index ceiling (>= 6 active SPs) */
 #define NMV2_A830_FIBERS_PER_SP        4096u /* 64 * 2 * 32 */
+/* QCTDD10982019 (Adreno 830 / a8xx_gen1 silicon erratum): hardware computes per-wave
+ * private-memory offsets assuming wave128 stride even under wave64 execution, so per-SP
+ * pvtmem span must be doubled (8192 fiber slots/SP) to prevent SP_k waves clobbering SP_{k+1}. */
+#define NMV2_A830_PVTMEM_SLOTS_PER_SP  (NMV2_A830_FIBERS_PER_SP * 2u)
 #define NMV2_A830_MAX_PVTMEM_PER_FIBER 16384u /* 16 KiB design cap (ir3 gate) */
 #define NMV2_A830_PVTMEM_POOL_BUDGET   (512u * 1024u * 1024u) /* 512 MiB ceiling */
 
@@ -70,8 +74,8 @@ static inline uint64_t nmv2_pvtmem_next_pow2(uint64_t v) {
 
 /*
  * per_fiber_size = next_pow2(align(pvtmem_size, 512))
- * per_sp_size    = align(per_fiber_size * 4096, 4096)   (naturally 4 KiB / 2 MiB aligned)
- * total_size     = num_sp_cores * per_sp_size            (no hw_stack_size; ruling §1)
+ * per_sp_size    = align(per_fiber_size * 8192, 4096)   (QCTDD10982019 2x wave128 span)
+ * total_size     = 8 * per_sp_size                      (Gen8 physical SP ceiling)
  *
  * pvtmem_size == 0 yields all-zero. No status: the capacity gates are
  * nmv2_pvtmem_check_capacity (ir3) and the field bounds in *_encode.
@@ -83,7 +87,7 @@ static inline void nmv2_pvtmem_budget(uint32_t pvtmem_size,
     uint64_t per_fiber = 0ULL, per_sp = 0ULL, total = 0ULL;
     if (pvtmem_size != 0u) {
         per_fiber = nmv2_pvtmem_next_pow2(nmv2_pvtmem_align(pvtmem_size, 512ULL));
-        per_sp = nmv2_pvtmem_align(per_fiber * NMV2_A830_FIBERS_PER_SP, 4096ULL);
+        per_sp = nmv2_pvtmem_align(per_fiber * (uint64_t)NMV2_A830_PVTMEM_SLOTS_PER_SP, 4096ULL);
         total = (uint64_t)NMV2_A830_NUM_SP_CORES * per_sp;
     }
     if (out_per_fiber) *out_per_fiber = (uint32_t)per_fiber;

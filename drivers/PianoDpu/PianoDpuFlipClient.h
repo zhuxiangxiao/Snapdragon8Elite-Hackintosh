@@ -24,6 +24,53 @@
 #define kPianoDpuFlipFunction "PianoDpuFlip"
 #define kPianoDpuFlipVersion 4u
 
+// Hardware cursor plane (DMA4 = kPipes[8], DPU 12.0 LM blend stage above VIG0+VIG1).
+// Guarded at boot and run time by piano-dpu-hwcursor=1/0 (default 1) and machdep.piano_dpu_hwcursor.
+#define kPianoDpuCursorFunction "PianoDpuCursor"
+#define kPianoDpuCursorVersion 1u
+
+constexpr uint32_t kPianoDpuCursorMaxDim = 256u;
+constexpr uint32_t kPianoDpuCursorFlagDeferFlush = 1u << 0;  // stage for the immediately following PianoDpuFlip CTL_FLUSH
+
+enum PianoDpuCursorResult : uint32_t {
+  kPianoDpuCursorShown = 0,       // DMA4 staged/latched (or cleanly parked when visible == 0 / off-panel)
+  kPianoDpuCursorOff,             // piano-dpu-hwcursor=0, flip engine not serving, or no cursor stage/arena
+  kPianoDpuCursorYielded,         // CursorYieldCoordinator leased/yielding DMA4 to 2-pipe external DP
+  kPianoDpuCursorUnsupported,     // glyph > 256x256, invalid stride/pixels, or no surface flipped on DPU
+  kPianoDpuCursorPaused,          // panel asleep
+  kPianoDpuCursorFault,           // missed latch, SMMU fault, or underrun (reverted)
+  kPianoDpuCursorVersionMismatch,
+  kPianoDpuCursorResults
+};
+
+struct PianoDpuCursorRequest {
+  uint32_t size;                  // sizeof(PianoDpuCursorRequest)
+  uint32_t version;               // kPianoDpuCursorVersion
+  uint32_t visible;               // 1: overlay glyph over flipped surface; 0: park DMA4
+  uint32_t flags;                 // kPianoDpuCursorFlagDeferFlush
+  uint32_t imageChanged;          // 1: upload pixels to inactive ping-pong slot
+  uint32_t srcRowBytes;           // row pitch of pixels in bytes (when pixels != nullptr)
+  uint64_t surfaceKey;            // opaque cursor surface + glyph generation key
+  const void *pixels;             // premultiplied 'BGRA' top-left glyph pixel; nullptr on pure move/hide
+  uint32_t glyphW, glyphH;        // unclipped glyph width/height (1..256 when visible)
+  int32_t panelX, panelY;         // unclipped glyph top-left on full 3200x2136 panel
+  // out
+  uint32_t result;                // PianoDpuCursorResult
+  uint32_t latchUs;               // flush to latch (0 when deferred or no-op)
+};
+
+inline bool pianoDpuCursorResultFits(uint32_t bytes)
+{
+  return bytes >= offsetof(PianoDpuCursorRequest, result) + sizeof(uint32_t);
+}
+
+inline const char *pianoDpuCursorResultName(uint32_t r)
+{
+  static const char *const names[kPianoDpuCursorResults] = {
+      "shown", "off", "yielded", "unsupported", "paused", "fault", "version"};
+  return r < kPianoDpuCursorResults ? names[r] : "?";
+}
+
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with PianoDpu's IRQ lock held.
 #define kPianoDpuVsyncFunction "PianoDpuVsync"

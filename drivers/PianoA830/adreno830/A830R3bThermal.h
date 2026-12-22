@@ -8,7 +8,8 @@
 #include "Sm8750Tsens.h"
 #include "../../include/PianoBoardTemps.h"
 struct A830R3bThermal {
-    static constexpr uint64_t Lease=250000000,Period=100000000;
+    static constexpr uint64_t Lease=250000000,IdleLease=2500000000ull,Period=100000000;
+    uint64_t leaseNs=Lease;
     /* gpu/daily4: the ladder's top GMU level, the qualified ceiling (7 = 607 MHz; 8 = 660, 9 = 734 on the 660/734 step;
      * gpu/fullopp1: up to 14 = 1100 MHz). */
     uint8_t top=7;
@@ -111,7 +112,7 @@ struct A830R3bThermal {
         const bool fresh=board && b.rounds!=lastRound && b.sample_us[0]>samples[0] && b.sample_us[1]>samples[1];
         if(fresh) {lastRound=b.rounds;samples[0]=b.sample_us[0];samples[1]=b.sample_us[1];freshAt=now;}
         const bool boardLive=board && freshAt && now>=freshAt && now-freshAt<=10000000000ull;
-        healthy=gpu && boardLive && (!last || (now>=last && gap<=Lease));
+        healthy=gpu && boardLive && (!last || (now>=last && gap<=leaseNs));
         if(android)skinTick(skin);
         const bool entry=android?healthy && raw<softDeci && !xoHard:
                                  healthy && raw<800 && b.milli_c[0]<62000 && b.milli_c[1]<37000;

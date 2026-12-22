@@ -33,7 +33,7 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
     if(!programmer || config.bank>63 || !config.asid || config.asid>0xffff || config.slot>127 || config.lpac_slot>127 ||
         config.slot==config.lpac_slot || config.sid==config.lpac_sid || config.sid>0x7fff || config.lpac_sid>0x7fff ||
         (config.aperture_gib!=2 && config.aperture_gib!=4 && config.aperture_gib!=16 && config.aperture_gib!=64 &&
-         config.aperture_gib!=256) || config.output_bits>48)
+         config.aperture_gib!=256 && config.aperture_gib!=512) || config.output_bits>48)
         return kIOReturnBadArgument;
     used_=true;
     IOReturn status=kIOReturnSuccess;
@@ -53,10 +53,13 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
      * 256 GiB aperture with a 38-bit input in paged mode only (tables on demand: the space costs table pages for what it maps; the
      * root stays a level-1 table, 256 of its 512 slots, which the annibale TCR's T0SZ 25 walks unchanged). Without paged mode, or
      * without IDR2.UBS >= 38 bits, it is the 64 GiB request with its fallbacks. */
-    const bool widest=config.aperture_gib==256 && config.paged && smmuInputBits(programmer->id2)>=38;
-    const bool wider=(config.aperture_gib==64 || config.aperture_gib==256) && smmuInputBits(programmer->id2)>=36;
-    const bool wide=(config.aperture_gib==16 || config.aperture_gib==64 || config.aperture_gib==256) && smmuInputBits(programmer->id2)>=34;
-    aperture_=config.aperture_gib==2?uint64_t(GpuApertureBytes2G):widest?uint64_t(GpuApertureBytes256G):wider?uint64_t(GpuApertureBytes64G):
+    const bool max512=config.aperture_gib==512 && config.paged && smmuInputBits(programmer->id2)>=39;
+    const bool widest=(config.aperture_gib==256 || config.aperture_gib==512) && config.paged && smmuInputBits(programmer->id2)>=38;
+    const bool wider=(config.aperture_gib==64 || config.aperture_gib==256 || config.aperture_gib==512) && smmuInputBits(programmer->id2)>=36;
+    const bool wide=(config.aperture_gib==16 || config.aperture_gib==64 || config.aperture_gib==256 || config.aperture_gib==512) &&
+        smmuInputBits(programmer->id2)>=34;
+    aperture_=config.aperture_gib==2?uint64_t(GpuApertureBytes2G):max512?uint64_t(GpuApertureBytes512G):
+        widest?uint64_t(GpuApertureBytes256G):wider?uint64_t(GpuApertureBytes64G):
         wide?uint64_t(GpuApertureBytes16G):uint64_t(GpuApertureBytes);
     size_t pages=config.aperture_gib==2?TablePages2G:wider?TablePages64G:wide?TablePages16G:TablePages;
     /* The BO pool first, while the VM still has long contiguous runs (normally the orchestrator reserved it before CB2; then this
@@ -96,11 +99,13 @@ IOReturn NativeAdrenoGpuContext::bringUp(const NativeAdrenoGpuContextConfig &con
             pc.alias_scratch=alias_scratch_;pc.alias_scratch_entries=AliasScratchEntries;
             uint64_t root=0;
             status=vm_.preparePaged(pc,&root);
-            /* UniXNU-piano (gpu/slots2): the aperture's fallback chain, 256 -> 64 -> 16 -> 4 GiB, for a paged space the VM refused
-             * (its undo leaves it preparable again); the S3/S9 note "gpu aperture GiB" names the aperture built, as for the pools. */
+            /* UniXNU-piano (gpu/slots2): the aperture's fallback chain, 512 -> 256 -> 64 -> 16 -> 4 GiB, for a paged space the VM
+             * refused (its undo leaves it preparable again); the S3/S9 note "gpu aperture GiB" names the aperture built, as for
+             * the pools. */
             while(status && config.aperture_gib!=2 && aperture_>GpuApertureBytes) {
-                aperture_=aperture_>GpuApertureBytes64G?uint64_t(GpuApertureBytes64G):aperture_>GpuApertureBytes16G?
-                    uint64_t(GpuApertureBytes16G):uint64_t(GpuApertureBytes);
+                aperture_=aperture_>GpuApertureBytes256G?uint64_t(GpuApertureBytes256G):
+                    aperture_>GpuApertureBytes64G?uint64_t(GpuApertureBytes64G):
+                    aperture_>GpuApertureBytes16G?uint64_t(GpuApertureBytes16G):uint64_t(GpuApertureBytes);
                 pc.input_bits=inputBits();pc.aperture=aperture_;
                 status=vm_.preparePaged(pc,&root);
             }

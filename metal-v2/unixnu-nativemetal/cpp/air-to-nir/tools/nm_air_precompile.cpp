@@ -20,7 +20,8 @@ namespace {
 constexpr uint32_t kPrecompileSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF |
+    NM_AIR_FLAG_TEX_MIP_TABLE | NM_AIR_FLAG_GFX_BUF_VA_TABLE;
 
 bool precompile_single_sample_enabled(uint32_t chip_id) {
     const char *env = std::getenv("NATIVE_METAL_SINGLE_SAMPLE");
@@ -472,6 +473,7 @@ int main(int argc, char **argv) {
 
     std::unordered_map<std::string, uint32_t> fn_stage_by_name;
     for (uint32_t i = 0; i < fcnt; ++i) {
+        if (!fns[i].name || !fns[i].name[0]) { ++skipped_nobc; continue; }
         if (fns[i].bitcode_size == 0) { ++skipped_nobc; continue; }
         if (fns[i].stage != NM_AIR_STAGE_VERTEX &&
             fns[i].stage != NM_AIR_STAGE_FRAGMENT &&

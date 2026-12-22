@@ -59,8 +59,40 @@ static bool post_blit_wfi_enabled(void) {
     return g_postBlitWfi == 1;
 }
 
+static int g_concurrentResolve = -1;
+static bool concurrent_resolve_enabled(void) {
+    if (g_concurrentResolve < 0) {
+        const char *e = getenv("NM_A830_GMEM_CONCURRENT_RESOLVE");
+        g_concurrentResolve = !(e != NULL && e[0] == '0') ? 1 : 0;
+    }
+    return g_concurrentResolve == 1;
+}
+
+static int g_indirectMulti = -1;
+static bool indirect_multi_enabled(void) {
+    if (g_indirectMulti < 0) {
+        const char *e = getenv("NM_A830_INDIRECT_MULTI");
+        g_indirectMulti = !(e != NULL && e[0] == '0') ? 1 : 0;
+    }
+    return g_indirectMulti == 1;
+}
+
+static int g_pvtmem2x = -1;
+static bool pvtmem_2x_enabled(void) {
+    if (g_pvtmem2x < 0) {
+        const char *e = getenv("NM_A830_PVTMEM_2X");
+        g_pvtmem2x = !(e != NULL && e[0] == '0') ? 1 : 0;
+    }
+    return g_pvtmem2x == 1;
+}
+
 #if defined(NM_V2_HOST_TEST)
-void nmv2_pm4_test_reset_env_caches(void) { g_postBlitWfi = -1; }
+void nmv2_pm4_test_reset_env_caches(void) {
+    g_postBlitWfi = -1;
+    g_concurrentResolve = -1;
+    g_indirectMulti = -1;
+    g_pvtmem2x = -1;
+}
 bool nmv2_pm4_test_post_blit_wfi_enabled(void) { return post_blit_wfi_enabled(); }
 #endif
 
@@ -419,6 +451,39 @@ static uint32_t pack_d32_clear(float v) {
         return f32_bits(0.0f);
     }
     return f32_bits(v);
+}
+
+static uint32_t pack_depth_clear_for_fmt(uint32_t fmt, float v) {
+    if (fmt == NMV2_FMT_DEPTH16_UNORM) {
+        float c = clamp01(v);
+        uint32_t u = (uint32_t)(c * 65535.0f + 0.5f);
+        return (u > 65535u) ? 65535u : u;
+    }
+    return pack_d32_clear(v);
+}
+
+/* Mesa freedreno_util.h fd_calc_guardband(offset, scale, is_a8xx=true):
+ * Computes 9-bit 3.6 fixed-point log2 guardband clip scale so offscreen giant
+ * vector geometry (Maps) is clipped before rasterizer 16-bit fixed-point overflow. */
+static uint32_t calc_a830_guardband_adj(float offset, float scale) {
+    float abs_s = fabsf(scale);
+    if (!(abs_s > 1.0f)) {
+        return 0x1FFu;
+    }
+    /* A8XX guardband limit is [-32768, 32767]. Max safe ratio inside guardband: */
+    const float gb_max = 32767.0f;
+    float max_extent = gb_max - fabsf(offset);
+    if (max_extent < abs_s) {
+        return 0u;
+    }
+    float ratio = max_extent / abs_s;
+    if (!(ratio > 1.0f)) {
+        return 0u;
+    }
+    float lg = log2f(ratio);
+    if (lg <= 0.0f) return 0u;
+    uint32_t fx = (uint32_t)(lg * 64.0f); /* 3.6 fixed point */
+    return (fx > 0x1FFu) ? 0x1FFu : fx;
 }
 
 static bool chip_id_supported(uint64_t chip_id) {
@@ -1527,6 +1592,15 @@ nmv2_status_t nmv2_a830_map_pixel_format(uint32_t pixel_format, nmv2_a830_format
         out_info->is_depth = true;
         return NMV2_OK;
 
+    case NMV2_FMT_DEPTH16_UNORM:
+        out_info->fmt = NMV2_FMT6_16_UNORM;
+        out_info->swap = NMV2_SWAP_WZYX;
+        out_info->r2d_ifmt = NMV2_R2D_INT16;
+        out_info->a2d_out_type = NMV2_OUTPUT_IFMT_2D_UINT;
+        out_info->bpp = 2u;
+        out_info->is_depth = true;
+        return NMV2_OK;
+
     case NMV2_FMT_STENCIL8:
         out_info->fmt = NMV2_FMT6_8_UINT;
         out_info->swap = NMV2_SWAP_WZYX;
@@ -1791,8 +1865,23 @@ nmv2_status_t nmv2_pm4_emit_preamble_a830(nmv2_pm4_stream_t *stream,
                            nmv2_a8xx_sp_const_config(8u, 1u));
     if (st != NMV2_OK) return st;
 
-    /* Initial sysmem CCU + VPC GMEM carveout setup on BR */
+    /* Initial sysmem CCU + VPC GMEM carveout setup on BR, paired with segment-entry
+     * CCU + UCHE clean-then-invalidate so cross-process IOSurface / CPU-updated BOs
+     * never hit stale cache lines from an earlier IB1 segment. Note: WFI below
+     * drains writebacks without emitting CP_WAIT_MEM_WRITES in the preamble. */
     st = emit_thread_control(stream, NMV2_CP_SET_THREAD_BR);
+    if (st != NMV2_OK) return st;
+    st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
+    if (st != NMV2_OK) return st;
+    st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_COLOR);
+    if (st != NMV2_OK) return st;
+    st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
+    if (st != NMV2_OK) return st;
+    st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_DEPTH);
+    if (st != NMV2_OK) return st;
+    st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+    if (st != NMV2_OK) return st;
+    st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
     if (st != NMV2_OK) return st;
     st = emit_ccu_cntl(stream, false);
     if (st != NMV2_OK) return st;
@@ -1893,13 +1982,19 @@ nmv2_status_t nmv2_pm4_emit_segment_end_clean(nmv2_pm4_stream_t *stream,
     if (clean_ccu_color) {
         st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
         if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_COLOR);
+        if (st != NMV2_OK) return st;
     }
     if (clean_ccu_depth) {
         st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
         if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_DEPTH);
+        if (st != NMV2_OK) return st;
     }
     if (clean_uche) {
         st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
         if (st != NMV2_OK) return st;
     }
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
@@ -2364,12 +2459,13 @@ nmv2_status_t nmv2_pm4_emit_clear_2d(nmv2_pm4_stream_t *stream,
     return emit_clear_2d_raw(stream, surface, &finfo, rect, clear_dw);
 }
 
-nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces(nmv2_pm4_stream_t *stream,
-                                             const nmv2_surface_desc_t *src,
-                                             const nmv2_rect_t *src_rect,
-                                             const nmv2_surface_desc_t *dst,
-                                             const nmv2_rect_t *dst_rect,
-                                             bool linear_filter) {
+nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
+                                                const nmv2_surface_desc_t *src,
+                                                const nmv2_rect_t *src_rect,
+                                                const nmv2_surface_desc_t *dst,
+                                                const nmv2_rect_t *dst_rect,
+                                                bool linear_filter,
+                                                bool emit_post_sync) {
     nmv2_a830_format_info_t sinfo, dinfo;
     nmv2_status_t st = validate_surface(src, &sinfo);
     if (st != NMV2_OK || sinfo.is_depth) return NMV2_ERR_INVALID_ARG;
@@ -2484,6 +2580,10 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_BLIT, &blit_op, 1u);
     if (st != NMV2_OK) return st;
 
+    if (!emit_post_sync) {
+        return NMV2_OK;
+    }
+
     st = emit_event7(stream, NMV2_EV_CCU_RESOLVE_CLEAN);
     if (st != NMV2_OK) return st;
     st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
@@ -2497,6 +2597,15 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
     if (st != NMV2_OK) return st;
     return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+}
+
+nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces(nmv2_pm4_stream_t *stream,
+                                             const nmv2_surface_desc_t *src,
+                                             const nmv2_rect_t *src_rect,
+                                             const nmv2_surface_desc_t *dst,
+                                             const nmv2_rect_t *dst_rect,
+                                             bool linear_filter) {
+    return nmv2_pm4_emit_blit_2d_surfaces_ex(stream, src, src_rect, dst, dst_rect, linear_filter, true);
 }
 
 nmv2_status_t nmv2_pm4_emit_blit_2d(nmv2_pm4_stream_t *stream, const nmv2_blit_desc_t *blit) {
@@ -2593,6 +2702,13 @@ static enum nmv2_a3xx_msaa_samples map_msaa_samples_u32(uint32_t samples) {
     return NMV2_MSAA_ONE;
 }
 
+static inline bool rp_color_slot_is_empty(const nmv2_render_pass_desc_t *desc, uint32_t i) {
+    return desc->color[i].surface.bo == NULL &&
+           (desc->color_surface_flags[i] & NMV2_SURFACE_FLAG_MEMORYLESS) == 0u &&
+           desc->color[i].surface.format == NMV2_FMT_INVALID &&
+           desc->color_resolve[i].bo == NULL;
+}
+
 static bool rp_has_memoryless_attachment(const nmv2_render_pass_desc_t *desc) {
     if (!desc) return false;
     for (uint32_t i = 0; i < desc->color_count && i < NMV2_MAX_COLOR_RTS; i++) {
@@ -2623,6 +2739,7 @@ static bool rp_prefers_gmem_m3(const nmv2_render_pass_desc_t *desc) {
         return true;
     }
     for (uint32_t i = 0; i < desc->color_count && i < NMV2_MAX_COLOR_RTS; i++) {
+        if (rp_color_slot_is_empty(desc, i)) continue;
         if ((desc->color_surface_flags[i] & NMV2_SURFACE_FLAG_TRANSIENT) != 0u &&
             desc->color[i].load_action != NMV2_LOAD_LOAD &&
             desc->color[i].store_action != NMV2_STORE_STORE) {
@@ -3007,7 +3124,14 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
     bool stencil_present = (desc->stencil_surface.bo != NULL) ||
                            ((desc->stencil_surface_flags & NMV2_SURFACE_FLAG_MEMORYLESS) != 0u &&
                             desc->stencil_surface.format != NMV2_FMT_INVALID);
-    if (desc->color_count == 0u && !depth_present && !stencil_present) {
+    bool any_live_color = false;
+    for (uint32_t i = 0; i < desc->color_count; i++) {
+        if (!rp_color_slot_is_empty(desc, i)) {
+            any_live_color = true;
+            break;
+        }
+    }
+    if (!any_live_color && !depth_present && !stencil_present) {
         return NMV2_ERR_INVALID_ARG;
     }
 
@@ -3023,6 +3147,7 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
     bool has_resolve_action = ((desc->rp_flags & NMV2_RP_FLAG_HAS_RESOLVE) != 0u);
 
     for (uint32_t i = 0; i < desc->color_count; i++) {
+        if (rp_color_slot_is_empty(desc, i)) continue;
         bool has_res_target = (desc->color_resolve[i].bo != NULL);
         if (has_res_target) {
             nmv2_a830_format_info_t rinfo;
@@ -3143,8 +3268,11 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
                 uint32_t csamp = s->sample_count ? s->sample_count : eff_samples;
                 if (eff_samples > csamp) csamp = eff_samples;
                 uint32_t cpp = rt_info[i].bpp * csamp;
-                uint32_t req_stride = ((s->width + 15u) & ~15u) * cpp;
-                uint64_t req_bytes = (uint64_t)s->stride_bytes * (((uint64_t)s->height + 3ULL) & ~3ULL);
+                const bool exact_store_ok = (csamp <= 1u) && (desc->color[i].load_action != NMV2_LOAD_LOAD);
+                uint32_t req_stride = exact_store_ok ? (s->width * cpp) : (((s->width + 15u) & ~15u) * cpp);
+                uint64_t req_bytes = exact_store_ok
+                    ? ((uint64_t)(s->height > 0u ? (s->height - 1u) : 0u) * (uint64_t)s->stride_bytes + (uint64_t)req_stride)
+                    : ((uint64_t)s->stride_bytes * (((uint64_t)s->height + 3ULL) & ~3ULL));
                 if ((s->stride_bytes & 63u) != 0u || s->stride_bytes < req_stride ||
                     (s->bo->size > 0ULL && (s->offset > s->bo->size || req_bytes > s->bo->size - s->offset))) {
                     linear_16x4_ok = false;
@@ -3215,6 +3343,7 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
      * excluding 96 and 288. */
     uint32_t min_cpp = 0u;
     for (uint32_t i = 0u; i < desc->color_count; i++) {
+        if (rp_color_slot_is_empty(desc, i)) continue;
         uint32_t csamp = desc->color[i].surface.sample_count
                              ? desc->color[i].surface.sample_count
                              : eff_samples;
@@ -3284,6 +3413,7 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
 
         bool overflow = false;
         for (uint32_t i = 0; i < desc->color_count; i++) {
+            if (rp_color_slot_is_empty(desc, i)) continue;
             uint32_t csamp = desc->color[i].surface.sample_count
                                  ? desc->color[i].surface.sample_count
                                  : eff_samples;
@@ -3443,12 +3573,20 @@ void nmv2_pm4_build_fbfetch_tex_desc(const nmv2_gmem_plan_t *plan,
     const uint32_t tex_line_bits = plan->tile_w * plan->color_gmem_cpp[rt_idx] * 8u;
 
     memset(out_dw, 0, sizeof(uint32_t) * 16u); /* desc[8..15] = 0 */
+    if (plan->color_gmem_cpp[rt_idx] == 0u || surf->format == NMV2_FMT_INVALID) {
+        return;
+    }
+    /* G-P0-10: A8_UNORM stores alpha in channel X in GMEM (WZYX), so fb_fetch must swizzle (0,0,0,X). */
+    const bool is_a8 = (surf->format == NMV2_FMT_A8_UNORM);
+    const enum nmv2_a8xx_tex_swiz swz_r = is_a8 ? NMV2_A8XX_SWIZ_ZERO : NMV2_A8XX_SWIZ_X;
+    const enum nmv2_a8xx_tex_swiz swz_g = is_a8 ? NMV2_A8XX_SWIZ_ZERO : NMV2_A8XX_SWIZ_Y;
+    const enum nmv2_a8xx_tex_swiz swz_b = is_a8 ? NMV2_A8XX_SWIZ_ZERO : NMV2_A8XX_SWIZ_Z;
+    const enum nmv2_a8xx_tex_swiz swz_a = is_a8 ? NMV2_A8XX_SWIZ_X    : NMV2_A8XX_SWIZ_W;
     out_dw[0] = nmv2_a8xx_tex_memobj_0(base_addr);
     out_dw[1] = nmv2_a8xx_tex_memobj_1(base_addr, NMV2_TEX_2D, depth);
     out_dw[2] = nmv2_a8xx_tex_memobj_2(desc->render_width, desc->render_height, msaa);
     out_dw[3] = nmv2_a8xx_tex_memobj_3(rt_info[rt_idx].fmt, NMV2_SWAP_WZYX,
-                                       NMV2_A8XX_SWIZ_X, NMV2_A8XX_SWIZ_Y,
-                                       NMV2_A8XX_SWIZ_Z, NMV2_A8XX_SWIZ_W);
+                                       swz_r, swz_g, swz_b, swz_a);
     out_dw[4] = nmv2_a8xx_tex_memobj_4(NMV2_TILE6_2, 0u, 0u, 0u,
                                        rt_info[rt_idx].is_srgb ? 1u : 0u, 0ULL);
     out_dw[5] = nmv2_a8xx_tex_memobj_5(0ULL, 0u, 0u, 0u);
@@ -3462,9 +3600,13 @@ nmv2_status_t nmv2_pm4_build_fbfetch_desc_table(const nmv2_gmem_plan_t *plan,
                                                 uint32_t eff_samples,
                                                 uint32_t out_table_dwords[1008u])
 {
-    /* 63 slots * 16 dwords = 4032 B; fb-read slots 55..62 at (55+rt)*16 dwords. */
-    memset(out_table_dwords, 0, sizeof(uint32_t) * 1008u);
+    /* G-P0-1: Only zero unused prefix once and populate fb-read slots 55..62 (512 B active). */
+    memset(out_table_dwords, 0, sizeof(uint32_t) * (55u * 16u));
+    memset(&out_table_dwords[55u * 16u], 0, sizeof(uint32_t) * (8u * 16u));
     for (uint32_t rt = 0u; rt < desc->color_count && rt < NMV2_MAX_COLOR_RTS; rt++) {
+        if (plan->color_gmem_cpp[rt] == 0u || desc->color[rt].surface.format == NMV2_FMT_INVALID) {
+            continue;
+        }
         nmv2_pm4_build_fbfetch_tex_desc(plan, desc, rt_info, eff_samples, rt,
                                         &out_table_dwords[(55u + rt) * 16u]);
     }
@@ -3494,11 +3636,19 @@ nmv2_status_t nmv2_pm4_build_fbfetch_tex_desc_for_rp(const nmv2_gmem_plan_t *pla
     if (!plan || !desc || !out_dw || rt_idx >= desc->color_count || rt_idx >= NMV2_MAX_COLOR_RTS) {
         return NMV2_ERR_INVALID_ARG;
     }
+    /* G-P0-10: Sparse nil / Memoryless MRT slot yields an all-zero descriptor instead of failing the pass. */
+    if (desc->color[rt_idx].surface.format == NMV2_FMT_INVALID || plan->color_gmem_cpp[rt_idx] == 0u) {
+        memset(out_dw, 0, sizeof(uint32_t) * 16u);
+        return NMV2_OK;
+    }
     nmv2_a830_format_info_t rt_info[NMV2_MAX_COLOR_RTS];
     memset(rt_info, 0, sizeof(rt_info));
-    for (uint32_t i = 0u; i < desc->color_count && i < NMV2_MAX_COLOR_RTS; i++) {
-        nmv2_status_t vst = validate_surface(&desc->color[i].surface, &rt_info[i]);
+    if (desc->color[rt_idx].surface.bo != NULL) {
+        nmv2_status_t vst = validate_surface(&desc->color[rt_idx].surface, &rt_info[rt_idx]);
         if (vst != NMV2_OK) return vst;
+    } else {
+        nmv2_status_t fst = nmv2_a830_map_pixel_format(desc->color[rt_idx].surface.format, &rt_info[rt_idx]);
+        if (fst != NMV2_OK) return fst;
     }
     const uint32_t eff_samples = (desc->sample_count != 0u) ? desc->sample_count : 1u;
     nmv2_pm4_build_fbfetch_tex_desc(plan, desc, rt_info, eff_samples, rt_idx, out_dw);
@@ -3845,6 +3995,7 @@ static nmv2_status_t emit_sysmem_msaa_preclear_a830(nmv2_pm4_stream_t *stream,
     memset(cdesc.color_resolve, 0, sizeof(cdesc.color_resolve));
     cdesc.rp_flags &= ~(NMV2_RP_FLAG_HAS_RESOLVE | NMV2_RP_FLAG_USES_FB_FETCH);
     for (uint32_t i = 0u; i < cdesc.color_count; i++) {
+        if (rp_color_slot_is_empty(&cdesc, i)) continue;
         if (cdesc.color[i].load_action != NMV2_LOAD_CLEAR) {
             cdesc.color[i].load_action = NMV2_LOAD_DONT_CARE;
             cdesc.color[i].store_action = NMV2_STORE_DONT_CARE;
@@ -3919,7 +4070,14 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
     bool stencil_present = (desc->stencil_surface.bo != NULL) ||
                            ((desc->stencil_surface_flags & NMV2_SURFACE_FLAG_MEMORYLESS) != 0u &&
                             desc->stencil_surface.format != NMV2_FMT_INVALID);
-    if (desc->color_count == 0u && !depth_present && !stencil_present) {
+    bool any_live_color = false;
+    for (uint32_t i = 0; i < desc->color_count; i++) {
+        if (!rp_color_slot_is_empty(desc, i)) {
+            any_live_color = true;
+            break;
+        }
+    }
+    if (!any_live_color && !depth_present && !stencil_present) {
         return NMV2_ERR_INVALID_ARG;
     }
 
@@ -3928,6 +4086,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
     bool rt_has_backing[NMV2_MAX_COLOR_RTS];
     memset(rt_has_backing, 0, sizeof(rt_has_backing));
     for (uint32_t i = 0; i < desc->color_count; i++) {
+        if (rp_color_slot_is_empty(desc, i)) continue;
         nmv2_status_t st = validate_rp_attachment(&desc->color[i].surface,
                                                   desc->color_surface_flags[i],
                                                   desc->color[i].load_action,
@@ -4000,6 +4159,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         const uint32_t eff_s = desc->sample_count ? desc->sample_count : 1u;
         bool any_msaa_clear = false;
         for (uint32_t i = 0; i < desc->color_count; i++) {
+            if (rp_color_slot_is_empty(desc, i)) continue;
             uint32_t smp_i = desc->color[i].surface.sample_count ? desc->color[i].surface.sample_count : eff_s;
             if (desc->color[i].load_action == NMV2_LOAD_CLEAR && smp_i > 1u) { any_msaa_clear = true; break; }
         }
@@ -4023,6 +4183,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         /* Perform A2D sysmem clears prior to entering RM6_DIRECT_RENDER (skipped for the
          * attachments the GMEM pre-clear already covered). */
         for (uint32_t i = 0; i < desc->color_count; i++) {
+            if (rp_color_slot_is_empty(desc, i)) continue;
             if (desc->color[i].load_action != NMV2_LOAD_CLEAR || gmem_precleared) continue;
             uint32_t smp = desc->color[i].surface.sample_count ? desc->color[i].surface.sample_count : eff_s;
             nmv2_rect_t area = { 0u, 0u, desc->render_width, desc->render_height };
@@ -4052,7 +4213,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             nmv2_rect_t area = { 0u, 0u, desc->render_width, desc->render_height };
             if (area.width > desc->depth_surface.width) area.width = desc->depth_surface.width;
             if (area.height > desc->depth_surface.height) area.height = desc->depth_surface.height;
-            uint32_t dclear[4] = { pack_d32_clear((float)desc->clear_depth), 0u, 0u, 0u };
+            uint32_t dclear[4] = { pack_depth_clear_for_fmt(desc->depth_surface.format, (float)desc->clear_depth), 0u, 0u, 0u };
             st = emit_clear_2d_raw(stream, &desc->depth_surface, &dinfo, &area, dclear);
             if (st != NMV2_OK) return st;
         }
@@ -4179,10 +4340,12 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
      * RB_MRT_BUF_INFO/SP_PS_MRT_REG values, saving 2 packets per dead slot
      * per pass (the upstream 16k-dead-PM4-words-per-frame MRT item). */
     uint32_t srgb_mask = 0u;
+    uint32_t live_mrt_mask = 0u;
     uint32_t b6_mrt_mode = nmv2_pm4_ws_gmem_mode();
     uint32_t b6_old_zero_mask = stream->mrt_zero_mask;
     for (uint32_t i = 0; i < NMV2_MAX_COLOR_RTS; i++) {
-        if (i < desc->color_count) {
+        if (i < desc->color_count && !rp_color_slot_is_empty(desc, i)) {
+            live_mrt_mask |= (1u << i);
             const nmv2_surface_desc_t *surf = &desc->color[i].surface;
             uint64_t va = rt_has_backing[i] ? surface_iova(surf) : 0ULL;
             enum nmv2_a6xx_tile_mode tile = (rt_has_backing[i] && surf->tiled) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
@@ -4221,12 +4384,8 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         }
     }
     if (b6_mrt_mode >= 8u) {
-        /* After this pass every slot >= color_count is zero (zeroed now or
-         * skipped-while-zero); slots < color_count are in use. */
-        uint32_t active_mask = (desc->color_count >= NMV2_MAX_COLOR_RTS)
-                                 ? 0xFFu
-                                 : ((1u << desc->color_count) - 1u);
-        stream->mrt_zero_mask = (~active_mask) & 0xFFu;
+        /* After this pass every non-live slot (including pruned sparse slots) is zero. */
+        stream->mrt_zero_mask = (~live_mrt_mask) & 0xFFu;
     } else {
         /* agy Non-Blocking (2026-12-16): mode<8 never consults the mask;
          * clear it so a later 8->0->8 hot-switch on the same stream cannot
@@ -4256,6 +4415,8 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
     /* Depth/stencil binding (A830 requires TILE6_3 on depth/stencil surfaces) */
     if (depth_present) {
         enum nmv2_a6xx_tile_mode dtile = NMV2_TILE6_3;
+        enum nmv2_a6xx_depth_format hw_dfmt =
+            (desc->depth_surface.format == NMV2_FMT_DEPTH16_UNORM) ? NMV2_DEPTH6_16 : NMV2_DEPTH6_32;
         uint64_t zva = depth_has_backing ? surface_iova(&desc->depth_surface) : 0ULL;
         uint32_t z_pitch = depth_has_backing ? ((desc->depth_surface.stride_bytes >> 6) & 0x3FFFu) : 0u;
         uint32_t z_ah = (desc->depth_surface.height + 15u) & ~15u;
@@ -4263,7 +4424,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
                              ? (uint32_t)(((uint64_t)desc->depth_surface.stride_bytes * (uint64_t)z_ah) >> 6)
                              : 0u;
         uint32_t d_regs[6] = {
-            (uint32_t)NMV2_DEPTH6_32 | (((uint32_t)dtile & 0x3u) << 5),
+            (uint32_t)hw_dfmt | (((uint32_t)dtile & 0x3u) << 5),
             z_pitch,
             z_arr,
             (uint32_t)(zva & 0xFFFFFFFFu),
@@ -4272,7 +4433,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         };
         st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_DEPTH_BUFFER_INFO, d_regs, 6u);
         if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, NMV2_DEPTH6_32);
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)hw_dfmt);
         if (st != NMV2_OK) return st;
     } else {
         uint32_t dz[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
@@ -4341,6 +4502,7 @@ gmem_tile_clear_load:
         if (cl_x2 > bin_max_x) cl_x2 = bin_max_x;
         if (cl_y2 > bin_max_y) cl_y2 = bin_max_y;
         for (uint32_t i = 0; i < desc->color_count; i++) {
+            if (rp_color_slot_is_empty(desc, i)) continue;
             const nmv2_surface_desc_t *csurf = &desc->color[i].surface;
             enum nmv2_a3xx_msaa_samples gmsaa = map_msaa_samples_u32(
                 csurf->sample_count ? csurf->sample_count : eff_samples);
@@ -4372,7 +4534,7 @@ gmem_tile_clear_load:
             enum nmv2_a3xx_msaa_samples dmsaa = map_msaa_samples_u32(
                 desc->depth_surface.sample_count ? desc->depth_surface.sample_count : eff_samples);
             if (desc->depth_load_action == NMV2_LOAD_CLEAR) {
-                uint32_t ddw[4] = { pack_d32_clear((float)desc->clear_depth), 0u, 0u, 0u };
+                uint32_t ddw[4] = { pack_depth_clear_for_fmt(desc->depth_surface.format, (float)desc->clear_depth), 0u, 0u, 0u };
                 st = emit_rb_resolve_attachment(stream, NMV2_BLIT_EVENT_CLEAR,
                                                 depth_has_backing ? &desc->depth_surface : NULL, &dinfo,
                                                 plan->depth_gmem_offset, dmsaa,
@@ -4521,6 +4683,7 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
             if (al_x2 > bin_max_x) al_x2 = bin_max_x;
             if (al_y2 > bin_max_y) al_y2 = bin_max_y;
             for (uint32_t i = 0; i < desc->color_count; i++) {
+                if (rp_color_slot_is_empty(desc, i)) continue;
                 const nmv2_surface_desc_t *csurf = &desc->color[i].surface;
                 nmv2_store_action_t sa = desc->color[i].store_action;
                 enum nmv2_a3xx_msaa_samples gmsaa = map_msaa_samples_u32(
@@ -4531,7 +4694,8 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
                     nmv2_a830_format_info_t finfo;
                     st = validate_surface(csurf, &finfo);
                     if (st != NMV2_OK) return st;
-                    if (is_unaligned_16x4 && csurf->sample_count <= 1u && eff_samples <= 1u) {
+                    const bool surf_padded_16x4 = nmv2_surf_can_align_16x4(csurf, finfo.bpp, al_x2, al_y2);
+                    if ((is_unaligned_16x4 || !surf_padded_16x4) && csurf->sample_count <= 1u && eff_samples <= 1u) {
                         st = emit_gmem_store_cp_blit_a830(stream, csurf, &finfo,
                                                           plan->color_gmem_offset[i], plan->tile_w,
                                                           plan->color_gmem_cpp[i], gmsaa, wx, wy,
@@ -4636,11 +4800,14 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
         }
 
         if (gphase == NMV2_GMEM_PHASE_TILE_FAST) {
-            /* P2 Step 1 Q4 (4 Carbon / Mesa tu_cmd_buffer.cc:3921-3923):
-             * 1x WFI + RM6_BIN_RENDER_END only; keep GMEM active, skip 0x1a / CCU_INV / UCHE wipe. */
-            st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
-            if (st != NMV2_OK) return st;
-            b6_on_wfi(stream);
+            /* G-P1-1: KMD RB_CCU_CNTL=0x68 + EV_CCU_END_RESOLVE_GROUP (0x1f) hardware-interlocks
+             * GMEM resolve groups across tiles (Turnip Concurrent Resolve). Only fb_fetch passes
+             * (where TPL1 samples GMEM directly) or NM_A830_GMEM_CONCURRENT_RESOLVE=0 need WFI. */
+            if (((desc->rp_flags & NMV2_RP_FLAG_USES_FB_FETCH) != 0u) || !concurrent_resolve_enabled()) {
+                st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+                if (st != NMV2_OK) return st;
+                b6_on_wfi(stream);
+            }
             return emit_marker(stream, NMV2_RM6_BIN_RENDER_END, false);
         }
 
@@ -4900,6 +5067,11 @@ static nmv2_status_t emit_draw_blend_state(nmv2_pm4_stream_t *stream,
     uint32_t a2o      = (cabi && cabi->has_cabi_linkage && cabi->alpha_to_one) ? 1u : 0u;
     const uint32_t eff_samples = (cabi && cabi->rp_sample_count > 1u) ? (uint32_t)cabi->rp_sample_count : 1u;
     const uint32_t eff_sample_mask = (eff_samples > 1u && eff_samples <= 8u) ? ((1u << eff_samples) - 1u) : 0xFFFFu;
+    /* PR #92: Under CABI MRT tracking (has_cabi_mrt), any MRT index omitted from
+     * color_blend_mask is unbound/nil in the active render pass and MUST disable
+     * COMPONENT_ENABLE (0u) rather than enabling 4-channel writes to a null RT VA.
+     * Legacy non-CABI direct encoder tests without cabi->has_cabi_mrt keep (0xFu << 7). */
+    const uint32_t inactive_mrt_w0 = (cabi && cabi->has_cabi_mrt) ? 0u : (0xFu << 7);
     if (draw->color_blend_mask == 0u) {
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_BLEND_CNTL,
                                nmv2_a8xx_rb_blend_cntl(0u, 0u, dual_src, a2c, a2o, eff_sample_mask));
@@ -4908,11 +5080,11 @@ static nmv2_status_t emit_draw_blend_state(nmv2_pm4_stream_t *stream,
                                nmv2_a8xx_sp_blend_cntl(0u, 0u, dual_src, a2c, a2o));
         if (st != NMV2_OK) return st;
 
-        uint32_t mrt_ctrl[2] = { (0xFu << 7), 0u };
+        uint32_t mrt_ctrl[2] = { inactive_mrt_w0, 0u };
         for (uint32_t i = 0; i < NMV2_MAX_COLOR_RTS; i++) {
             st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_MRT_CONTROL(i), mrt_ctrl, 2u);
             if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_SP_MRT_BLEND_CNTL(i), (0xFu << 7));
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_SP_MRT_BLEND_CNTL(i), inactive_mrt_w0);
             if (st != NMV2_OK) return st;
         }
         return NMV2_OK;
@@ -4948,9 +5120,9 @@ static nmv2_status_t emit_draw_blend_state(nmv2_pm4_stream_t *stream,
                                                              src_a, alpha_op, dst_a);
             sp_mrts[i] = nmv2_a8xx_sp_mrt_blend_cntl(en, en, wmask);
         } else {
-            mrt_ctrls[i][0] = (0xFu << 7);
+            mrt_ctrls[i][0] = inactive_mrt_w0;
             mrt_ctrls[i][1] = 0u;
-            sp_mrts[i] = (0xFu << 7);
+            sp_mrts[i] = inactive_mrt_w0;
         }
     }
 
@@ -5163,11 +5335,20 @@ static nmv2_status_t emit_cabi_pvtmem_a830(nmv2_pm4_stream_t *stream,
     uint32_t param = 0u, sz = 0u, stack = 0u;
     uint64_t base = 0ULL;
     if (per_item > 0u && va != 0ULL) {
+        uint32_t eff_total_sp = total_sp;
+        if (eff_total_sp == 0u) {
+            uint64_t pf = nmv2_pvtmem_next_pow2(nmv2_pvtmem_align(per_item, 512ULL));
+            uint64_t slots = (per_wave != 0u && pvtmem_2x_enabled()) ? 8192ULL : 4096ULL;
+            uint64_t req_sp = nmv2_pvtmem_align(pf * slots, 4096ULL);
+            if (req_sp <= 0x3FFFF000ULL) {
+                eff_total_sp = (uint32_t)req_sp;
+            }
+        }
         /* 4 Carbon §2a: ceiling shifts to prevent small-size truncation to 0 */
         param = ((per_item + 511u) >> 9u) & 0xFFu;
         base  = va;
-        sz    = (((total_sp + 4095u) >> 12u) & 0x3FFFFu) | (per_wave ? (1u << 31) : 0u);
-        stack = ((total_sp + 2047u) >> 11u) & 0x7FFFFu;
+        sz    = (((eff_total_sp + 4095u) >> 12u) & 0x3FFFFu) | (per_wave ? (1u << 31) : 0u);
+        stack = ((eff_total_sp + 2047u) >> 11u) & 0x7FFFFu;
     }
     nmv2_status_t st = nmv2_pm4_emit_reg(stream, reg_param, param);
     if (st != NMV2_OK) return st;
@@ -5251,6 +5432,8 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     if (draw->memory_barrier_mask & NMV2_BARRIER_FB_FETCH) {
         st = emit_event7(stream, NMV2_EV_CCU_FLUSH_COLOR);
         if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+        if (st != NMV2_OK) return st;
         st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
         if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
@@ -5261,10 +5444,14 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     bool has_poly_offset = (draw->depth_bias != 0.0f ||
                             draw->depth_bias_slope_scale != 0.0f ||
                             draw->depth_bias_clamp != 0.0f);
+    /* G-P2-1: Negative viewport height (ANGLE OpenGL Y-flip) or negative width inverts screen winding. */
+    bool flip_winding = ((draw->viewport.width < 0.0) != (draw->viewport.height < 0.0));
+    bool eff_cw = (draw->winding == NMV2_WINDING_CW);
+    if (flip_winding) eff_cw = !eff_cw;
     uint32_t su_cntl = nmv2_a8xx_gras_su_cntl(
         draw->cull_mode == NMV2_CULL_FRONT ? 1u : 0u,
         draw->cull_mode == NMV2_CULL_BACK  ? 1u : 0u,
-        draw->winding == NMV2_WINDING_CW   ? 1u : 0u,
+        eff_cw ? 1u : 0u,
         1u, /* linehalfwidth 1.0px */
         has_poly_offset ? 1u : 0u);
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_CNTL, su_cntl);
@@ -5359,16 +5546,25 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     if (st != NMV2_OK) return st;
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_VIEWPORT_ZCLAMP_MAX(0), zclamp[1]);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_CL_GUARDBAND_CLIP_ADJ, 0x01FF01FFu);
+    uint32_t gbh = draw->has_explicit_guardband ? (draw->guardband_horz & 0x1FFu)
+                                                : calc_a830_guardband_adj(xoff, xscale);
+    uint32_t gbv = draw->has_explicit_guardband ? (draw->guardband_vert & 0x1FFu)
+                                                : calc_a830_guardband_adj(yoff, yscale);
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_CL_GUARDBAND_CLIP_ADJ,
+                           (gbh & 0x1FFu) | ((gbv & 0x1FFu) << 10u));
     if (st != NMV2_OK) return st;
 
     uint32_t sc_x1 = draw->scissor.x;
     uint32_t sc_y1 = draw->scissor.y;
     uint32_t sc_x2 = (draw->scissor.width > 0u) ? (sc_x1 + draw->scissor.width - 1u) : 0u;
     uint32_t sc_y2 = (draw->scissor.height > 0u) ? (sc_y1 + draw->scissor.height - 1u) : 0u;
+    /* G-P0-9: Empty 0x0 scissor with UAV side effects encodes inverted degenerate rect (1,1)..(0,0),
+     * NEVER full-screen 0x7FFF! (Non-UAV 0x0 scissor draws are already elided in pm4_a830_cabi.cpp.) */
     if (draw->scissor.width == 0u || draw->scissor.height == 0u) {
-        sc_x2 = 0x7FFFu;
-        sc_y2 = 0x7FFFu;
+        sc_x1 = 1u;
+        sc_y1 = 1u;
+        sc_x2 = 0u;
+        sc_y2 = 0u;
     }
     uint32_t sc_regs[2] = {
         nmv2_a8xx_pack_xy16(sc_x1, sc_y1),
@@ -5419,25 +5615,12 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     const nmv2_ir3_shader_t *vs = draw->vs;
     const nmv2_ir3_shader_t *fs = draw->fs;
 
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_SP_UPDATE_CNTL,
-                           NMV2_A8XX_SP_UPDATE_CNTL_VS_STATE |
-                           (fs ? NMV2_A8XX_SP_UPDATE_CNTL_FS_STATE : 0u));
-    if (st != NMV2_OK) return st;
-
     uint32_t vs_constlen = vs->constlen_vec4;
     if (cabi && cabi->vs_const_max_vec4 > vs_constlen) vs_constlen = cabi->vs_const_max_vec4;
     vs_constlen = (vs_constlen + 3u) & ~3u;
     if (cabi && vs_constlen < 8u) vs_constlen = 8u;
     if (vs_constlen > 508u) vs_constlen = 508u;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_VS_CONST_CONFIG,
-                           nmv2_a8xx_sp_const_config(vs_constlen, 1u));
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_HS_CONST_CONFIG, 0u);
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_DS_CONST_CONFIG, 0u);
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_GS_CONST_CONFIG, 0u);
-    if (st != NMV2_OK) return st;
+
     uint32_t fs_constlen = fs ? fs->constlen_vec4 : 0u;
     if (fs && cabi && cabi->fs_const_max_vec4 > fs_constlen) fs_constlen = cabi->fs_const_max_vec4;
     if (fs) {
@@ -5445,21 +5628,6 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
         if (cabi && fs_constlen < 4u) fs_constlen = 4u;
         if (vs_constlen + fs_constlen > 512u) fs_constlen = 512u - vs_constlen;
     }
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_PS_CONST_CONFIG,
-                           fs ? nmv2_a8xx_sp_const_config(fs_constlen, 1u) : 0u);
-    if (st != NMV2_OK) return st;
-
-    uint32_t vs_ntex = 0u;
-    uint32_t vs_bindless = vs->uses_bindless ? 0xFu : 0u;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_CONFIG,
-                           nmv2_a8xx_sp_xs_config(1u, vs_ntex, 0u, 0u, vs_bindless));
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_HS_CONFIG, 0u);
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_DS_CONFIG, 0u);
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_GS_CONFIG, 0u);
-    if (st != NMV2_OK) return st;
 
     uint32_t fs_ntex = 0u;
     uint32_t fs_nsamp = 0u;
@@ -5473,124 +5641,160 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     uint32_t fb_ntex = (cabi && cabi->fb_fetch_ntex <= 8u && draw->fs_texture_mask == 0u)
                        ? cabi->fb_fetch_ntex : 0u;
     uint32_t sp_ps_ntex = (fb_ntex > fs_ntex) ? fb_ntex : fs_ntex;
-    uint32_t fs_bindless = (fs && fs->uses_bindless) ? 0xFu : 0u;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CONFIG,
-                           fs ? nmv2_a8xx_sp_xs_config(1u, sp_ps_ntex, fs_nsamp, 0u, fs_bindless) : 0u);
-    if (st != NMV2_OK) return st;
+    const bool skip_sp_cfg = (cabi != NULL && cabi->skip_sp_config != 0u && !has_fs_tex);
+    const bool skip_pso_imm = (cabi != NULL && cabi->skip_pso_immutable != 0u);
 
-    uint32_t vs_half_fp = (vs->max_half_reg >= 0) ? (uint32_t)(vs->max_half_reg + 1) : 0u;
-    uint32_t vs_full_fp = (vs->max_full_reg >= 0) ? (uint32_t)(vs->max_full_reg + 1) : 0u;
-    uint32_t vs_instrlen = vs->instrlen
-                               ? vs->instrlen
-                               : ((vs->code_dwords + 31u) / 32u);
-    if (vs_instrlen == 0u) vs_instrlen = 1u;
+    if (!skip_sp_cfg) {
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_SP_UPDATE_CNTL,
+                               NMV2_A8XX_SP_UPDATE_CNTL_VS_STATE |
+                               (fs ? NMV2_A8XX_SP_UPDATE_CNTL_FS_STATE : 0u));
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_VS_CONST_CONFIG,
+                               nmv2_a8xx_sp_const_config(vs_constlen, 1u));
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_HS_CONST_CONFIG, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_DS_CONST_CONFIG, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_GS_CONST_CONFIG, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_PS_CONST_CONFIG,
+                               fs ? nmv2_a8xx_sp_const_config(fs_constlen, 1u) : 0u);
+        if (st != NMV2_OK) return st;
 
-    uint32_t vs_merged = cabi ? 1u : (vs->merged_regs ? 1u : 0u);
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_CNTL_0,
-                           nmv2_a8xx_sp_vs_cntl_0(vs_half_fp, vs_full_fp,
-                                                  shader_branchstack_hw(vs), vs_merged,
-                                                  0u /* fix6: force early_preamble=0 */));
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_INSTR_SIZE, vs_instrlen);
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg64(stream, NMV2_REG_A6XX_SP_VS_BASE, draw->vs_iova);
-    if (st != NMV2_OK) return st;
-    if (cabi && cabi->has_cabi_pvtmem) {
-        st = emit_cabi_pvtmem_a830(stream,
+        uint32_t vs_ntex = 0u;
+        uint32_t vs_bindless = vs->uses_bindless ? 0xFu : 0u;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_CONFIG,
+                               nmv2_a8xx_sp_xs_config(1u, vs_ntex, 0u, 0u, vs_bindless));
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_HS_CONFIG, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_DS_CONFIG, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_GS_CONFIG, 0u);
+        if (st != NMV2_OK) return st;
+
+        uint32_t fs_bindless = (fs && fs->uses_bindless) ? 0xFu : 0u;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CONFIG,
+                               fs ? nmv2_a8xx_sp_xs_config(1u, sp_ps_ntex, fs_nsamp, 0u, fs_bindless) : 0u);
+        if (st != NMV2_OK) return st;
+    }
+
+    uint32_t non_pos_var = 0u;
+    bool has_varyings = false;
+    if (!skip_pso_imm) {
+        uint32_t vs_half_fp = (vs->max_half_reg >= 0) ? (uint32_t)(vs->max_half_reg + 1) : 0u;
+        uint32_t vs_full_fp = (vs->max_full_reg >= 0) ? (uint32_t)(vs->max_full_reg + 1) : 0u;
+        uint32_t vs_instrlen = vs->instrlen
+                                   ? vs->instrlen
+                                   : ((vs->code_dwords + 31u) / 32u);
+        if (vs_instrlen == 0u) vs_instrlen = 1u;
+
+        uint32_t vs_merged = cabi ? 1u : (vs->merged_regs ? 1u : 0u);
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_CNTL_0,
+                               nmv2_a8xx_sp_vs_cntl_0(vs_half_fp, vs_full_fp,
+                                                      shader_branchstack_hw(vs), vs_merged,
+                                                      0u /* fix6: force early_preamble=0 */));
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_INSTR_SIZE, vs_instrlen);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg64(stream, NMV2_REG_A6XX_SP_VS_BASE, draw->vs_iova);
+        if (st != NMV2_OK) return st;
+        if (cabi && cabi->has_cabi_pvtmem) {
+            st = emit_cabi_pvtmem_a830(stream,
+                                       NMV2_REG_A6XX_SP_VS_PVT_MEM_PARAM,
+                                       NMV2_REG_A6XX_SP_VS_PVT_MEM_BASE,
+                                       NMV2_REG_A6XX_SP_VS_PVT_MEM_SIZE,
+                                       NMV2_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
+                                       cabi->vs_pvtmem_va, cabi->vs_pvtmem_size_per_item,
+                                       cabi->vs_pvtmem_total_size, cabi->vs_pvtmem_per_wave);
+        } else {
+            st = emit_stage_pvtmem(stream,
                                    NMV2_REG_A6XX_SP_VS_PVT_MEM_PARAM,
                                    NMV2_REG_A6XX_SP_VS_PVT_MEM_BASE,
                                    NMV2_REG_A6XX_SP_VS_PVT_MEM_SIZE,
                                    NMV2_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
-                                   cabi->vs_pvtmem_va, cabi->vs_pvtmem_size_per_item,
-                                   cabi->vs_pvtmem_total_size, cabi->vs_pvtmem_per_wave);
-    } else {
-        st = emit_stage_pvtmem(stream,
-                               NMV2_REG_A6XX_SP_VS_PVT_MEM_PARAM,
-                               NMV2_REG_A6XX_SP_VS_PVT_MEM_BASE,
-                               NMV2_REG_A6XX_SP_VS_PVT_MEM_SIZE,
-                               NMV2_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
-                               vs->pvtmem_size, vs->pvtmem_per_wave,
-                               NMV2_STAGE_VERTEX, 0ULL);
-    }
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_VS_VGS_CNTL, 0u);
-    if (st != NMV2_OK) return st;
-
-    uint32_t non_pos_var = 0u;
-    bool has_varyings = false;
-    if (fs) {
-        uint32_t fs_half_fp = (fs->max_half_reg >= 0) ? (uint32_t)(fs->max_half_reg + 1) : 0u;
-        uint32_t fs_full_fp = (fs->max_full_reg >= 0) ? (uint32_t)(fs->max_full_reg + 1) : 0u;
-        uint32_t fs_instrlen = fs->instrlen
-                                   ? fs->instrlen
-                                   : ((fs->code_dwords + 31u) / 32u);
-        if (fs_instrlen == 0u) fs_instrlen = 1u;
-
-        for (uint32_t i = 0; i < fs->input_count && i < NMV2_MAX_IO; i++) {
-            if (!fs->inputs[i].sysval && fs->inputs[i].slot != NMV2_IR3_VARYING_SLOT_POS) {
-                non_pos_var++;
-            }
+                                   vs->pvtmem_size, vs->pvtmem_per_wave,
+                                   NMV2_STAGE_VERTEX, 0ULL);
         }
-        has_varyings = (cabi && cabi->has_cabi_linkage)
-                           ? (cabi->has_varyings != 0u)
-                           : ((non_pos_var > 0u) || (fs->total_in > 0u));
-        uint32_t fs_full_quad = (cabi && cabi->has_cabi_linkage)
-                                    ? (cabi->need_full_quad ? 1u : 0u)
-                                    : (fs->need_full_quad ? 1u : 0u);
-        uint32_t fs_pixlod    = (cabi && cabi->has_cabi_linkage)
-                                    ? (cabi->need_pixlod ? 1u : 0u)
-                                    : (fs->need_pixlod ? 1u : 0u);
-        uint32_t fs_merged    = cabi ? 1u : (fs->merged_regs ? 1u : 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_VS_VGS_CNTL, 0u);
+        if (st != NMV2_OK) return st;
 
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CNTL_0,
-                               nmv2_a8xx_sp_ps_cntl_0(fs_half_fp, fs_full_fp,
-                                                      shader_branchstack_hw(fs), fs->double_threadsize,
-                                                      has_varyings ? 1u : 0u,
-                                                      fs_full_quad, fs_pixlod,
-                                                      0u /* fix6: force early_preamble=0 */,
-                                                      fs_merged));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_PS_CNTL,
-                               (fs_pixlod ? 1u : 0u) |
-                               (fs_full_quad ? (1u << 1) : 0u));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_INSTR_SIZE, fs_instrlen);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg64(stream, NMV2_REG_A6XX_SP_PS_BASE, draw->fs_iova);
-        if (st != NMV2_OK) return st;
-        if (cabi && cabi->has_cabi_pvtmem) {
-            st = emit_cabi_pvtmem_a830(stream,
+        if (fs) {
+            uint32_t fs_half_fp = (fs->max_half_reg >= 0) ? (uint32_t)(fs->max_half_reg + 1) : 0u;
+            uint32_t fs_full_fp = (fs->max_full_reg >= 0) ? (uint32_t)(fs->max_full_reg + 1) : 0u;
+            uint32_t fs_instrlen = fs->instrlen
+                                       ? fs->instrlen
+                                       : ((fs->code_dwords + 31u) / 32u);
+            if (fs_instrlen == 0u) fs_instrlen = 1u;
+
+            for (uint32_t i = 0; i < fs->input_count && i < NMV2_MAX_IO; i++) {
+                if (!fs->inputs[i].sysval && fs->inputs[i].slot != NMV2_IR3_VARYING_SLOT_POS) {
+                    non_pos_var++;
+                }
+            }
+            has_varyings = (cabi && cabi->has_cabi_linkage)
+                               ? (cabi->has_varyings != 0u)
+                               : ((non_pos_var > 0u) || (fs->total_in > 0u));
+            uint32_t fs_full_quad = (cabi && cabi->has_cabi_linkage)
+                                        ? (cabi->need_full_quad ? 1u : 0u)
+                                        : (fs->need_full_quad ? 1u : 0u);
+            uint32_t fs_pixlod    = (cabi && cabi->has_cabi_linkage)
+                                        ? (cabi->need_pixlod ? 1u : 0u)
+                                        : (fs->need_pixlod ? 1u : 0u);
+            uint32_t fs_merged    = cabi ? 1u : (fs->merged_regs ? 1u : 0u);
+
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CNTL_0,
+                                   nmv2_a8xx_sp_ps_cntl_0(fs_half_fp, fs_full_fp,
+                                                          shader_branchstack_hw(fs), fs->double_threadsize,
+                                                          has_varyings ? 1u : 0u,
+                                                          fs_full_quad, fs_pixlod,
+                                                          0u /* fix6: force early_preamble=0 */,
+                                                          fs_merged));
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_PS_CNTL,
+                                   (fs_pixlod ? 1u : 0u) |
+                                   (fs_full_quad ? (1u << 1) : 0u));
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_INSTR_SIZE, fs_instrlen);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg64(stream, NMV2_REG_A6XX_SP_PS_BASE, draw->fs_iova);
+            if (st != NMV2_OK) return st;
+            if (cabi && cabi->has_cabi_pvtmem) {
+                st = emit_cabi_pvtmem_a830(stream,
+                                           NMV2_REG_A6XX_SP_PS_PVT_MEM_PARAM,
+                                           NMV2_REG_A6XX_SP_PS_PVT_MEM_BASE,
+                                           NMV2_REG_A6XX_SP_PS_PVT_MEM_SIZE,
+                                           NMV2_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
+                                           cabi->fs_pvtmem_va, cabi->fs_pvtmem_size_per_item,
+                                           cabi->fs_pvtmem_total_size, cabi->fs_pvtmem_per_wave);
+            } else {
+                st = emit_stage_pvtmem(stream,
                                        NMV2_REG_A6XX_SP_PS_PVT_MEM_PARAM,
                                        NMV2_REG_A6XX_SP_PS_PVT_MEM_BASE,
                                        NMV2_REG_A6XX_SP_PS_PVT_MEM_SIZE,
                                        NMV2_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
-                                       cabi->fs_pvtmem_va, cabi->fs_pvtmem_size_per_item,
-                                       cabi->fs_pvtmem_total_size, cabi->fs_pvtmem_per_wave);
+                                       fs->pvtmem_size, fs->pvtmem_per_wave,
+                                       NMV2_STAGE_FRAGMENT, 0ULL);
+            }
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_SP_VGS_CNTL_PS, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_RENDER_CNTL, 0u);
+            if (st != NMV2_OK) return st;
         } else {
-            st = emit_stage_pvtmem(stream,
-                                   NMV2_REG_A6XX_SP_PS_PVT_MEM_PARAM,
-                                   NMV2_REG_A6XX_SP_PS_PVT_MEM_BASE,
-                                   NMV2_REG_A6XX_SP_PS_PVT_MEM_SIZE,
-                                   NMV2_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
-                                   fs->pvtmem_size, fs->pvtmem_per_wave,
-                                   NMV2_STAGE_FRAGMENT, 0ULL);
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CNTL_0, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_PS_CNTL, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_RENDER_CNTL, 1u /* fs_disable */);
+            if (st != NMV2_OK) return st;
         }
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_SP_VGS_CNTL_PS, 0u);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_RENDER_CNTL, 0u);
-        if (st != NMV2_OK) return st;
-    } else {
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CNTL_0, 0u);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_PS_CNTL, 0u);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_RENDER_CNTL, 1u /* fs_disable */);
-        if (st != NMV2_OK) return st;
     }
 
     if (cabi) {
@@ -5665,6 +5869,29 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     }
 
     if (cabi && cabi->has_cabi_linkage) {
+        /* Always program per-draw dynamic primitive restart even when immutable PSO linkage is cached/skipped. */
+        bool use_prim_restart = false;
+        if (draw->indexed != 0u) {
+            if (draw->prim_restart_explicit != 0u) {
+                use_prim_restart = (draw->prim_restart_enable != 0u);
+            } else {
+                use_prim_restart = (draw->primitive_type == NMV2_PRIM_TRIANGLE_STRIP ||
+                                    draw->primitive_type == NMV2_PRIM_LINE_STRIP);
+            }
+        }
+        uint32_t pc_cntl_val = use_prim_restart ? 1u : 0u; /* PRIMITIVE_RESTART bit 0 */
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_PC_CNTL, pc_cntl_val);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_CNTL, pc_cntl_val);
+        if (st != NMV2_OK) return st;
+        if (use_prim_restart) {
+            uint32_t restart_idx = (draw->prim_restart_explicit != 0u && draw->prim_restart_has_custom != 0u)
+                ? ((draw->index_type == 0u) ? (draw->prim_restart_custom_index & 0xFFFFu) : draw->prim_restart_custom_index)
+                : ((draw->index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu);
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_RESTART_INDEX, restart_idx);
+            if (st != NMV2_OK) return st;
+        }
+        if (!skip_pso_imm) {
         /* 4. Full A830 VS -> VPC -> PS Linkage from pre-packed NmRenderPipeline* payloads */
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_SO_MAPPING_WPTR, 0u);
         if (st != NMV2_OK) return st;
@@ -5725,19 +5952,6 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
                                (en_var << 16) |
                                ((cabi->viewid_loc & 0xFFu) << 24));
         if (st != NMV2_OK) return st;
-        bool use_prim_restart = (draw->indexed != 0u) &&
-            (draw->primitive_type == NMV2_PRIM_TRIANGLE_STRIP ||
-             draw->primitive_type == NMV2_PRIM_LINE_STRIP);
-        uint32_t pc_cntl_val = use_prim_restart ? 1u : 0u; /* PRIMITIVE_RESTART bit 0 */
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_PC_CNTL, pc_cntl_val);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_CNTL, pc_cntl_val);
-        if (st != NMV2_OK) return st;
-        if (use_prim_restart) {
-            uint32_t restart_idx = (draw->index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_RESTART_INDEX, restart_idx);
-            if (st != NMV2_OK) return st;
-        }
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_VS_CNTL,
                                (eff_stride & 0xFFu) |
                                (cabi->has_psize ? (1u << 8) : 0u) |
@@ -5875,6 +6089,7 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_MRT_CNTL, cabi->mrt_count & 0xFu);
             if (st != NMV2_OK) return st;
         }
+        } /* !skip_pso_imm */
 
         /* 5. VFD vertex buffers + fetch/dest + sysvals (vertex_id / instance_id) */
         uint32_t vtx_regid  = cabi->vfd_vertex_regid & 0xFFu;
@@ -6410,9 +6625,15 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
         st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_NOP, &tag, 1u);
         if (st != NMV2_OK) return st;
     }
-    /* 6. Draw call trigger (direct CP_DRAW_INDX_OFFSET or indirect CP_DRAW[_INDX]_INDIRECT) */
+    /* 6. Draw call trigger (direct CP_DRAW_INDX_OFFSET or indirect CP_DRAW_INDIRECT_MULTI / CP_DRAW[_INDX]_INDIRECT) */
+    const bool use_ind_multi = draw->is_indirect &&
+                               indirect_multi_enabled() &&
+                               draw->vs &&
+                               draw->vs->driver_params_words > 0u &&
+                               draw->vs->driver_params_vec4_offset < 512u;
     if (draw->is_indirect) {
         uint64_t ind_va = draw->indirect_iova + draw->indirect_offset;
+        uint32_t draw_cnt = (draw->indirect_draw_count > 0u) ? draw->indirect_draw_count : 1u;
         if (draw->indexed) {
             enum nmv2_a4xx_index_size isz = (draw->index_type == 0u)
                                                 ? NMV2_INDEX4_SIZE_16_BIT
@@ -6425,6 +6646,23 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
                 max_indices = (avail_elems > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)avail_elems;
             }
             uint32_t dc0 = nmv2_a8xx_drawcall_0(di_prim, NMV2_DI_SRC_SEL_DMA, NMV2_IGNORE_VISIBILITY, isz);
+            if (use_ind_multi) {
+                uint32_t stride = (draw->indirect_stride >= 20u) ? draw->indirect_stride : 20u;
+                uint32_t w1 = 4u /* INDIRECT_OP_INDEXED */ |
+                              ((draw->vs->driver_params_vec4_offset & 0x1FFu) << 8u);
+                uint32_t pkt[9] = {
+                    dc0,
+                    w1,
+                    draw_cnt,
+                    (uint32_t)(ib_va & 0xFFFFFFFFu),
+                    (uint32_t)(ib_va >> 32),
+                    max_indices,
+                    (uint32_t)(ind_va & 0xFFFFFFFFu),
+                    (uint32_t)(ind_va >> 32),
+                    stride
+                };
+                return nmv2_pm4_emit_pkt7(stream, NMV2_CP_DRAW_INDIRECT_MULTI, pkt, 9u);
+            }
             uint32_t pkt[6] = {
                 dc0,
                 (uint32_t)(ib_va & 0xFFFFFFFFu),
@@ -6437,6 +6675,20 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
         } else {
             uint32_t dc0 = nmv2_a8xx_drawcall_0(di_prim, NMV2_DI_SRC_SEL_AUTO_INDEX,
                                                 NMV2_IGNORE_VISIBILITY, NMV2_INDEX4_SIZE_32_BIT);
+            if (use_ind_multi) {
+                uint32_t stride = (draw->indirect_stride >= 16u) ? draw->indirect_stride : 16u;
+                uint32_t w1 = 2u /* INDIRECT_OP_NORMAL */ |
+                              ((draw->vs->driver_params_vec4_offset & 0x1FFu) << 8u);
+                uint32_t pkt[6] = {
+                    dc0,
+                    w1,
+                    draw_cnt,
+                    (uint32_t)(ind_va & 0xFFFFFFFFu),
+                    (uint32_t)(ind_va >> 32),
+                    stride
+                };
+                return nmv2_pm4_emit_pkt7(stream, NMV2_CP_DRAW_INDIRECT_MULTI, pkt, 6u);
+            }
             uint32_t pkt[3] = {
                 dc0,
                 (uint32_t)(ind_va & 0xFFFFFFFFu),
@@ -6456,6 +6708,30 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
             max_indices = (avail_elems > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)avail_elems;
         }
         uint32_t dc0 = nmv2_a8xx_drawcall_0(di_prim, NMV2_DI_SRC_SEL_DMA, NMV2_IGNORE_VISIBILITY, isz);
+        /* G-P1-1 (A830 ~32,768 degenerate-triangle GMEM hang workaround): in VISIBILITY_OVERRIDE=1
+         * GMEM mode, chunk indexed TriangleList draws > 65,535 indices into 49,152-index (16,384-tri) slices. */
+        if (cabi && cabi->rp_use_gmem != 0u &&
+            draw->primitive_type == NMV2_PRIM_TRIANGLE &&
+            draw->vertex_count > 65535u) {
+            uint32_t done = 0u;
+            while (done < draw->vertex_count) {
+                uint32_t chunk = draw->vertex_count - done;
+                if (chunk > 49152u) chunk = 49152u;
+                uint32_t pkt[7] = {
+                    dc0,
+                    draw->instance_count,
+                    chunk,
+                    draw->vertex_start + done,
+                    (uint32_t)(ib_va & 0xFFFFFFFFu),
+                    (uint32_t)(ib_va >> 32),
+                    max_indices
+                };
+                st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_DRAW_INDX_OFFSET, pkt, 7u);
+                if (st != NMV2_OK) return st;
+                done += chunk;
+            }
+            return NMV2_OK;
+        }
         uint32_t pkt[7] = {
             dc0,
             draw->instance_count,
@@ -6469,6 +6745,45 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     } else {
         uint32_t dc0 = nmv2_a8xx_drawcall_0(di_prim, NMV2_DI_SRC_SEL_AUTO_INDEX,
                                             NMV2_IGNORE_VISIBILITY, NMV2_INDEX4_SIZE_32_BIT);
+        if (cabi && cabi->rp_use_gmem != 0u &&
+            draw->primitive_type == NMV2_PRIM_TRIANGLE &&
+            draw->vertex_count > 65535u) {
+            uint32_t done = 0u;
+            while (done < draw->vertex_count) {
+                uint32_t chunk = draw->vertex_count - done;
+                if (chunk > 49152u) chunk = 49152u;
+                uint32_t cur_vstart = draw->vertex_start + done;
+                st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_VFD_INDEX_OFFSET, cur_vstart);
+                if (st != NMV2_OK) return st;
+                if (draw->vs && draw->vs->driver_params_words > 0u) {
+                    uint32_t dp_vec4 = (draw->vs->driver_params_words + 3u) / 4u;
+                    if (dp_vec4 <= 4u) {
+                        uint32_t dp[16];
+                        memset(dp, 0, sizeof(dp));
+                        dp[0] = cur_vstart;
+                        dp[1] = draw->base_instance;
+                        if (dp_vec4 >= 2u) {
+                            dp[4] = f32_bits((float)(draw->viewport.width * 0.5));
+                            dp[5] = f32_bits((float)(draw->viewport.height * 0.5));
+                            dp[6] = f32_bits((float)draw->viewport.origin_x);
+                            dp[7] = f32_bits((float)draw->viewport.origin_y);
+                        }
+                        st = emit_const_load_direct(stream, NMV2_STAGE_VERTEX,
+                                                    draw->vs->driver_params_vec4_offset, dp_vec4, dp);
+                        if (st != NMV2_OK) return st;
+                    }
+                }
+                uint32_t pkt[3] = {
+                    dc0,
+                    draw->instance_count,
+                    chunk
+                };
+                st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_DRAW_INDX_OFFSET, pkt, 3u);
+                if (st != NMV2_OK) return st;
+                done += chunk;
+            }
+            return NMV2_OK;
+        }
         uint32_t pkt[3] = {
             dc0,
             draw->instance_count,

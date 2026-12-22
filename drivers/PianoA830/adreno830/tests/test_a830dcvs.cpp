@@ -754,7 +754,11 @@ static void testVotesAndSleep()
     steps(10,500);
     steps(30,0,false);   /* 250 ms quiet: slumber */
     CHECK(gPower.phase()==A830PowerSlumber && gPower.targetLevel()==1);
+#ifndef ADRENO830_MACOS
     CHECK(gDcvs.serviceTick(gEnv.now)<=gEnv.now+WindowNs);   /* asleep, the touch counter is still read every window */
+#else
+    CHECK(gDcvs.serviceTick(gEnv.now)>gEnv.now+WindowNs);    /* macOS uses event-driven input pre-wake without 16 ms slumber polling */
+#endif
     gOps.calls.clear();
     pagani_input_touch_events=pagani_input_touch_events+1;   /* pre-wake at the touch level (g6, bus 4) */
     gEnv.now+=1000000;
@@ -1237,6 +1241,19 @@ static void testFullOpp()
     CHECK(gDcvs.level()>1);
     step(0,false,Ms10);
     CHECK(gDcvs.level()==1);
+    /* KGSL mode combined with piano-gpu-idle=2 (250 ms idle window): still races to top in 50 ms busy and drops to floor after 80 ms idle */
+#ifdef ADRENO830_MACOS
+    {
+        A830DcvsConfig ki=c;ki.idleWindowMs=250;
+        boot(ki);
+        for(unsigned i=0;i<20;++i)step(0,false,Ms10);
+        CHECK(gDcvs.level()==1 && gDcvs.stats().burstTops==0);
+        for(unsigned i=0;i<7;++i)step(760,true,Ms10);
+        CHECK(gDcvs.level()==11 && gDcvs.stats().burstTops>=1);
+        for(unsigned i=0;i<8;++i)step(0,false,Ms10);
+        CHECK(gDcvs.level()==1);
+    }
+#endif
     /* the same without the KGSL mode and without the floor: no race to the top (the R3b line as before) */
     A830DcvsConfig d=c;d.kgsl=false;d.windowMs=16;d.idleMs=64;
     boot(d);
@@ -1411,6 +1428,73 @@ static void testDdrBoost()
     CHECK(gOps.hostDdr.size()==2 && gOps.hostDdr.back()==50000000u);
 }
 
+/* Event-driven input pre-wake: the "piano-gpu-boost" param1 = 0 input request (and adreno830_dcvs_input_boost) drives the
+ * touch boost and the slumber pre-wake event-driven; the deadline base excludes the transient wake boost (no ratchet). */
+static void testInputPrewakeAndNonRatchet()
+{
+    adreno830_profile_value=A830ProfileAnnibale;
+    /* 660/80 wake + 734/300 touch (the SM8750 common OPPs), a 500 ms timer window so the stretched-window comparison
+     * is exact, and the table top reachable for the doubling case. */
+    A830DcvsConfig c;c.acd=true;c.maxMhz=1100;c.maxGiven=true;
+    c.wakeBoostKhz=660000;c.wakeBoostMs=80;c.touchBoostKhz=734000;c.windowMs=500;
+    /* Active GPU: the input request jumps to the touch level at once via perfVote. */
+    A830PowerConfig pc;pc.idleMs=1000;
+    boot(c,true,pc);
+    steps(100,0,false);
+    CHECK(gDcvs.level()==1);
+    const unsigned envWakes=gEnv.wakes;
+    CHECK(adreno830_dcvs_boost(0,0)==0);
+    CHECK(gEnv.wakes>envWakes);   /* the request wakes the DCVS thread */
+    const uint64_t boostStart=gEnv.now;
+    const uint64_t next=gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==9 && gDcvs.bus()==8 && !gOps.votes.empty() && gOps.votes.back().first==9);   /* 734 MHz (level 9, bus 8) */
+#ifdef ADRENO830_MACOS
+    CHECK(next==boostStart+300000000ull);   /* the touch hold ends on time, not at the stretched window */
+#else
+    CHECK(next>boostStart+300000000ull);   /* host: no touchUntil_ clamp, the window stretches the drop */
+#endif
+    /* Slumber GPU (16 ms window): no 16 ms touch poll is scheduled; both input hooks pre-wake at 734 MHz via gmuStart. */
+#ifdef ADRENO830_MACOS
+    A830DcvsConfig sc=c;sc.windowMs=16;
+    A830PowerConfig slumberConfig;slumberConfig.slumber=A830SlumberFull;
+    boot(sc,true,slumberConfig);
+    steps(30,0,false);   /* 250 ms quiet (the power default): slumber */
+    CHECK(gPower.phase()==A830PowerSlumber);
+    CHECK(gDcvs.serviceTick(gEnv.now)>gEnv.now+WindowNs);   /* the old 16 ms touch-counter poll is gone on the native path */
+    const unsigned slumberWakes=gPower.stats().wakes;
+    const unsigned powerWakes=gEnv.wakes;
+    adreno830_dcvs_input_boost();
+    CHECK(gEnv.wakes>powerWakes);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gPower.phase()==A830PowerActive && gPower.stats().wakes==slumberWakes+1 && gPower.stats().touchWakes==1 &&
+          gDcvs.level()==9 && gOps.lastArgs.level==9 && gOps.lastArgs.bus==8);   /* pre-wake at 734 MHz (A830WakeTouch) */
+    steps(30,0,false);
+    CHECK(gPower.phase()==A830PowerSlumber);
+    CHECK(adreno830_dcvs_boost(0,0)==0);   /* PianoTouch.o "piano-gpu-boost" param1 = 0 also pre-wakes from slumber */
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gPower.phase()==A830PowerActive && gPower.stats().touchWakes==2 &&
+          gDcvs.level()==9 && gOps.lastArgs.level==9 && gOps.lastArgs.bus==8);
+#endif
+    /* Non-ratchet: a wake-boosted idle submission keeps the deadline base at the governor policy, so an isolated
+     * idle repaint during the 660 MHz wake boost does not ratchet to the top. */
+    boot(c);
+    steps(100,0,false);
+    CHECK(gDcvs.level()==1);
+    gDcvs.noteSubmit();
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==8 && !gOps.votes.empty() && gOps.votes.back().first==8);   /* 660 MHz wake boost (level 8) */
+    const unsigned before=gDcvs.stats().deadlineBoosts;
+    adreno830_dcvs_fence_deadline(1,gEnv.now);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.stats().deadlineBoosts==before+1 && gDcvs.level()==8);   /* base 160 -> doubled 320 -> 342 stays under 660 wake */
+    adreno830_dcvs_boost(0,0);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.level()==9 && gOps.votes.back().first==9);   /* the touch boost at once */
+    adreno830_dcvs_fence_deadline(2,gEnv.now);
+    gDcvs.serviceTick(gEnv.now);
+    CHECK(gDcvs.stats().deadlineBoosts==before+2 && gDcvs.level()==11 && gOps.votes.back().first==11);   /* 734 doubled -> top (11) */
+}
+
 int main()
 {
     /* The design profile for the cases written for it; testAnnibale switches to the annibale one (the boot default). */
@@ -1436,6 +1520,7 @@ int main()
     testInputFloor();
     testBoostRequests();
     testBoost342c();
+    testInputPrewakeAndNonRatchet();
     testFullOpp();
     adreno830_profile_value=A830ProfileDesign;
     testScreen();

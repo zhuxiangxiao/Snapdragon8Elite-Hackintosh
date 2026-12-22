@@ -13,10 +13,10 @@ namespace pianothermal::envelope {
 //   2 Serious (>= 88.0 C, release < 85.0 C): 70-75% max OPP
 //   3 Critical(>= 95.0 C, release < 91.5 C; hard clamp >= 102.0 C, release < 99.0 C): 35-50% -> min active OPP
 // 4-stage closed-loop CPU thermal envelope (80 / 88 / 95 / 102 C junction limits):
-constexpr int cpuFairEnter = 980, cpuFairRelease = 940;
-constexpr int cpuSeriousEnter = 1050, cpuSeriousRelease = 1000;
-constexpr int cpuCriticalEnter = 1100, cpuCriticalRelease = 1050;
-constexpr int cpuClampEnter = 1150, cpuClampRelease = 1100;
+constexpr int cpuFairEnter = 800, cpuFairRelease = 770;
+constexpr int cpuSeriousEnter = 880, cpuSeriousRelease = 850;
+constexpr int cpuCriticalEnter = 950, cpuCriticalRelease = 915;
+constexpr int cpuClampEnter = 1020, cpuClampRelease = 990;
 constexpr int gpuTrip = 1120, gpuHyst = 70;
 constexpr unsigned kGpuPassiveSensors = 8;
 constexpr int xoPassive = 88000, xoUpper = 90000, xoClear = 80000;

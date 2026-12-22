@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // fix13 Stage 1 §2D/§2E: AIR->NIR null/mixed-pointer/undef/single-field struct hardening test.
+#include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
+#include "cleanroom_sibling_mtlb_fixture.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 #ifdef NM_AIR_HAS_MESA
@@ -232,6 +239,205 @@ bool test_air_null_ssa_hardening(struct ir3_compiler *ir3) {
     return true;
 }
 
+bool test_air_compiler_pool_and_flatpack_cache() {
+    using namespace nm_test_fixture;
+    (void)kBcSiblingV1;
+    (void)kBcTransitiveHelper;
+    (void)kBcMangledSibling;
+    (void)kBcFcSpecialized;
+    const std::vector<uint8_t> mtlb = build_synthetic_mtlb({
+        {"fragment_main", 1, kBcCallerVisRef, sizeof(kBcCallerVisRef), true},
+        {"ColorConvert_f32", 4, kBcSiblingV2, sizeof(kBcSiblingV2), true},
+    });
+
+    // 1. 4-slot NmAirCompilerPool: 8-thread concurrent compile + compile_pair + idle trim.
+    unsetenv("NM_V2_COMPILER_POOL");
+    NmAirCompilerPool *pool = nullptr;
+    if (nm_air_compiler_pool_create(NM_AIR_CHIP_ADRENO_830, 4u, &pool) != NM_AIR_OK || !pool) {
+        std::fprintf(stderr, "[FAIL] pool_create(4) failed\n");
+        return false;
+    }
+    if (nm_air_compiler_pool_worker_limit(pool) != 4u || nm_air_compiler_pool_live_count(pool) != 0u) {
+        std::fprintf(stderr, "[FAIL] pool initial state unexpected\n");
+        nm_air_compiler_pool_destroy(pool);
+        return false;
+    }
+
+    // Dual-stage compile_pair (parallel 16 MiB stack workers).
+    NmAirCompileRequest req_a{};
+    req_a.metallib_bytes = mtlb.data();
+    req_a.metallib_size = mtlb.size();
+    req_a.function_name = "fragment_main";
+    req_a.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+
+    NmAirCompileRequest req_b = req_a;
+    req_b.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+
+    NmAirCompiledShader sh_a{}, sh_b{};
+    NmAirStatus st_a = NM_AIR_ERR_BACKEND_UNAVAILABLE, st_b = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    nm_air_compiler_pool_compile_pair(pool, 1000ull, &req_a, &sh_a, &st_a, &req_b, &sh_b, &st_b);
+    if (st_a != NM_AIR_OK || st_b != NM_AIR_OK || sh_a.ir3_byte_count == 0 || sh_b.ir3_byte_count == 0) {
+        std::fprintf(stderr, "[FAIL] compile_pair failed: st_a=%d st_b=%d\n", int(st_a), int(st_b));
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        nm_air_compiler_pool_destroy(pool);
+        return false;
+    }
+
+    // 8 concurrent threads hammering 4-slot pool simultaneously under ASan/UBSan.
+    std::atomic<uint32_t> failures{0};
+    std::vector<std::thread> threads;
+    for (uint32_t ti = 0; ti < 8u; ++ti) {
+        threads.emplace_back([&, ti]() {
+            NmAirCompileRequest tr = (ti & 1u) ? req_b : req_a;
+            NmAirCompiledShader tsh{};
+            const NmAirStatus tst = nm_air_compiler_pool_compile(pool, 2000ull + ti, &tr, &tsh);
+            if (tst != NM_AIR_OK || tsh.ir3_byte_count == 0) {
+                failures.fetch_add(1u, std::memory_order_relaxed);
+            }
+            nm_air_shader_free(&tsh);
+        });
+    }
+    for (auto &th : threads) th.join();
+    if (failures.load() != 0u || nm_air_compiler_pool_live_count(pool) == 0u ||
+        nm_air_compiler_pool_live_count(pool) > 4u) {
+        std::fprintf(stderr, "[FAIL] 8-thread pool compile failures=%u live=%u\n",
+                     failures.load(), nm_air_compiler_pool_live_count(pool));
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        nm_air_compiler_pool_destroy(pool);
+        return false;
+    }
+
+    // Idle trim verification: before deadline -> retained with next_delay > 0; past deadline -> trimmed to 0!
+    uint64_t next_delay = 0ull;
+    if (nm_air_compiler_pool_trim_idle(pool, 2500ull, 1000ull, &next_delay) != 0u || next_delay == 0ull) {
+        std::fprintf(stderr, "[FAIL] expected premature trim_idle to keep slots alive\n");
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        nm_air_compiler_pool_destroy(pool);
+        return false;
+    }
+    if (nm_air_compiler_pool_trim_idle(pool, 5000ull, 1000ull, &next_delay) == 0u ||
+        nm_air_compiler_pool_live_count(pool) != 0u || next_delay != 0ull) {
+        std::fprintf(stderr, "[FAIL] expected expired trim_idle to reclaim all idle slots\n");
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        nm_air_compiler_pool_destroy(pool);
+        return false;
+    }
+    nm_air_compiler_pool_destroy(pool);
+
+    // Runtime rollback switch: NM_V2_COMPILER_POOL=0 forces 1-slot inline serial mode.
+    setenv("NM_V2_COMPILER_POOL", "0", 1);
+    NmAirCompilerPool *serial_pool = nullptr;
+    if (nm_air_compiler_pool_create(NM_AIR_CHIP_ADRENO_830, 4u, &serial_pool) != NM_AIR_OK ||
+        nm_air_compiler_pool_worker_limit(serial_pool) != 1u) {
+        std::fprintf(stderr, "[FAIL] NM_V2_COMPILER_POOL=0 did not force 1-slot mode\n");
+        if (serial_pool) nm_air_compiler_pool_destroy(serial_pool);
+        unsetenv("NM_V2_COMPILER_POOL");
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        return false;
+    }
+    NmAirCompiledShader ser_a{}, ser_b{};
+    nm_air_compiler_pool_compile_pair(serial_pool, 6000ull, &req_a, &ser_a, &st_a, &req_b, &ser_b, &st_b);
+    unsetenv("NM_V2_COMPILER_POOL");
+    nm_air_compiler_pool_destroy(serial_pool);
+    if (st_a != NM_AIR_OK || st_b != NM_AIR_OK ||
+        ser_a.ir3_byte_count != sh_a.ir3_byte_count ||
+        ser_b.ir3_byte_count != sh_b.ir3_byte_count) {
+        std::fprintf(stderr, "[FAIL] NM_V2_COMPILER_POOL=0 serial output mismatch\n");
+        nm_air_shader_free(&ser_a);
+        nm_air_shader_free(&ser_b);
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        return false;
+    }
+    nm_air_shader_free(&ser_a);
+    nm_air_shader_free(&ser_b);
+
+    // 2. gpu.sb com.apple.metal single-file NMAIRFP1 (`functions0.data`) Flat-Pack + torn-tail self-heal.
+    unsetenv("NM_V2_FLATPACK_CACHE");
+    char root_tmpl[] = "/tmp/nm_fp_cache_XXXXXX";
+    char *root_dir = ::mkdtemp(root_tmpl);
+    if (!root_dir) {
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        return false;
+    }
+    const std::string sb_root = std::string(root_dir) + "/com.apple.metal";
+    const std::string sb_dir = sb_root + "/NativeAdrenoMetalV2-air-cache";
+    (void)::mkdir(sb_root.c_str(), 0755);
+    (void)::mkdir(sb_dir.c_str(), 0755);
+
+    NmAirCacheKey key_a{}, key_b{};
+    if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, &req_a, &key_a) != NM_AIR_OK ||
+        nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, &req_b, &key_b) != NM_AIR_OK) {
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        return false;
+    }
+    if (nm_air_cache_store(sb_dir.c_str(), &key_a, &sh_a) != NM_AIR_CACHE_STORED) {
+        std::fprintf(stderr, "[FAIL] flatpack store key_a failed\n");
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        return false;
+    }
+    const std::string fp_file = sb_dir + "/functions0.data";
+    struct stat fp_st{};
+    if (::stat(fp_file.c_str(), &fp_st) != 0 || fp_st.st_size <= 128) {
+        std::fprintf(stderr, "[FAIL] functions0.data not created\n");
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        return false;
+    }
+
+    // Append 19 bytes of simulated crashed/torn tail garbage; next store(key_b) must self-heal via ftruncate!
+    {
+        const int cfd = ::open(fp_file.c_str(), O_WRONLY | O_APPEND);
+        static constexpr char kTornTail[] = "NFPR_TORN_TAIL_DATA";
+        static_assert(sizeof(kTornTail) - 1u == 19u, "expected 19-byte torn tail payload");
+        if (cfd >= 0) {
+            const ssize_t wr = ::write(cfd, kTornTail, sizeof(kTornTail) - 1u);
+            (void)wr;
+            (void)::close(cfd);
+        }
+    }
+    if (nm_air_cache_store(sb_dir.c_str(), &key_b, &sh_b) != NM_AIR_CACHE_STORED) {
+        std::fprintf(stderr, "[FAIL] flatpack store key_b after torn tail failed\n");
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        return false;
+    }
+
+    NmAirCompiledShader ld_a{}, ld_b{};
+    if (nm_air_cache_load(sb_dir.c_str(), NM_AIR_CHIP_ADRENO_830, &key_a, &ld_a) != NM_AIR_CACHE_HIT ||
+        nm_air_cache_load(sb_dir.c_str(), NM_AIR_CHIP_ADRENO_830, &key_b, &ld_b) != NM_AIR_CACHE_HIT ||
+        ld_a.ir3_byte_count != sh_a.ir3_byte_count ||
+        ld_b.ir3_byte_count != sh_b.ir3_byte_count ||
+        std::memcmp(ld_a.ir3_bytes, sh_a.ir3_bytes, sh_a.ir3_byte_count) != 0 ||
+        std::memcmp(ld_b.ir3_bytes, sh_b.ir3_bytes, sh_b.ir3_byte_count) != 0) {
+        std::fprintf(stderr, "[FAIL] flatpack load after torn-tail self-heal mismatch\n");
+        nm_air_shader_free(&ld_a);
+        nm_air_shader_free(&ld_b);
+        nm_air_shader_free(&sh_a);
+        nm_air_shader_free(&sh_b);
+        return false;
+    }
+
+    nm_air_shader_free(&ld_a);
+    nm_air_shader_free(&ld_b);
+    nm_air_shader_free(&sh_a);
+    nm_air_shader_free(&sh_b);
+    (void)::unlink(fp_file.c_str());
+    (void)::rmdir(sb_dir.c_str());
+    (void)::rmdir(sb_root.c_str());
+    (void)::rmdir(root_dir);
+    std::printf("[PASS] test_air_compiler_pool_and_flatpack_cache (4-slot 16MiB pool + VS||FS + functions0.data self-heal)\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -254,7 +460,7 @@ int main() {
     struct ir3_compiler *ir3 = ir3_compiler_create(nullptr, &dev_id, info, &opts);
     if (!ir3) return 1;
     glsl_type_singleton_init_or_ref();
-    const bool ok = test_air_null_ssa_hardening(ir3);
+    const bool ok = test_air_null_ssa_hardening(ir3) && test_air_compiler_pool_and_flatpack_cache();
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);
     return ok ? 0 : 1;

@@ -1,0 +1,68 @@
+diff --git a/bsd/kern/k27_compat.c b/bsd/kern/k27_compat.c
+index 7bc5e33..ba9d31d 100644
+--- a/bsd/kern/k27_compat.c
++++ b/bsd/kern/k27_compat.c
+@@ -19,6 +19,7 @@
+ #include <kern/debug.h>
+ #include <mach/vm_param.h>
+ #include <libkern/section_keywords.h>
++#include <string.h>
+ 
+ /* 27 passes a code directory hash as a 64-byte buffer and its length (match/set_compilation_service_cdhash_with_length) */
+ struct k27_cdhash {
+@@ -202,3 +203,34 @@ k27_IOService_CallPlatformFunction(__unused void *self, __unused void *name, __u
+ {
+ 	return (int)0xe00002c7;   /* kIOReturnUnsupported */
+ }
++
++extern int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++int k27_sandbox_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
++
++/*
++ * Rebound solely into com.apple.security.sandbox's _sysctlbyname GOT slot at
++ * kernel collection link time so Seatbelt evaluates (system-attribute
++ * virtual-device) as true without exposing a VM environment to AMFI,
++ * IOCryptoAcceleratorFamily, or userland sysctl kern.hv_vmm_present.
++ */
++__attribute__((used)) int
++k27_sandbox_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen)
++{
++	if (name != NULL && strcmp(name, "kern.hv_vmm_present") == 0 && newp == NULL && newlen == 0) {
++		const int one = 1;
++		if (oldp != NULL) {
++			if (oldlenp == NULL || *oldlenp < sizeof(one)) {
++				if (oldlenp != NULL) {
++					*oldlenp = sizeof(one);
++				}
++				return ENOMEM;
++			}
++			memcpy(oldp, &one, sizeof(one));
++		}
++		if (oldlenp != NULL) {
++			*oldlenp = sizeof(one);
++		}
++		return 0;
++	}
++	return kernel_sysctlbyname(name, oldp, oldlenp, newp, newlen);
++}
+diff --git a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+index 20d071c..be7df13 100644
+--- a/bsd/kern/kern_newsysctl.c
++++ b/bsd/kern/kern_newsysctl.c
+@@ -1920,7 +1920,15 @@ found:
+ 	lck_rw_done(&sysctl_geometry_lock);
+ 
+ #if CONFIG_MACF
+-	if (!from_kernel) {
++	/*
++	 * Reading the page size (HW_PAGESIZE and OID_AUTO hw.pagesize / hw.pagesize32, which getpagesize() and sysconf(_SC_PAGESIZE)
++	 * query) is left to everyone: WebKit's GPU process sizes its mappings by it inside a sandbox that refuses the read.
++	 */
++	const bool page_size_read = req->newptr == USER_ADDR_NULL && (
++	    (namelen == 2 && name[0] == CTL_HW && name[1] == HW_PAGESIZE) ||
++	    (namestring != NULL && (strcmp(namestring, "hw.pagesize") == 0 ||
++	                            strcmp(namestring, "hw.pagesize32") == 0)));
++	if (!from_kernel && !page_size_read) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,

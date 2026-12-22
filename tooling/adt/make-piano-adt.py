@@ -28,6 +28,7 @@ Environment: UNIXNU_RESEARCH (default ~/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-re
 """
 import argparse
 import contextlib
+import hashlib
 import os
 import struct
 import subprocess
@@ -112,7 +113,7 @@ def bt_address(path, required):
 # never appear in a message.
 ALNUM_UPPER = frozenset('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ')
 IDENTITY_KEYS = ('PIANO_SERIAL', 'PIANO_MLB', 'PIANO_ROM', 'PIANO_MAC_PREFIX', 'PIANO_PLATFORM_UUID',
-                 'PIANO_ROOT_VOLUME_UUID')
+                 'PIANO_ROOT_VOLUME_UUID', 'PIANO_UNIQUE_DEVICE_ID')
 
 
 def machine_env_path(explicit, environ=None):
@@ -225,6 +226,82 @@ def root_volume_uuid(args, environ=None):
         raise SystemExit('PIANO_ROOT_VOLUME_UUID: must be a valid RFC 4122 UUID')
 
 
+def parse_unique_device_id(text, label='PIANO_UNIQUE_DEVICE_ID'):
+    """Sixteen non-zero bytes written as 32 hex characters (optional 0x prefix). Never echoes the value."""
+    t = text.strip()
+    if t.startswith(('0x', '0X')):
+        t = t[2:]
+    if len(t) != 32 or any(c not in '0123456789abcdefABCDEF' for c in t):
+        raise SystemExit(f'{label}: must be 32 hex characters (16 non-zero bytes)')
+    raw = bytes.fromhex(t)
+    if raw == bytes(16):
+        raise SystemExit(f'{label}: must not be all-zero')
+    return raw
+
+
+def unique_device_id_override(args, environ=None):
+    """Explicit 16-byte /chosen/unique-device-id override, highest priority first:
+    --unique-device-id > PIANO_UNIQUE_DEVICE_ID environment > machine.env PIANO_UNIQUE_DEVICE_ID > None."""
+    environ = os.environ if environ is None else environ
+    explicit = getattr(args, 'unique_device_id', None)
+    if explicit:
+        return parse_unique_device_id(explicit, '--unique-device-id')
+    if environ.get('PIANO_UNIQUE_DEVICE_ID'):
+        return parse_unique_device_id(environ['PIANO_UNIQUE_DEVICE_ID'], 'PIANO_UNIQUE_DEVICE_ID')
+    path = machine_env_path(args.machine_env, environ)
+    if path is not None and path.exists():
+        from_file = read_machine_env(path).get('PIANO_UNIQUE_DEVICE_ID')
+        if from_file:
+            return parse_unique_device_id(from_file, 'PIANO_UNIQUE_DEVICE_ID')
+    return None
+
+
+def derive_unique_device_id(chip_id_hex, unique_chip_id_hex):
+    """Deterministic 16-byte /chosen/unique-device-id matching the bo-lifetime-r5 baseline:
+    sha256(b'piano-fairplay-udid-v1' + struct.pack('<IQ', chip_id, unique_chip_id))[:16]."""
+    try:
+        chip_id_int = int(str(chip_id_hex).strip(), 16)
+        unique_id_int = int(str(unique_chip_id_hex).strip(), 16)
+    except ValueError:
+        raise SystemExit('unique-device-id: chip_id and --unique-chip-id must be valid hex integers') from None
+    if not (0 < chip_id_int < (1 << 32)) or not (0 < unique_id_int < (1 << 64)):
+        raise SystemExit('unique-device-id needs a nonzero u32 chip-id and u64 unique-chip-id')
+    return hashlib.sha256(
+        b'piano-fairplay-udid-v1' + struct.pack('<IQ', chip_id_int, unique_id_int)
+    ).digest()[:16]
+
+
+def finalize_adt_identity_bytes(config, *, unique_chip_id, unique_device_id=None, bt_addr=None):
+    """Convert root serial-number to fixed 32-byte NUL-padded OSData, inject 16-byte /chosen/unique-device-id,
+    and mirror any private 6-byte Bluetooth MAC onto /chosen/mac-address-bluetooth0."""
+    root_cfg = config.setdefault('adt', {}).setdefault('root', {})
+    serial_str = root_cfg.get('string', {}).pop('serial-number', None)
+    if serial_str is not None:
+        try:
+            serial_raw = (serial_str.encode('ascii') if isinstance(serial_str, str) else bytes(serial_str)).rstrip(b'\x00')
+        except UnicodeEncodeError:
+            raise SystemExit('root /serial-number must be printable ASCII') from None
+        if not (1 <= len(serial_raw) <= 31) or any(not 0x20 <= b <= 0x7e for b in serial_raw):
+            raise SystemExit('root /serial-number must be 1..31 printable ASCII bytes for 32-byte NUL-padded OSData')
+        root_cfg.setdefault('bytes', {})['serial-number'] = serial_raw.ljust(32, b'\x00').hex()
+
+    if unique_device_id is not None:
+        udid = bytes(unique_device_id)
+        if len(udid) != 16 or udid == bytes(16):
+            raise SystemExit('unique-device-id override must be 16 non-zero bytes')
+    else:
+        chip_id_hex = config.get('payload', {}).get('adt', {}).get('chip_id', '0')
+        udid = derive_unique_device_id(chip_id_hex, unique_chip_id)
+
+    chosen_bytes = config.setdefault('adt', {}).setdefault('chosen', {}).setdefault('bytes', {})
+    chosen_bytes['unique-device-id'] = udid.hex()
+    if bt_addr is not None:
+        bt_raw = bytes(bt_addr)
+        if len(bt_raw) != 6 or bt_raw[0] & 1 or bt_raw in (bytes(6), b'\xff' * 6):
+            raise SystemExit('mac-address-bluetooth0 must be a 6-byte unicast non-zero MAC')
+        chosen_bytes['mac-address-bluetooth0'] = bt_raw.hex()
+
+
 def apply_identity(config, serial=None, mlb=None, rom=None, soc=None):
     """The identity overrides on the merged ADT config, exactly where the generator reads them: the root
     serial-number / mlb-serial-number strings, the /chosen mac-address-wifi0 bytes (hex), and the
@@ -238,6 +315,41 @@ def apply_identity(config, serial=None, mlb=None, rom=None, soc=None):
         config['adt']['chosen'].setdefault('bytes', {})['mac-address-wifi0'] = rom.hex()
     if soc is not None:
         config['adt']['product'].setdefault('string', {})['product-soc-name'] = soc
+
+
+CPU_FREQ_E_HZ = 3532800000
+CPU_FREQ_P_HZ = 4320000000
+
+
+def inject_cpu_clock_frequencies(tree):
+    """Inject u64 little-endian clock-frequency on /cpus/cpu0..cpu7 (3.5328 GHz for E cluster cpu0..5,
+    4.32 GHz for P cluster cpu6..7) so XNU populates gPEClockFrequencyInfo and hw.cpufrequency*."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import boot_args
+    root = boot_args.load(tree)
+    for top in root[1]:
+        tname = next((p[2].rstrip(b'\0') for p in top[0] if p[0] == 'name'), b'')
+        if tname != b'cpus':
+            continue
+        for cpu in top[1]:
+            cname = next((p[2].rstrip(b'\0').decode('ascii', 'replace') for p in cpu[0] if p[0] == 'name'), '')
+            if not cname.startswith('cpu'):
+                continue
+            ctype = next((p[2].rstrip(b'\0') for p in cpu[0] if p[0] == 'cluster-type'), b'')
+            if ctype == b'P' or cname in ('cpu6', 'cpu7'):
+                hz = CPU_FREQ_P_HZ
+            else:
+                hz = CPU_FREQ_E_HZ
+            val = struct.pack('<Q', hz)
+            updated = False
+            for prop in cpu[0]:
+                if prop[0] == 'clock-frequency':
+                    prop[1], prop[2] = len(val), val
+                    updated = True
+                    break
+            if not updated:
+                cpu[0].append(['clock-frequency', len(val), val, None])
+    return boot_args.serialize(root)
 
 
 def inject_nvram(tree, mlb=None, rom=None):
@@ -294,6 +406,8 @@ def main():
                    help='fail closed when the per-unit identity (PIANO_SERIAL / PIANO_MLB / PIANO_ROM) is incomplete')
     p.add_argument('--root-volume-uuid', default=None)
     p.add_argument('--systemos-uuid', default=os.environ.get('PIANO_SYSTEMOS_UUID'))
+    p.add_argument('--unique-device-id', default=None,
+                   help='explicit 16-byte /chosen/unique-device-id as 32 hex chars (default: PIANO_UNIQUE_DEVICE_ID or deterministic SHA-256)')
     # The per-unit identity (tools/gen-identity.py writes config/machine.env; the PIANO_* environment overrides the file):
     # PIANO_SERIAL -> root serial-number, PIANO_MLB -> root mlb-serial-number, PIANO_ROM -> /chosen mac-address-wifi0 and
     # the 'NVV3' /chosen/nvram-proxy-data (paired with /chosen/nvram-raw = 0), PIANO_SOC_NAME (environment or the identity
@@ -336,6 +450,7 @@ def main():
         print(f'warning: incomplete per-unit identity ({", ".join(missing)}): run python3 tools/gen-identity.py '
               f'(or export the PIANO_* environment) -- iCloud / Apple ID stay unavailable without it', file=sys.stderr)
     apply_identity(config, serial=serial, mlb=mlb, rom=rom, soc=soc)
+    udid_override = unique_device_id_override(a)
     # The 21 GiB tier: generate() caps the request at min(0x540000000, the dtb's /memory size == payload dram_size), and
     # dts/piano.dts + configs/board.toml carry the 13 GiB range. Grow the temporary dtb's /memory node and the config's
     # dram_size so the request passes; 9/13 GiB (and the 13 GiB default) keep the range untouched.
@@ -350,6 +465,8 @@ def main():
         nodes = load_toml(DEVICE / 'configs/k27-gop-display.toml').get('arm-io', {})
         extra = [devicetree.platform_node(name, table) for name, table in nodes.items()]
     address = None if a.no_bt_address else bt_address(a.bt_address_file or DEVICE / 'private/bluetooth-address', a.bt_address_file)
+    finalize_adt_identity_bytes(config, unique_chip_id=a.unique_chip_id,
+                                unique_device_id=udid_override, bt_addr=address)
     if address:
         extra.append(devicetree.node('piano-bt', [('bt-address', address)]))
     # macOS H4 metadata. The opt-in PianoBluetooth worker supplies the same private
@@ -359,6 +476,7 @@ def main():
                                               ('transport-speed', struct.pack('<I', 3200000))]))
     with arm_io_children(devicetree, extra):
         tree = generate(dtb, config, unique_chip_id=a.unique_chip_id, data=a.data, trust=a.trust, addon=a.addon)
+    tree = inject_cpu_clock_frequencies(tree)
     if mlb is not None or rom is not None:
         tree = inject_nvram(tree, mlb=mlb, rom=rom)
     if a.extra_ram:

@@ -145,6 +145,7 @@ typedef enum nmv2_pixel_format {
     NMV2_FMT_RGBA32_UINT     = 123,
     NMV2_FMT_RGBA32_SINT     = 124,
     NMV2_FMT_RGBA32_FLOAT    = 125,
+    NMV2_FMT_DEPTH16_UNORM   = 250,
     NMV2_FMT_DEPTH32_FLOAT   = 252,
     NMV2_FMT_STENCIL8        = 253,
     NMV2_FMT_DEPTH32_STENCIL8 = 260,
@@ -770,6 +771,16 @@ typedef struct nmv2_draw_desc {
     uint32_t visibility_mode;     /* 0=disabled, 1=boolean, 2=counting */
     uint64_t visibility_iova;
     uint64_t visibility_offset;
+    /* Wave 4 additive tail fields (zero-init preserves baseline defaults): */
+    uint32_t guardband_horz;          /* 0 = compute from viewport.width; else 9-bit adj */
+    uint32_t guardband_vert;          /* 0 = compute from viewport.height; else 9-bit adj */
+    uint8_t  has_explicit_guardband;  /* 1 = use guardband_horz / guardband_vert */
+    uint8_t  prim_restart_explicit;   /* 1 = use prim_restart_enable / prim_restart_index */
+    uint8_t  prim_restart_enable;     /* 0 = disabled, 1 = enabled */
+    uint8_t  prim_restart_has_custom; /* 1 = use prim_restart_custom_index */
+    uint32_t prim_restart_custom_index;
+    uint32_t indirect_draw_count;     /* >0 = emit single CP_DRAW_INDIRECT_MULTI when VS uses dp */
+    uint32_t indirect_stride;
 } nmv2_draw_desc_t;
 
 typedef struct nmv2_compute_dispatch_desc {

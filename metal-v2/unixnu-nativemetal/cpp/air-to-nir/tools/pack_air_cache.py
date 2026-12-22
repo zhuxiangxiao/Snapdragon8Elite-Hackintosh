@@ -11,29 +11,54 @@ import sys
 from pathlib import Path
 
 NMAC_MAGIC = 0x43414D4E
+FLATPACK_MAGIC = b"NMAIRFP1"
+FLATPACK_REC_MAGIC = 0x5250464E
 PACK_MAGIC = b"NMAIRPK1"
 K_PACK_MAX_ENTRIES = 1 << 20
 K_MAX_CACHE_FILE_BYTES = 64 * 1024 * 1024
 K_PACK_MAX_FILE_BYTES = 256 * 1024 * 1024
 
 
+def _ingest_nmac_blob(entries: dict[bytes, bytes], blob: bytes, src_label: str) -> None:
+    if len(blob) < 128 or len(blob) > K_MAX_CACHE_FILE_BYTES:
+        raise ValueError(f"Out-of-range .nmir3 entry: {src_label} ({len(blob)} bytes)")
+    magic = struct.unpack_from("<I", blob, 0)[0]
+    if magic != NMAC_MAGIC:
+        raise ValueError(f"Bad NMAC magic in {src_label}: 0x{magic:08x}")
+    key = blob[64:96]
+    if key in entries and entries[key] != blob:
+        raise ValueError(f"Conflicting duplicate key for {src_label}")
+    entries[key] = blob
+
+
+def _ingest_flatpack_file(entries: dict[bytes, bytes], fp_path: Path) -> None:
+    raw = fp_path.read_bytes()
+    if len(raw) < 16 or raw[:8] != FLATPACK_MAGIC:
+        return
+    ver, rsv = struct.unpack_from("<II", raw, 8)
+    if ver != 1 or rsv != 0:
+        return
+    off = 16
+    while off + 40 <= len(raw):
+        rmagic, blen = struct.unpack_from("<II", raw, off)
+        aligned = (blen + 7) & ~7
+        if rmagic != FLATPACK_REC_MAGIC or blen < 128 or blen > K_MAX_CACHE_FILE_BYTES or off + 40 + aligned > len(raw):
+            break
+        rec_key = raw[off + 8 : off + 40]
+        blob = raw[off + 40 : off + 40 + blen]
+        if blob[64:96] == rec_key:
+            _ingest_nmac_blob(entries, blob, f"{fp_path}@{off}")
+        off += 40 + aligned
+
+
 def pack_dir(stage_dir: Path, out_path: Path) -> tuple[int, int, str]:
     entries: dict[bytes, bytes] = {}
     for p in sorted(stage_dir.rglob("*.nmir3")):
-        if not p.is_file():
-            continue
-        blob = p.read_bytes()
-        if len(blob) < 128 or len(blob) > K_MAX_CACHE_FILE_BYTES:
-            raise ValueError(f"Out-of-range .nmir3 entry: {p} ({len(blob)} bytes)")
-        magic = struct.unpack_from("<I", blob, 0)[0]
-        if magic != NMAC_MAGIC:
-            raise ValueError(f"Bad NMAC magic in {p}: 0x{magic:08x}")
-        key = blob[64:96]
-        if key in entries:
-            if entries[key] != blob:
-                raise ValueError(f"Conflicting duplicate key for {p}")
-            continue
-        entries[key] = blob
+        if p.is_file():
+            _ingest_nmac_blob(entries, p.read_bytes(), str(p))
+    for p in sorted(stage_dir.rglob("functions*.data")):
+        if p.is_file():
+            _ingest_flatpack_file(entries, p)
 
     keys = sorted(entries.keys())
     count = len(keys)

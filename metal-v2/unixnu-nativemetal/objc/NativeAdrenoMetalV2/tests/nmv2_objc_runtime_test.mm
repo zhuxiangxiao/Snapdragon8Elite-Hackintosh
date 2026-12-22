@@ -77,6 +77,33 @@ extern "C" int nm_v2_host_test_cb_last_present_barrier_rc(id<MTLCommandBuffer> c
 extern "C" int nm_v2_host_test_cb_present_inside_rp_at_call(id<MTLCommandBuffer> cb);
 extern "C" int nm_v2_host_test_cb_has_external_iosurface_write(id<MTLCommandBuffer> cb);
 extern "C" uint64_t nm_v2_host_test_texture_token_id(id<MTLTexture> tex);
+extern "C" void nm_v2_host_test_set_force_null_private_cpu_ptr(BOOL enable);
+extern "C" uint64_t nm_v2_host_test_zero_cpu_mask_alloc_count(void);
+extern "C" BOOL nm_v2_host_test_resource_has_cpu_ptr(id resource);
+extern "C" NSUInteger nm_v2_host_test_texture_bytes_per_row(id<MTLTexture> tex);
+extern "C" NSData *nm_v2_host_test_extract_air_mtlb_data(const uint8_t *bytes, size_t len);
+extern "C" BOOL nm_v2_host_test_render_pso_has_cached_rust_pso(id<MTLRenderPipelineState> pso);
+extern "C" BOOL nm_v2_host_test_compiler_pool_enabled(void);
+extern "C" BOOL nm_v2_host_test_prewarm_cache_enabled(void);
+extern "C" NSString *nm_v2_host_test_derive_darwin_cache_from_tmpdir(const char *tmpDirEnv);
+extern "C" NSArray<NSString *> *nm_v2_host_test_candidate_bundle_ids(const char *execPath, NSString *primaryId);
+extern "C" NSString *nm_v2_host_test_ro_pcm_modules_dir(void);
+extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device,
+                                                             const char *name,
+                                                             NSUInteger fnType,
+                                                             const uint64_t slotMask[4],
+                                                             uint32_t maxSlot,
+                                                             BOOL fsUsesDescSet1);
+extern "C" uint8_t *nm_v2_host_test_poison_shared_desc_arena(id<MTLDevice> device,
+                                                             uint8_t fillByte,
+                                                             uint64_t *outCurOffset);
+extern "C" void nm_v2_host_test_configure_fn_mip_write_table(id<MTLFunction> fn,
+                                                             uint16_t texIndex,
+                                                             uint16_t baseSlot,
+                                                             uint16_t slotCount);
+extern "C" BOOL nm_v2_host_test_texture_pack_a740_mip_desc(id<MTLTexture> tex,
+                                                           uint32_t mipLevel,
+                                                           uint32_t outDwords[16]);
 extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
 extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
 extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex);
@@ -3377,7 +3404,12 @@ static void test_chip_aware_single_sample_and_air_flags(id<MTLDevice> dev) {
         else unsetenv("NATIVE_METAL_TIER2_ARGBUF");
     };
 
-    const uint32_t kBaseFlags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+#ifdef NM_AIR_FLAG_TEX_MIP_TABLE
+    const uint32_t kMipTblFlag = NM_AIR_FLAG_TEX_MIP_TABLE;
+#else
+    const uint32_t kMipTblFlag = 0u;
+#endif
+    const uint32_t kBaseFlags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | kMipTblFlag;
     const uint32_t kA740VsDefault = kBaseFlags | NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
     const uint32_t kA740FsDefault = kA740VsDefault | NM_AIR_FLAG_FS_DESC_SET_1;
     const uint32_t kA750VsDefault = kBaseFlags | NM_AIR_FLAG_TIER2_ARGBUF;
@@ -6364,9 +6396,854 @@ static void present_drawable_mid_render_pass_defers_to_commit_tail(id<MTLDevice>
     printf("PASS: fix15b presentDrawable: inside a render pass defers to the commit tail and still presents green\n");
 }
 
+@interface NMV2MockMpsImageCache : NSObject {
+@public
+    uint64_t _magic;
+    id<MTLCommandBuffer> _strongCb; // Mirrors WP-30 `cache->qwords[2] = cb` strong retain cycle until completion
+    std::atomic<uint32_t> *_liveCounter;
+}
+@end
+
+@implementation NMV2MockMpsImageCache
+- (instancetype)initWithCommandBuffer:(id<MTLCommandBuffer>)cb liveCounter:(std::atomic<uint32_t> *)counter {
+    self = [super init];
+    if (self) {
+        _magic = 0x4D50534341434845ULL; // "MPSCACHE"
+        _strongCb = cb;
+        _liveCounter = counter;
+        if (_liveCounter) _liveCounter->fetch_add(1u, std::memory_order_acq_rel);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> finishedCb) {
+            [[finishedCb userDictionary] removeObjectForKey:@"MPSCommandBufferImageCache"];
+        }];
+    }
+    return self;
+}
+- (void)dealloc {
+    _magic = 0xDEADDEADDEADDEADULL;
+    _strongCb = nil;
+    if (_liveCounter) _liveCounter->fetch_sub(1u, std::memory_order_acq_rel);
+}
+@end
+
+static void test_w3c_gpu_private_pool_mps_userdict_and_bga(id<MTLDevice> dev) {
+    SEL unloadSel = NSSelectorFromString(@"unloadShaderCaches");
+    auto purgePools = [&]() {
+        @autoreleasepool {
+            if ([dev respondsToSelector:unloadSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(dev, unloadSel);
+            }
+        }
+    };
+    purgePools();
+
+    // 1. GPU-Private (`cpu_access_mask = 0`, simulated `cpu_ptr == nullptr`) textures + <= 32 MiB buffers:
+    //    pool reuse, zero Shared/Private cross-contamination, sub-rect linear copyFromTexture, and purge restore.
+    unsetenv("NM_V2_DISABLE_A830_GPU_PRIVATE");
+    nm_v2_host_test_set_force_null_private_cpu_ptr(YES);
+    const uint64_t z0 = nm_v2_host_test_zero_cpu_mask_alloc_count();
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    assert(q != nil);
+
+    uint64_t hits0 = 0, misses0 = 0, stage0 = 0, idle0 = 0;
+    nm_v2_host_test_owned_pool_stats(dev, &hits0, &misses0, &stage0, &idle0);
+    uint64_t firstPrivBufTok = 0ULL;
+    @autoreleasepool {
+        // 24 MiB private buffer (> old 16 MiB cap, <= new 32 MiB cap) enters `cpu_access_mask = 0` + `_ownedBoPool`.
+        id<MTLBuffer> pb = [dev newBufferWithLength:(24u * 1024u * 1024u) options:MTLResourceStorageModePrivate];
+        assert(pb != nil && pb.contents == nullptr);
+        assert(!nm_v2_host_test_resource_has_cpu_ptr(pb));
+        firstPrivBufTok = pb.allocationID;
+        assert(firstPrivBufTok != 0ULL);
+    }
+    uint64_t bufBytes = 0, texBytes = 0, bufCnt = 0, texCnt = 0;
+    nm_v2_host_test_owned_pool_totals(dev, &bufBytes, &texBytes, &bufCnt, &texCnt);
+    assert(bufCnt == 1u && bufBytes >= 24ULL * 1024ULL * 1024ULL);
+
+    // Shared allocation of same bucket MUST NOT pop the `cpu_ptr == nullptr` private BO!
+    @autoreleasepool {
+        id<MTLBuffer> sb = [dev newBufferWithLength:(24u * 1024u * 1024u) options:MTLResourceStorageModeShared];
+        assert(sb != nil && sb.contents != nullptr);
+        assert(nm_v2_host_test_resource_has_cpu_ptr(sb));
+        assert(sb.allocationID != firstPrivBufTok);
+    }
+    // Second Private allocation pops the pooled `cpu_ptr == nullptr` BO!
+    @autoreleasepool {
+        id<MTLBuffer> pb2 = [dev newBufferWithLength:(20u * 1024u * 1024u) options:MTLResourceStorageModePrivate];
+        assert(pb2 != nil && pb2.contents == nullptr);
+        assert(!nm_v2_host_test_resource_has_cpu_ptr(pb2));
+        assert(pb2.allocationID == firstPrivBufTok);
+        // Volatile purge -> NonVolatile recreate keeps `cpu_access_mask = 0` (`cpu_ptr == nullptr`).
+        assert([pb2 setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+        assert([pb2 setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+        assert(!nm_v2_host_test_resource_has_cpu_ptr(pb2));
+    }
+
+    // Standalone Private `TILED_6_3` depth & `LINEAR` 2D textures (> 64 KiB) + sub-rect GPU A2D copyFromTexture.
+    @autoreleasepool {
+        MTLTextureDescriptor *dsDesc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                               width:256 height:256 mipmapped:NO];
+        dsDesc.storageMode = MTLStorageModePrivate;
+        dsDesc.usage = MTLTextureUsageRenderTarget;
+        uint64_t dsTok = 0ULL;
+        @autoreleasepool {
+            id<MTLTexture> ds1 = [dev newTextureWithDescriptor:dsDesc];
+            assert(ds1 != nil && !nm_v2_host_test_resource_has_cpu_ptr(ds1));
+            dsTok = nm_v2_host_test_texture_token_id(ds1);
+        }
+        id<MTLTexture> ds2 = [dev newTextureWithDescriptor:dsDesc];
+        assert(ds2 != nil && !nm_v2_host_test_resource_has_cpu_ptr(ds2));
+        assert(nm_v2_host_test_texture_token_id(ds2) == dsTok);
+
+        MTLTextureDescriptor *cDesc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:256 height:256 mipmapped:NO];
+        cDesc.storageMode = MTLStorageModePrivate;
+        cDesc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> tSrc = [dev newTextureWithDescriptor:cDesc];
+        id<MTLTexture> tDst = [dev newTextureWithDescriptor:cDesc];
+        assert(tSrc != nil && tDst != nil);
+        assert(!nm_v2_host_test_resource_has_cpu_ptr(tSrc) && !nm_v2_host_test_resource_has_cpu_ptr(tDst));
+
+        // Illegal/defensive replaceRegion:/getBytes: on `cpu_ptr == nullptr` Private texture must no-op cleanly.
+        uint8_t dummy[64] = {0};
+        [tSrc replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:dummy bytesPerRow:16];
+        [tSrc getBytes:dummy bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+
+        // Sub-rect linear->linear copyFromTexture between two `cpu_ptr == nullptr` Private textures uses GPU A2D staging!
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:tSrc sourceSlice:0 sourceLevel:0
+                 sourceOrigin:MTLOriginMake(16, 16, 0) sourceSize:MTLSizeMake(64, 64, 1)
+                    toTexture:tDst destinationSlice:0 destinationLevel:0
+            destinationOrigin:MTLOriginMake(32, 32, 0)];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+    assert(nm_v2_host_test_zero_cpu_mask_alloc_count() >= z0 + 5ULL);
+
+    // Kill-switch verification: NM_V2_DISABLE_A830_GPU_PRIVATE=1 restores CPU-mapped Private allocations
+    // and never pops a `cpu_ptr == nullptr` BO from `_ownedBoPool`.
+    setenv("NM_V2_DISABLE_A830_GPU_PRIVATE", "1", 1);
+    @autoreleasepool {
+        id<MTLBuffer> pbFallback = [dev newBufferWithLength:(1024u * 1024u) options:MTLResourceStorageModePrivate];
+        assert(pbFallback != nil && nm_v2_host_test_resource_has_cpu_ptr(pbFallback));
+    }
+    unsetenv("NM_V2_DISABLE_A830_GPU_PRIVATE");
+    nm_v2_host_test_set_force_null_private_cpu_ptr(NO);
+    purgePools();
+
+    // 2. WP-30 Weather MPSCommandBufferImageCache UAF & cross-thread Compute/Blit encoder commit sync:
+    //    Simulate two VFX runtime threads racing `userDictionary[@"MPSCommandBufferImageCache"]` check-then-set
+    //    with unretained raw pointers while encoding on a Compute encoder and committing from a 3rd thread.
+    std::atomic<uint32_t> liveCaches{0u};
+    std::atomic<uint32_t> *liveCachesPtr = &liveCaches;
+    for (int iter = 0; iter < 24; ++iter) {
+        __weak id<MTLCommandBuffer> weakCb = nil;
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            weakCb = cb;
+            id<MTLComputeCommandEncoder> cenc = [cb computeCommandEncoder];
+            assert(cenc != nil);
+
+            dispatch_group_t grp = dispatch_group_create();
+            std::atomic<int> ready{0};
+            std::atomic<int> *readyPtr = &ready;
+            for (int t = 0; t < 2; ++t) {
+                dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                    @autoreleasepool {
+                        readyPtr->fetch_add(1, std::memory_order_acq_rel);
+                        while (readyPtr->load(std::memory_order_acquire) < 2) {
+                            sched_yield();
+                        }
+                        // Unretained raw pointer mirroring `MPSAutoCache::this[0]`.
+                        __unsafe_unretained NMV2MockMpsImageCache *rawCache = nil;
+                        @autoreleasepool {
+                            NSMutableDictionary *ud = [cb userDictionary];
+                            NMV2MockMpsImageCache *existing = ud[@"MPSCommandBufferImageCache"];
+                            if (!existing) {
+                                NMV2MockMpsImageCache *created =
+                                    [[NMV2MockMpsImageCache alloc] initWithCommandBuffer:cb
+                                                                             liveCounter:liveCachesPtr];
+                                ud[@"MPSCommandBufferImageCache"] = created;
+                                rawCache = created;
+                            } else {
+                                rawCache = existing;
+                            }
+                        }
+                        // Yield while holding ONLY unretained `rawCache` (exact WP-30 WarmAllocations /
+                        // GetCompressedTempTexture / ReleaseTempResource dereference window).
+                        usleep(1500);
+                        assert(rawCache->_magic == 0x4D50534341434845ULL);
+                        if (t == 0) {
+                            [cenc endEncoding];
+                        }
+                    }
+                });
+            }
+            while (ready.load(std::memory_order_acquire) < 2) {
+                sched_yield();
+            }
+            // Commit from scheduler thread while worker t=0 is still sleeping 1.5 ms before `[cenc endEncoding]`.
+            [cb commit];
+            [cb waitUntilCompleted];
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+            assert(cb.status == MTLCommandBufferStatusCompleted);
+        }
+        // Both `cb` and all `NMV2MockMpsImageCache` instances (including overwritten graveyard entries)
+        // must break their `cache -> cb` cycle and deallocate cleanly with zero leak!
+        assert(liveCaches.load(std::memory_order_acquire) == 0u);
+        assert(weakCb == nil);
+    }
+
+    // 3. '&BGA' (`0x26424741`) 16-row tiled linear pitch unwrap for BOTH 1-plane and macOS 27.3 2-plane
+    //    surfaces (including 200x200 QR-code size: `minTileRow = 832`, `bpr = 16 * 832 = 13312 >= 1024`).
+    @autoreleasepool {
+        const uint32_t qrW = 200u, qrH = 200u;
+        const uint32_t linRow = ((qrW + 15u) & ~15u) * 4u; // 832 (64B-aligned)
+        const uint32_t tiledBpr = linRow * 16u;            // 13312
+        const uint32_t p0Bytes = linRow * qrH;             // 166400
+        const uint32_t metaBytes = 4096u;
+        NSDictionary *bga2PlaneProps = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(qrW),
+            (__bridge NSString *)kIOSurfaceHeight: @(qrH),
+            (__bridge NSString *)kIOSurfacePixelFormat: @(0x26424741u),
+            (__bridge NSString *)kIOSurfaceAllocSize: @(p0Bytes + metaBytes),
+            (__bridge NSString *)kIOSurfacePlaneInfo: @[
+                @{
+                    (__bridge NSString *)kIOSurfacePlaneWidth: @(qrW),
+                    (__bridge NSString *)kIOSurfacePlaneHeight: @(qrH),
+                    (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @(1u),
+                    (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(tiledBpr),
+                    (__bridge NSString *)kIOSurfacePlaneOffset: @(0u),
+                    (__bridge NSString *)kIOSurfacePlaneSize: @(p0Bytes),
+                },
+                @{
+                    (__bridge NSString *)kIOSurfacePlaneWidth: @(metaBytes),
+                    (__bridge NSString *)kIOSurfacePlaneHeight: @(1u),
+                    (__bridge NSString *)kIOSurfacePlaneBytesPerElement: @(1u),
+                    (__bridge NSString *)kIOSurfacePlaneBytesPerRow: @(metaBytes),
+                    (__bridge NSString *)kIOSurfacePlaneOffset: @(p0Bytes),
+                    (__bridge NSString *)kIOSurfacePlaneSize: @(metaBytes),
+                },
+            ],
+        };
+        IOSurfaceRef bgaSurf = IOSurfaceCreate((__bridge CFDictionaryRef)bga2PlaneProps);
+        if (bgaSurf != nullptr) {
+            MTLTextureDescriptor *td =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                   width:qrW height:qrH mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead;
+            id<MTLTexture> bgaTex = [dev newTextureWithDescriptor:td iosurface:bgaSurf plane:0];
+            assert(bgaTex != nil);
+            assert(nm_v2_host_test_texture_bytes_per_row(bgaTex) == linRow);
+            CFRelease(bgaSurf);
+        }
+    }
+
+    // 4. `nm_v2_extract_air_mtlb_data` OOB boundary (`4096 < len < 4184`) + embedded `"MTLB"` unwrap.
+    @autoreleasepool {
+        std::vector<uint8_t> nonMtlb(4120u, 0xCCu);
+        nonMtlb[0] = 0x01u;
+        NSData *passThrough = nm_v2_host_test_extract_air_mtlb_data(nonMtlb.data(), nonMtlb.size());
+        assert(passThrough != nil && passThrough.length == 4120u);
+
+        std::vector<uint8_t> wrapped(256u, 0u);
+        wrapped[0] = 0x01u;
+        const size_t embOff = 32u;
+        const uint64_t embSz = 96ULL;
+        memcpy(wrapped.data() + embOff, "MTLB", 4);
+        memcpy(wrapped.data() + embOff + 16u, &embSz, sizeof(embSz));
+        NSData *unwrapped = nm_v2_host_test_extract_air_mtlb_data(wrapped.data(), wrapped.size());
+        assert(unwrapped != nil && unwrapped.length == (NSUInteger)embSz);
+        assert(memcmp(unwrapped.bytes, "MTLB", 4) == 0);
+    }
+
+    // 5. Failed CB guarantees `_scheduledHandlers` run strictly before `_completedHandlers`, and
+    //    `SPEC-W3B` cached Rust PSO (`_rustCachedPso`) binds and draws cleanly.
+    @autoreleasepool {
+        id<MTLCommandBuffer> badCb = [q commandBuffer];
+        std::atomic<int> order{0};
+        std::atomic<int> schedOrder{0};
+        std::atomic<int> compOrder{0};
+        std::atomic<int> *orderPtr = &order;
+        std::atomic<int> *schedOrderPtr = &schedOrder;
+        std::atomic<int> *compOrderPtr = &compOrder;
+        [badCb addScheduledHandler:^(id<MTLCommandBuffer> c) {
+            (void)c;
+            schedOrderPtr->store(orderPtr->fetch_add(1, std::memory_order_acq_rel) + 1, std::memory_order_release);
+        }];
+        [badCb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+            assert(c.status == MTLCommandBufferStatusError);
+            compOrderPtr->store(orderPtr->fetch_add(1, std::memory_order_acq_rel) + 1, std::memory_order_release);
+        }];
+        id<MTLComputeCommandEncoder> ce = [badCb computeCommandEncoder];
+        [ce setThreadgroupMemoryLength:65536 atIndex:0]; // > 32 KiB limit -> records error on CB
+        [ce endEncoding];
+        [badCb commit];
+        [badCb waitUntilCompleted];
+        assert(badCb.status == MTLCommandBufferStatusError);
+        assert(schedOrder.load(std::memory_order_acquire) == 1);
+        assert(compOrder.load(std::memory_order_acquire) == 2);
+
+        const uint64_t mask[4] = {1ULL, 0ULL, 0ULL, 0ULL};
+        id<MTLFunction> vs = nm_v2_host_test_make_reflected_fn(dev, "w3c_vs", MTLFunctionTypeVertex, mask, 0u, NO);
+        id<MTLFunction> fs = nm_v2_host_test_make_reflected_fn(dev, "w3c_fs", MTLFunctionTypeFragment, mask, 0u, YES);
+        MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+        rpd.vertexFunction = vs;
+        rpd.fragmentFunction = fs;
+        rpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        NSError *psoErr = nil;
+        id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:rpd error:&psoErr];
+        assert(rpso != nil && psoErr == nil);
+        assert(nm_v2_host_test_render_pso_has_cached_rust_pso(rpso));
+    }
+
+    // 6. R2 regression coverage:
+    //    (a) Per-mip image-write descriptor table (`slots 232..247`, `< NM_A740_SLOT_ARGBUF_BASE`)
+    //        packed & preserved on BOTH Compute (`desc_set=0`) and Fragment (`desc_set=1`);
+    //    (b) `cpu_ptr == nullptr` Private BC1 mip-chain/sub-rect `copyFromTexture:toTexture:` and
+    //        unaligned `copyFromBuffer:toTexture:` / `copyFromTexture:toBuffer:` (`copyBy` block rows);
+    //    (c) `MTLParallelRenderCommandEncoder` concurrent sub-encoder `_push:` + `userDictionary` drain.
+    @autoreleasepool {
+        MTLTextureDescriptor *mipTd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:64 height:64 mipmapped:YES];
+        mipTd.mipmapLevelCount = 4;
+        mipTd.storageMode = MTLStorageModePrivate;
+        mipTd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        id<MTLTexture> mipTex = [dev newTextureWithDescriptor:mipTd];
+        assert(mipTex != nil);
+        uint32_t expectedMip[4][16] = {};
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            assert(nm_v2_host_test_texture_pack_a740_mip_desc(mipTex, m, expectedMip[m]));
+            if (m > 0u) {
+                assert(memcmp(expectedMip[m], expectedMip[m - 1u], NM_A740_BINDLESS_DESC_BYTES) != 0);
+            }
+        }
+
+        const uint64_t baseMask[4] = {1ULL, 0ULL, 0ULL, 0ULL};
+        id<MTLFunction> csMipFn =
+            nm_v2_host_test_make_reflected_fn(dev, "w3c_mip_cs", MTLFunctionTypeKernel, baseMask, 0u, NO);
+        nm_v2_host_test_configure_fn_mip_write_table(csMipFn, 0u, 232u, 16u);
+        NSError *csErr = nil;
+        id<MTLComputePipelineState> csMipPso = [dev newComputePipelineStateWithFunction:csMipFn error:&csErr];
+        assert(csMipPso != nil && csErr == nil);
+
+        // Warm shared descriptor arena chunk, then poison and verify CS slots 232..247.
+        {
+            id<MTLCommandBuffer> warmCb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> warmCe = [warmCb computeCommandEncoder];
+            [warmCe setComputePipelineState:csMipPso];
+            [warmCe setTexture:mipTex atIndex:0];
+            [warmCe dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [warmCe endEncoding];
+            [warmCb commit];
+            [warmCb waitUntilCompleted];
+        }
+        uint64_t csSliceOff = 0ULL;
+        uint8_t *csArenaBase = nm_v2_host_test_poison_shared_desc_arena(dev, 0xA5u, &csSliceOff);
+        assert(csArenaBase != nullptr);
+        {
+            id<MTLCommandBuffer> csCb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> ce = [csCb computeCommandEncoder];
+            [ce setComputePipelineState:csMipPso];
+            [ce setTexture:mipTex atIndex:0];
+            [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            assert(desc_arena_offset(csCb) >= 248ULL * NM_A740_BINDLESS_DESC_BYTES);
+            for (uint32_t m = 0u; m < 16u; ++m) {
+                const uint32_t *got =
+                    reinterpret_cast<const uint32_t *>(csArenaBase + csSliceOff + (size_t)(232u + m) * NM_A740_BINDLESS_DESC_BYTES);
+                const uint32_t refIdx = (m < 4u) ? m : 3u;
+                assert(memcmp(got, expectedMip[refIdx], NM_A740_BINDLESS_DESC_BYTES) == 0);
+            }
+            [ce endEncoding];
+            [csCb commit];
+            [csCb waitUntilCompleted];
+            assert(csCb.status == MTLCommandBufferStatusCompleted && csCb.error == nil);
+        }
+
+        // Verify FS (`desc_set=1`) slots 232..247 are packed and NOT zero-wiped by `markWritten`.
+        id<MTLFunction> vsPlain =
+            nm_v2_host_test_make_reflected_fn(dev, "w3c_mip_vs", MTLFunctionTypeVertex, baseMask, 0u, NO);
+        id<MTLFunction> fsMipFn =
+            nm_v2_host_test_make_reflected_fn(dev, "w3c_mip_fs", MTLFunctionTypeFragment, baseMask, 0u, YES);
+        nm_v2_host_test_configure_fn_mip_write_table(fsMipFn, 0u, 232u, 16u);
+        MTLRenderPipelineDescriptor *mipRpd = [[MTLRenderPipelineDescriptor alloc] init];
+        mipRpd.vertexFunction = vsPlain;
+        mipRpd.fragmentFunction = fsMipFn;
+        mipRpd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        NSError *rpErr = nil;
+        id<MTLRenderPipelineState> mipRpso = [dev newRenderPipelineStateWithDescriptor:mipRpd error:&rpErr];
+        assert(mipRpso != nil && rpErr == nil);
+
+        MTLTextureDescriptor *rtTd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:64 height:64 mipmapped:NO];
+        rtTd.storageMode = MTLStorageModePrivate;
+        rtTd.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> rtTex = [dev newTextureWithDescriptor:rtTd];
+        id<MTLBuffer> vbuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        MTLRenderPassDescriptor *rpass = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpass.colorAttachments[0].texture = rtTex;
+        rpass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        {
+            id<MTLCommandBuffer> gfxCb = [q commandBuffer];
+            id<MTLRenderCommandEncoder> re = [gfxCb renderCommandEncoderWithDescriptor:rpass];
+            [re setRenderPipelineState:mipRpso];
+            [re setVertexBuffer:vbuf offset:0 atIndex:0];
+            // Draw 1 emits VS set-0 + initial FS set-1 (`tex == nil`), leaving VS clean for Draw 2.
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            uint64_t fsSliceOff = 0ULL;
+            uint8_t *fsArenaBase = nm_v2_host_test_poison_shared_desc_arena(dev, 0xA5u, &fsSliceOff);
+            assert(fsArenaBase != nullptr);
+            [re setFragmentTexture:mipTex atIndex:0];
+            [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            for (uint32_t m = 0u; m < 16u; ++m) {
+                const uint32_t *got =
+                    reinterpret_cast<const uint32_t *>(fsArenaBase + fsSliceOff + (size_t)(232u + m) * NM_A740_BINDLESS_DESC_BYTES);
+                const uint32_t refIdx = (m < 4u) ? m : 3u;
+                assert(memcmp(got, expectedMip[refIdx], NM_A740_BINDLESS_DESC_BYTES) == 0);
+            }
+            [re endEncoding];
+            [gfxCb commit];
+            [gfxCb waitUntilCompleted];
+            assert(gfxCb.status == MTLCommandBufferStatusCompleted && gfxCb.error == nil);
+        }
+
+        // Private (`cpu_ptr == nullptr`) BC1 mipmapped & sub-rect copyFromTexture + unaligned B2T/T2B.
+        nm_v2_host_test_set_force_null_private_cpu_ptr(YES);
+        MTLTextureDescriptor *bcTd =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC1_RGBA
+                                                               width:64 height:64 mipmapped:YES];
+        bcTd.mipmapLevelCount = 4;
+        bcTd.storageMode = MTLStorageModePrivate;
+        bcTd.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> bcSrc = [dev newTextureWithDescriptor:bcTd];
+        id<MTLTexture> bcDst = [dev newTextureWithDescriptor:bcTd];
+        assert(bcSrc != nil && bcDst != nil);
+        assert(!nm_v2_host_test_resource_has_cpu_ptr(bcSrc) && !nm_v2_host_test_resource_has_cpu_ptr(bcDst));
+        // 64x64 BC1 = 16x16 blocks * 8B = 128 B/row * 16 block-rows = 2048 B (+ 2B unaligned offset + 64B canary).
+        id<MTLBuffer> bcUpload = [dev newBufferWithLength:(2u + 2048u + 64u) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bcReadback = [dev newBufferWithLength:(2u + 2048u + 64u) options:MTLResourceStorageModeShared];
+        memset(bcUpload.contents, 0x5Au, 2u + 2048u);
+        memset(bcReadback.contents, 0xEEu, 2u + 2048u + 64u);
+        {
+            id<MTLCommandBuffer> bcCb = [q commandBuffer];
+            id<MTLBlitCommandEncoder> bl = [bcCb blitCommandEncoder];
+            [bl copyFromBuffer:bcUpload sourceOffset:2 sourceBytesPerRow:128 sourceBytesPerImage:2048
+                    sourceSize:MTLSizeMake(64, 64, 1) toTexture:bcSrc
+              destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [bl copyFromTexture:bcSrc toTexture:bcDst];
+            [bl copyFromTexture:bcSrc sourceSlice:0 sourceLevel:0
+                   sourceOrigin:MTLOriginMake(4, 4, 0) sourceSize:MTLSizeMake(16, 16, 1)
+                      toTexture:bcDst destinationSlice:0 destinationLevel:0
+              destinationOrigin:MTLOriginMake(8, 8, 0)];
+            [bl copyFromTexture:bcDst sourceSlice:0 sourceLevel:0
+                   sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1)
+                       toBuffer:bcReadback destinationOffset:2 destinationBytesPerRow:128
+       destinationBytesPerImage:2048];
+            [bl endEncoding];
+            [bcCb commit];
+            [bcCb waitUntilCompleted];
+            assert(bcCb.status == MTLCommandBufferStatusCompleted && bcCb.error == nil);
+            const uint8_t *rb = static_cast<const uint8_t *>(bcReadback.contents);
+            for (size_t k = 2u + 2048u; k < 2u + 2048u + 64u; ++k) {
+                assert(rb[k] == 0xEEu);
+            }
+        }
+        nm_v2_host_test_set_force_null_private_cpu_ptr(NO);
+
+        // Concurrent `MTLParallelRenderCommandEncoder` sub-encoders + `userDictionary` lifetime.
+        {
+            id<MTLCommandBuffer> pCb = [q commandBuffer];
+            id<MTLParallelRenderCommandEncoder> penc = [pCb parallelRenderCommandEncoderWithDescriptor:rpass];
+            assert(penc != nil);
+            id<MTLRenderCommandEncoder> sub0 = [penc renderCommandEncoder];
+            id<MTLRenderCommandEncoder> sub1 = [penc renderCommandEncoder];
+            assert(sub0 != nil && sub1 != nil);
+            dispatch_group_t pgrp = dispatch_group_create();
+            for (int sIdx = 0; sIdx < 2; ++sIdx) {
+                id<MTLRenderCommandEncoder> sub = (sIdx == 0) ? sub0 : sub1;
+                dispatch_group_async(pgrp, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                    @autoreleasepool {
+                        NSMutableDictionary *ud = [pCb userDictionary];
+                        if (!ud[@"MPSCommandBufferImageCache"]) {
+                            ud[@"MPSCommandBufferImageCache"] =
+                                [[NMV2MockMpsImageCache alloc] initWithCommandBuffer:pCb
+                                                                         liveCounter:liveCachesPtr];
+                        }
+                        [sub setRenderPipelineState:mipRpso];
+                        [sub setVertexBuffer:vbuf offset:0 atIndex:0];
+                        [sub setFragmentTexture:mipTex atIndex:0];
+                        [sub drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [sub endEncoding];
+                    }
+                });
+            }
+            dispatch_group_wait(pgrp, DISPATCH_TIME_FOREVER);
+            [penc endEncoding];
+            [pCb commit];
+            [pCb waitUntilCompleted];
+            assert(pCb.status == MTLCommandBufferStatusCompleted && pCb.error == nil);
+        }
+        assert(liveCaches.load(std::memory_order_acquire) == 0u);
+    }
+
+    printf("PASS: test_w3c_gpu_private_pool_mps_userdict_and_bga\n");
+}
+
+extern "C" BOOL nm_v2_host_test_volatile_purge_default_enabled(void);
+extern "C" uint16_t nm_v2_host_test_texture_token_flags(id<MTLTexture> tex);
+extern "C" uint64_t nm_v2_host_test_gpu_private_pool_bytes(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_compute_pvtmem_for_chip(uint32_t chipId,
+                                                        uint32_t rawBytes,
+                                                        BOOL perWave,
+                                                        uint32_t *outPerItem,
+                                                        uint32_t *outPerSp,
+                                                        uint64_t *outTotalBo);
+extern "C" uint64_t nm_v2_host_test_heap_max_free_span(id<MTLHeap> heapObj);
+extern "C" BOOL nm_v2_host_test_direct_write_eager_civac_enabled(void);
+extern "C" void nm_v2_host_test_reset_fast_state_cache_env(void);
+extern "C" BOOL nm_v2_host_test_fast_state_cache_matches(id<MTLDevice> device);
+extern "C" BOOL nm_v2_host_test_xr10_enabled(void);
+
+static void test_w4b_objc_core_fixes(id<MTLDevice> dev) {
+    SEL unloadSel = NSSelectorFromString(@"unloadShaderCaches");
+    auto purgePools = [&]() {
+        @autoreleasepool {
+            if ([dev respondsToSelector:unloadSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(dev, unloadSel);
+            }
+        }
+    };
+    purgePools();
+
+    // 1. G-P0-2: Volatile purge is default-ON (`NM_V2_VOLATILE_PURGE` unset -> YES, `=0` -> NO),
+    //    standalone 2D Private textures stay out of GpuPrivate by default (`NM_V2_GPU_PRIVATE_2D=1` opts in),
+    //    GpuPrivate pool cap is enforced, and NMV2Heap uses Best-Fit + exact `r.second - r.first` maxFree.
+    unsetenv("NM_V2_VOLATILE_PURGE");
+    unsetenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE");
+    assert(nm_v2_host_test_volatile_purge_default_enabled() == YES);
+    setenv("NM_V2_VOLATILE_PURGE", "0", 1);
+    assert(nm_v2_host_test_volatile_purge_default_enabled() == NO);
+    unsetenv("NM_V2_VOLATILE_PURGE");
+    assert(nm_v2_host_test_volatile_purge_default_enabled() == YES);
+
+    nm_v2_host_test_set_force_null_private_cpu_ptr(NO);
+    unsetenv("NM_V2_GPU_PRIVATE_2D");
+    {
+        const uint64_t zBefore = nm_v2_host_test_zero_cpu_mask_alloc_count();
+        MTLTextureDescriptor *td =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:256 height:256 mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> tDefault = [dev newTextureWithDescriptor:td];
+        assert(tDefault != nil && nm_v2_host_test_resource_has_cpu_ptr(tDefault));
+        assert(nm_v2_host_test_zero_cpu_mask_alloc_count() == zBefore);
+
+        setenv("NM_V2_GPU_PRIVATE_2D", "1", 1);
+        id<MTLTexture> tOptIn = [dev newTextureWithDescriptor:td];
+        assert(tOptIn != nil);
+        assert(nm_v2_host_test_zero_cpu_mask_alloc_count() == zBefore + 1ULL);
+        unsetenv("NM_V2_GPU_PRIVATE_2D");
+    }
+
+    // GpuPrivate pool cap enforcement (`NM_V2_GPU_PRIVATE_POOL_MAX_MIB=16` evicts older 16 MiB entry).
+    setenv("NM_V2_GPU_PRIVATE_POOL_MAX_MIB", "16", 1);
+    nm_v2_host_test_set_force_null_private_cpu_ptr(YES);
+    @autoreleasepool {
+        id<MTLBuffer> b1 = [dev newBufferWithLength:(16u * 1024u * 1024u) options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> b2 = [dev newBufferWithLength:(16u * 1024u * 1024u) options:MTLResourceStorageModePrivate];
+        assert(b1 != nil && b2 != nil);
+    }
+    assert(nm_v2_host_test_gpu_private_pool_bytes(dev) <= 16ULL * 1024ULL * 1024ULL);
+    nm_v2_host_test_set_force_null_private_cpu_ptr(NO);
+    unsetenv("NM_V2_GPU_PRIVATE_POOL_MAX_MIB");
+    purgePools();
+
+    // NMV2Heap Best-Fit + maxFree span (`r.second - r.first`, never `r.second` end offset!).
+    {
+        MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+        hd.size = 1024 * 1024; // 1 MiB
+        hd.storageMode = MTLStorageModePrivate;
+        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+        assert(heap != nil);
+        // Layout: [holeA: 256K][pin1: 64K][holeB: 64K][pin2: 640K] -> Best-Fit for 64K MUST pick holeB (offset 320K)!
+        id<MTLBuffer> holeA = [heap newBufferWithLength:(256 * 1024) options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> pin1  = [heap newBufferWithLength:(64 * 1024)  options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> holeB = [heap newBufferWithLength:(64 * 1024)  options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> pin2  = [heap newBufferWithLength:(640 * 1024) options:MTLResourceStorageModePrivate];
+        assert(holeA && pin1 && holeB && pin2);
+        [holeA makeAliasable];
+        [holeB makeAliasable];
+        assert(nm_v2_host_test_heap_max_free_span(heap) == 256ULL * 1024ULL);
+        id<MTLBuffer> fit64 = [heap newBufferWithLength:(64 * 1024) options:MTLResourceStorageModePrivate];
+        assert(fit64 != nil && fit64.heapOffset == 320u * 1024u);
+    }
+
+    // 2. G-P1-2: Zero-DDR virtual `MTLStorageModeMemoryless` color & D32S8 textures (`allocatedSize == 0`,
+    //    `gpuAddress == 0`, `token_flags & 0x8000`) + render pass execution.
+    {
+        SEL gaSel = sel_registerName("gpuAddress");
+        MTLTextureDescriptor *mc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:256 height:256 mipmapped:NO];
+        mc.storageMode = MTLStorageModeMemoryless;
+        mc.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> memColor = [dev newTextureWithDescriptor:mc];
+        assert(memColor != nil && memColor.allocatedSize == 0u);
+        assert([memColor respondsToSelector:gaSel] &&
+               ((uint64_t (*)(id, SEL))objc_msgSend)(memColor, gaSel) == 0ULL);
+        assert((nm_v2_host_test_texture_token_flags(memColor) & 0x8000u) != 0u);
+
+        MTLTextureDescriptor *mds =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
+                                                               width:256 height:256 mipmapped:NO];
+        mds.storageMode = MTLStorageModeMemoryless;
+        mds.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> memDs = [dev newTextureWithDescriptor:mds];
+        assert(memDs != nil && memDs.allocatedSize == 0u);
+        assert([memDs respondsToSelector:gaSel] &&
+               ((uint64_t (*)(id, SEL))objc_msgSend)(memDs, gaSel) == 0ULL);
+        assert((nm_v2_host_test_texture_token_flags(memDs) & 0x8000u) != 0u);
+
+        MTLTextureDescriptor *rtD =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:256 height:256 mipmapped:NO];
+        rtD.storageMode = MTLStorageModePrivate;
+        rtD.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> realRt = [dev newTextureWithDescriptor:rtD];
+        assert(realRt != nil);
+
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = realRt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+        rpd.colorAttachments[1].texture = memColor;
+        rpd.colorAttachments[1].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[1].storeAction = MTLStoreActionDontCare;
+        rpd.depthAttachment.texture = memDs;
+        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+        rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+        rpd.stencilAttachment.texture = memDs;
+        rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+        rpd.stencilAttachment.storeAction = MTLStoreActionDontCare;
+        id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rpd];
+        assert(re != nil);
+        [re endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+    }
+
+    // 3. G-P0-6: `QCTDD10982019` Adreno 830 (`0x44050001`) `2x pvtmem` (`8192` slots/SP, `8` SPs, `512 MiB` budget).
+    {
+        uint32_t perItem = 0u, perSp = 0u;
+        uint64_t totalBo = 0ULL;
+        unsetenv("NM_A830_PVTMEM_2X");
+        assert(nm_v2_host_test_compute_pvtmem_for_chip(0x44050001u, 1024u, YES, &perItem, &perSp, &totalBo));
+        assert(perItem == 1024u);
+        assert(perSp == 1024u * 8192u);
+        assert(totalBo == 8ULL * (uint64_t)perSp);
+        // 8192 B/fiber -> 64 MiB/SP * 8 SPs = 512 MiB fits A830 ceiling; > 16 KiB/fiber rejected.
+        assert(nm_v2_host_test_compute_pvtmem_for_chip(0x44050001u, 8192u, YES, &perItem, &perSp, &totalBo));
+        assert(totalBo == 512ULL * 1024ULL * 1024ULL);
+        assert(!nm_v2_host_test_compute_pvtmem_for_chip(0x44050001u, 20480u, YES, &perItem, &perSp, &totalBo));
+        setenv("NM_A830_PVTMEM_2X", "0", 1);
+        assert(nm_v2_host_test_compute_pvtmem_for_chip(0x44050001u, 1024u, YES, &perItem, &perSp, &totalBo));
+        assert(perSp == 1024u * 4096u);
+        unsetenv("NM_A830_PVTMEM_2X");
+    }
+
+    // 4. G-P0-7 & G-P2-1: Concurrent `renderCommandEncoderWithDescriptor:` vs `commit` stress (zero `rc=-3`)
+    //    + `encodeSignalEvent:` auto-ends open render encoder cleanly.
+    {
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        MTLTextureDescriptor *rtD =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                               width:64 height:64 mipmapped:NO];
+        rtD.storageMode = MTLStorageModePrivate;
+        rtD.usage = MTLTextureUsageRenderTarget;
+        id<MTLTexture> rt = [dev newTextureWithDescriptor:rtD];
+        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+        rpd.colorAttachments[0].texture = rt;
+        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        id<MTLSharedEvent> sev = [dev newSharedEvent];
+        assert(sev != nil);
+        id<MTLCommandBuffer> cbEv = [q commandBuffer];
+        id<MTLRenderCommandEncoder> openEnc = [cbEv renderCommandEncoderWithDescriptor:rpd];
+        assert(openEnc != nil);
+        // Calling encodeSignalEvent WITHOUT manual `[openEnc endEncoding]` must auto-end cleanly!
+        [cbEv encodeSignalEvent:sev value:7ULL];
+        [cbEv commit];
+        [cbEv waitUntilCompleted];
+        assert(cbEv.status == MTLCommandBufferStatusCompleted && cbEv.error == nil);
+        assert(sev.signaledValue >= 7ULL);
+
+        for (int iter = 0; iter < 32; ++iter) {
+            id<MTLCommandBuffer> raceCb = [q commandBuffer];
+            std::atomic<bool> go{false};
+            std::atomic<bool> *goPtr = &go;
+            dispatch_group_t grp = dispatch_group_create();
+            dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                while (!goPtr->load(std::memory_order_acquire)) { sched_yield(); }
+                id<MTLRenderCommandEncoder> re = [raceCb renderCommandEncoderWithDescriptor:rpd];
+                if (re) {
+                    [re endEncoding];
+                }
+            });
+            go.store(true, std::memory_order_release);
+            [raceCb commit];
+            [raceCb waitUntilCompleted];
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+            assert(raceCb.status == MTLCommandBufferStatusCompleted && raceCb.error == nil);
+        }
+    }
+
+    printf("PASS: test_w4b_objc_core_fixes\n");
+}
+
+static void test_compiler_pool_prewarm_and_flatpack_paths(id<MTLDevice> dev) {
+    (void)dev;
+    // 1. Runtime rollback switches: NM_V2_COMPILER_POOL and NM_V2_PREWARM_CACHE default ON and toggle cleanly.
+    unsetenv("NM_V2_COMPILER_POOL");
+    unsetenv("NM_V2_PREWARM_CACHE");
+    assert(nm_v2_host_test_compiler_pool_enabled() == YES);
+    assert(nm_v2_host_test_prewarm_cache_enabled() == YES);
+    setenv("NM_V2_COMPILER_POOL", "0", 1);
+    setenv("NM_V2_PREWARM_CACHE", "0", 1);
+    assert(nm_v2_host_test_compiler_pool_enabled() == NO);
+    assert(nm_v2_host_test_prewarm_cache_enabled() == NO);
+    unsetenv("NM_V2_COMPILER_POOL");
+    unsetenv("NM_V2_PREWARM_CACHE");
+
+    // 2. gpu.sb dirhelper-blocked TMPDIR -> ../C discovery & nested Helper.app -> outer Host.app bundle-ID walk.
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *base = [NSString stringWithFormat:@"/tmp/nmv2-pool-cache-%d", (int)getpid()];
+    [fm removeItemAtPath:base error:nil];
+    NSString *tDir = [base stringByAppendingPathComponent:@"T"];
+    NSString *cDir = [base stringByAppendingPathComponent:@"C"];
+    NSString *roPcm = [base stringByAppendingPathComponent:@"ro-pcm"];
+    assert([fm createDirectoryAtPath:tDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([fm createDirectoryAtPath:cDir withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([fm createDirectoryAtPath:roPcm withIntermediateDirectories:YES attributes:nil error:nil]);
+
+    NSString *derivedC =
+        nm_v2_host_test_derive_darwin_cache_from_tmpdir([[tDir stringByAppendingString:@"/"] fileSystemRepresentation]);
+    assert(derivedC != nil && [derivedC isEqualToString:cDir]);
+
+    NSString *outerContents = [[base stringByAppendingPathComponent:@"OuterApp.app"]
+                               stringByAppendingPathComponent:@"Contents"];
+    NSString *innerContents = [[[outerContents stringByAppendingPathComponent:@"Frameworks"]
+                                stringByAppendingPathComponent:@"OuterApp Helper (GPU).app"]
+                               stringByAppendingPathComponent:@"Contents"];
+    NSString *innerExec = [[innerContents stringByAppendingPathComponent:@"MacOS"]
+                           stringByAppendingPathComponent:@"OuterApp Helper (GPU)"];
+    assert([fm createDirectoryAtPath:[innerExec stringByDeletingLastPathComponent]
+         withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert([@{@"CFBundleIdentifier": @"org.example.outer"}
+            writeToFile:[outerContents stringByAppendingPathComponent:@"Info.plist"] atomically:YES]);
+    assert([@{@"CFBundleIdentifier": @"org.example.outer.helper.gpu"}
+            writeToFile:[innerContents stringByAppendingPathComponent:@"Info.plist"] atomically:YES]);
+
+    NSArray<NSString *> *bids =
+        nm_v2_host_test_candidate_bundle_ids(innerExec.fileSystemRepresentation, @"org.example.primary");
+    assert(bids.count == 3u);
+    assert([bids[0] isEqualToString:@"org.example.primary"]);
+    assert([bids[1] isEqualToString:@"org.example.outer.helper.gpu"]);
+    assert([bids[2] isEqualToString:@"org.example.outer"]);
+
+    // 3. RO-PCM prewarmed Clang module directory resolution & runtime rollback disablement.
+    setenv("NM_V2_RO_PCM_DIR", roPcm.fileSystemRepresentation, 1);
+    NSString *pickedRo = nm_v2_host_test_ro_pcm_modules_dir();
+    assert(pickedRo != nil && [pickedRo isEqualToString:roPcm]);
+    setenv("NM_V2_PREWARM_CACHE", "0", 1);
+    assert(nm_v2_host_test_ro_pcm_modules_dir() == nil);
+    unsetenv("NM_V2_PREWARM_CACHE");
+    unsetenv("NM_V2_RO_PCM_DIR");
+
+    [fm removeItemAtPath:base error:nil];
+    printf("PASS: test_compiler_pool_prewarm_and_flatpack_paths\n");
+}
+
+static void test_large_uma_pool_tiers_buckets_mip_reuse_and_flex_stats(id<MTLDevice> dev) {
+    // 1. Extended large-surface pool buckets (40/48/56/64 MiB): 3200x2136 FP16 (52.15 MiB) and
+    //    3424x2096 FP16 (54.7 MiB) quantize into the same 56 MiB bucket; 2880x1892 FP16 -> 48 MiB.
+    assert(nm_v2_quantize_pool_bytes(41ULL * 1024ULL * 1024ULL + 600ULL * 1024ULL) == (48ULL << 20));
+    assert(nm_v2_quantize_pool_bytes(52ULL * 1024ULL * 1024ULL + 150ULL * 1024ULL) == (56ULL << 20));
+    assert(nm_v2_quantize_pool_bytes(54ULL * 1024ULL * 1024ULL + 700ULL * 1024ULL) == (56ULL << 20));
+    assert(nm_v2_quantize_pool_bytes(60ULL * 1024ULL * 1024ULL) == (64ULL << 20));
+
+    // 2. Post-carveout RAM tier budgets & NM_V2_OWNED_*_POOL_MAX_MIB rollback overrides.
+    unsetenv("NM_V2_OWNED_TEX_POOL_MAX_MIB");
+    unsetenv("NM_V2_OWNED_POOL_MAX_MIB");
+    const uint64_t k8GiB = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t k14GiB = 14ULL * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t k22GiB = 22ULL * 1024ULL * 1024ULL * 1024ULL;
+    assert(nm_v2_owned_tex_pool_max_bytes_for(k8GiB, NO) == (64ULL << 20));
+    assert(nm_v2_owned_tex_pool_max_bytes_for(k8GiB, YES) == (128ULL << 20));
+    assert(nm_v2_owned_tex_pool_max_bytes_for(k14GiB, NO) == (96ULL << 20));
+    assert(nm_v2_owned_tex_pool_max_bytes_for(k14GiB, YES) == (128ULL << 20));
+    assert(nm_v2_owned_tex_pool_max_bytes_for(k22GiB, NO) == (256ULL << 20));
+    assert(nm_v2_owned_tex_pool_max_bytes_for(k22GiB, YES) == (320ULL << 20));
+    assert(nm_v2_owned_pool_max_bytes_for(k14GiB) == (128ULL << 20));
+    assert(nm_v2_owned_pool_max_bytes_for(k22GiB) == (192ULL << 20));
+    setenv("NM_V2_OWNED_TEX_POOL_MAX_MIB", "128", 1);
+    setenv("NM_V2_OWNED_POOL_MAX_MIB", "128", 1);
+    assert(nm_v2_owned_tex_pool_max_bytes_for(k22GiB, YES) == (128ULL << 20));
+    assert(nm_v2_owned_pool_max_bytes_for(k22GiB) == (128ULL << 20));
+    unsetenv("NM_V2_OWNED_TEX_POOL_MAX_MIB");
+    unsetenv("NM_V2_OWNED_POOL_MAX_MIB");
+
+    // 3. Multi-mip 2D linear color textures reuse pooled BOs across release/reallocate cycles.
+    NMV2DeviceState *st = nm_v2_state(dev);
+    assert(st != nil);
+    const uint64_t hitsBefore = st->_diagOwnedPoolHits.load(std::memory_order_relaxed);
+    @autoreleasepool {
+        MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:256
+                                                                                     height:256
+                                                                                  mipmapped:YES];
+        md.storageMode = MTLStorageModeShared;
+        md.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> t1 = [dev newTextureWithDescriptor:md];
+        assert(t1 != nil);
+        t1 = nil;
+    }
+    @autoreleasepool {
+        MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:256
+                                                                                     height:256
+                                                                                  mipmapped:YES];
+        md.storageMode = MTLStorageModeShared;
+        md.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> t2 = [dev newTextureWithDescriptor:md];
+        assert(t2 != nil);
+        t2 = nil;
+    }
+    const uint64_t hitsAfter = st->_diagOwnedPoolHits.load(std::memory_order_relaxed);
+    assert(hitsAfter > hitsBefore);
+
+    // 4. Flex stats C-ABI linkage smoke test.
+    NmPm4FlexStats fl{};
+    fl.sysmem = 99ULL;
+    nm_pm4_a740_get_flex_stats(&fl);
+    assert(fl.sysmem != 99ULL);
+
+    printf("PASS: test_large_uma_pool_tiers_buckets_mip_reuse_and_flex_stats\n");
+}
+
 int main() {
-    // Enable opt-in volatile backing purge for host purgeable-state tests unless caller overrides.
-    setenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE", "1", 0);
+    // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     // Keep PASS lines that precede a failing assert(): stdout is a pipe under run_objc_tests.py.
     setvbuf(stdout, nullptr, _IOLBF, 0);
     @autoreleasepool {
@@ -6438,6 +7315,40 @@ int main() {
         NMV2_RUN_TEST(test_a740_scheduled_present_and_ios_feature_sets, dev);
         NMV2_RUN_TEST(test_bo_pool_bucket_reuse, dev);
         NMV2_RUN_TEST(test_tiled63_depth_stencil_mips, dev);
+        NMV2_RUN_TEST(test_w3c_gpu_private_pool_mps_userdict_and_bga, dev);
+        NMV2_RUN_TEST(test_w4b_objc_core_fixes, dev);
+        NMV2_RUN_TEST(test_compiler_pool_prewarm_and_flatpack_paths, dev);
+        NMV2_RUN_TEST(test_large_uma_pool_tiers_buckets_mip_reuse_and_flex_stats, dev);
+        {
+            unsetenv("NM_V2_DIRECT_WRITE_EAGER_CIVAC");
+            assert(!nm_v2_host_test_direct_write_eager_civac_enabled());
+            setenv("NM_V2_DIRECT_WRITE_EAGER_CIVAC", "0", 1);
+            assert(!nm_v2_host_test_direct_write_eager_civac_enabled());
+            setenv("NM_V2_DIRECT_WRITE_EAGER_CIVAC", "1", 1);
+            assert(nm_v2_host_test_direct_write_eager_civac_enabled());
+            unsetenv("NM_V2_DIRECT_WRITE_EAGER_CIVAC");
+            printf("[PASS] test_direct_write_eager_civac_toggle\n");
+        }
+        {
+            unsetenv("NM_V2_DISABLE_FAST_STATE_CACHE");
+            nm_v2_host_test_reset_fast_state_cache_env();
+            assert(nm_v2_host_test_fast_state_cache_matches(dev));
+            setenv("NM_V2_DISABLE_FAST_STATE_CACHE", "1", 1);
+            nm_v2_host_test_reset_fast_state_cache_env();
+            assert(nm_v2_host_test_fast_state_cache_matches(dev));
+            unsetenv("NM_V2_DISABLE_FAST_STATE_CACHE");
+            nm_v2_host_test_reset_fast_state_cache_env();
+            SEL xr10Sel = sel_registerName("supportsExtendedXR10Formats");
+            BOOL (*getXr10)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
+            unsetenv("NM_A830_XR10");
+            assert(nm_v2_host_test_xr10_enabled() == YES);
+            assert(getXr10(dev, xr10Sel) == YES);
+            setenv("NM_A830_XR10", "0", 1);
+            assert(nm_v2_host_test_xr10_enabled() == NO);
+            assert(getXr10(dev, xr10Sel) == NO);
+            unsetenv("NM_A830_XR10");
+            printf("[PASS] test_fast_state_cache_and_xr10_toggle\n");
+        }
         NMV2_RUN_TEST(bench_realtime_waiter_under_cpu_contention, dev);
     }
     printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");

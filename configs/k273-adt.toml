@@ -85,6 +85,10 @@
 # named wlan, sdio or marconi-wifi, which piano does not have. The value is piano's own locally administered address, the one the
 # Wi-Fi interface en0 takes by default (PianoNullEthernet's, docs/drivers/wifi.md piano-wifi-en0), not a unit's.
 "mac-address-wifi0" = "025049414e01"
+# FairPlayIOKit / Apple ID device-binding contract: 16-byte deterministic UDID derived in tooling/adt/make-piano-adt.py
+# (sha256("piano-fairplay-udid-v1" || <IQ chip_id, unique_chip_id>)[:16], or PIANO_UNIQUE_DEVICE_ID override).
+# 32 hex zeros is the schema placeholder that make-piano-adt.py replaces; Gate 6A rejects an all-zero placeholder.
+"unique-device-id" = "00000000000000000000000000000000"
 
 ["adt"."chosen"."asmb"."u64"]
 "lp-sip0" = 2
@@ -125,8 +129,8 @@
 "sub-product-type" = "Mac17,11"
 "unique-model" = "K114cAP"
 "partition-style" = "macOS"
-"product-name" = "MacBook Pro"
-"product-description" = "MacBook Pro"
+"product-name" = "Xiaomi Pad 8 Pro"
+"product-description" = "Xiaomi Pad 8 Pro"
 # XNU's machdep.cpu.brand_string (bsd/dev/arm64/sysctl.c), System Information's Chip (2026-11-13 on s1c: "Unknown" without it), as
 # configs/k27-adt.toml has it.
 "product-soc-name" = "Snapdragon 8 Elite"

@@ -15,7 +15,9 @@
 #include <string>
 #include <memory>
 #include <mutex>
+#include <sys/file.h>
 #include <sys/mman.h>
+#include <unordered_map>
 #ifdef __APPLE__
 #include <sys/param.h>
 #include <sys/mount.h>
@@ -33,7 +35,8 @@ constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kSemanticCompileFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF |
+    NM_AIR_FLAG_TEX_MIP_TABLE | NM_AIR_FLAG_GFX_BUF_VA_TABLE;
 
 std::atomic<uint64_t> g_tmp_seq{1};
 
@@ -282,7 +285,23 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
+bool strict_fsync_enabled() {
+    const char *e = std::getenv("NM_AIR_CACHE_STRICT_FSYNC");
+    return e && e[0] != '\0' && std::strcmp(e, "0") != 0;
+}
+
+bool flatpack_cache_enabled() {
+    const char *e = std::getenv("NM_V2_FLATPACK_CACHE");
+    if (e && e[0] != '\0') {
+        return std::strcmp(e, "0") != 0;
+    }
+    return true;
+}
+
 bool fsync_fd(int fd) {
+    if (!strict_fsync_enabled()) {
+        return true;
+    }
 #ifdef F_FULLFSYNC
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
@@ -890,6 +909,129 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     put_bytes(file_buf, payload.data(), payload.size());
 
     const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);
+    if (metal_sandbox && flatpack_cache_enabled()) {
+        std::string dir(cache_dir);
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        const std::string fp_path = dir + "/functions0.data";
+        const int fd = ::open(fp_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) return NM_AIR_CACHE_ERR_IO;
+        if (::flock(fd, LOCK_EX) != 0) {
+            (void)::close(fd);
+            return NM_AIR_CACHE_ERR_IO;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            (void)::flock(fd, LOCK_UN);
+            (void)::close(fd);
+            return NM_AIR_CACHE_ERR_IO;
+        }
+        static constexpr size_t kFlatPackHeaderBytes = 16u;
+        static constexpr size_t kFlatPackRecHdrBytes = 40u;
+        static constexpr uint32_t kFlatPackRecMagic = 0x5250464Eu; // "NFPR" LE
+        static constexpr uint64_t kFlatPackMaxBytes = 128ull * 1024ull * 1024ull;
+
+        auto pread_exact = [](int f, uint8_t *dst, size_t n, uint64_t off) -> bool {
+            size_t got = 0;
+            while (got < n) {
+                const ssize_t rlen = ::pread(f, dst + got, n - got, static_cast<off_t>(off + got));
+                if (rlen < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (rlen == 0) return false;
+                got += static_cast<size_t>(rlen);
+            }
+            return true;
+        };
+        auto pwrite_exact = [](int f, const uint8_t *src, size_t n, uint64_t off) -> bool {
+            size_t put = 0;
+            while (put < n) {
+                const ssize_t wlen = ::pwrite(f, src + put, n - put, static_cast<off_t>(off + put));
+                if (wlen < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                put += static_cast<size_t>(wlen);
+            }
+            return true;
+        };
+        auto rd32 = [](const uint8_t *p) -> uint32_t {
+            return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+        };
+
+        uint64_t file_size = static_cast<uint64_t>(st.st_size);
+        uint64_t valid_end = 0ull;
+        bool already_present = false;
+
+        if (file_size >= kFlatPackHeaderBytes) {
+            uint8_t hdr[kFlatPackHeaderBytes]{};
+            if (pread_exact(fd, hdr, kFlatPackHeaderBytes, 0ull) &&
+                std::memcmp(hdr, "NMAIRFP1", 8) == 0 &&
+                rd32(hdr + 8) == 1u && rd32(hdr + 12) == 0u) {
+                valid_end = kFlatPackHeaderBytes;
+                while (valid_end + kFlatPackRecHdrBytes <= file_size) {
+                    uint8_t rh[kFlatPackRecHdrBytes]{};
+                    if (!pread_exact(fd, rh, kFlatPackRecHdrBytes, valid_end)) break;
+                    const uint32_t rmagic = rd32(rh);
+                    const uint32_t blen = rd32(rh + 4);
+                    const uint64_t aligned = (static_cast<uint64_t>(blen) + 7ull) & ~7ull;
+                    if (rmagic != kFlatPackRecMagic || blen < 128u || blen > kMaxCacheFileBytes ||
+                        kFlatPackRecHdrBytes + aligned > file_size - valid_end) {
+                        break;
+                    }
+                    if (std::memcmp(rh + 8, key->bytes, 32) == 0) {
+                        already_present = true;
+                    }
+                    valid_end += kFlatPackRecHdrBytes + aligned;
+                }
+            }
+        }
+
+        if (valid_end == 0ull) {
+            if (file_size != 0ull) {
+                (void)::ftruncate(fd, 0);
+            }
+            uint8_t hdr[kFlatPackHeaderBytes]{};
+            std::memcpy(hdr, "NMAIRFP1", 8);
+            hdr[8] = 1u;
+            if (!pwrite_exact(fd, hdr, kFlatPackHeaderBytes, 0ull)) {
+                (void)::flock(fd, LOCK_UN);
+                (void)::close(fd);
+                return NM_AIR_CACHE_ERR_IO;
+            }
+            valid_end = kFlatPackHeaderBytes;
+        } else if (valid_end < file_size) {
+            // Self-heal any interrupted/torn tail record so subsequent appends stay aligned.
+            (void)::ftruncate(fd, static_cast<off_t>(valid_end));
+        }
+
+        if (already_present) {
+            (void)::flock(fd, LOCK_UN);
+            (void)::close(fd);
+            return NM_AIR_CACHE_STORED;
+        }
+
+        const uint64_t aligned_blob = (static_cast<uint64_t>(file_buf.size()) + 7ull) & ~7ull;
+        if (valid_end + kFlatPackRecHdrBytes + aligned_blob > kFlatPackMaxBytes) {
+            (void)::flock(fd, LOCK_UN);
+            (void)::close(fd);
+            return NM_AIR_CACHE_ERR_IO;
+        }
+
+        std::vector<uint8_t> rec;
+        rec.reserve(kFlatPackRecHdrBytes + static_cast<size_t>(aligned_blob));
+        put_u32(rec, kFlatPackRecMagic);
+        put_u32(rec, static_cast<uint32_t>(file_buf.size()));
+        put_bytes(rec, key->bytes, 32u);
+        put_bytes(rec, file_buf.data(), file_buf.size());
+        while ((rec.size() & 7u) != 0u) rec.push_back(0u);
+
+        const bool ok = pwrite_exact(fd, rec.data(), rec.size(), valid_end) && fsync_fd(fd);
+        (void)::flock(fd, LOCK_UN);
+        const bool closed = (::close(fd) == 0);
+        return (ok && closed) ? NM_AIR_CACHE_STORED : NM_AIR_CACHE_ERR_IO;
+    }
+
     const std::string sub = cache_subdir_path(cache_dir, *key);
     if (!metal_sandbox && !mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
 
@@ -939,11 +1081,12 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         return NM_AIR_CACHE_ERR_IO;
     }
 
-    // Best-effort parent directory fsync for crash durability
-    const int dfd = ::open(sub.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        (void)::close(dfd);
+    if (strict_fsync_enabled()) {
+        const int dfd = ::open(sub.c_str(), O_RDONLY);
+        if (dfd >= 0) {
+            (void)::fsync(dfd);
+            (void)::close(dfd);
+        }
     }
     return NM_AIR_CACHE_STORED;
 }
@@ -1106,6 +1249,139 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     return NM_AIR_CACHE_HIT;
 }
 
+namespace {
+
+struct FlatPackKeyHash {
+    size_t operator()(const std::array<uint8_t, 32> &k) const noexcept {
+        size_t v = 0;
+        std::memcpy(&v, k.data(), sizeof(v));
+        return v;
+    }
+};
+
+struct FlatPackCachedIndex {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    uint64_t valid_end = 0;
+    std::unordered_map<std::array<uint8_t, 32>, std::pair<uint64_t, uint32_t>, FlatPackKeyHash> map;
+};
+
+NmAirCacheStatus load_from_flatpack_file(const std::string &fp_path,
+                                         uint32_t chip_id,
+                                         const NmAirCacheKey *key,
+                                         NmAirCompiledShader *out_shader) {
+    const int fd = ::open(fp_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
+    }
+    if (::flock(fd, LOCK_SH) != 0) {
+        (void)::close(fd);
+        return NM_AIR_CACHE_ERR_IO;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)::flock(fd, LOCK_UN);
+        (void)::close(fd);
+        return NM_AIR_CACHE_ERR_IO;
+    }
+
+    static constexpr size_t kFlatPackHeaderBytes = 16u;
+    static constexpr size_t kFlatPackRecHdrBytes = 40u;
+    static constexpr uint32_t kFlatPackRecMagic = 0x5250464Eu;
+
+    auto pread_exact = [](int f, uint8_t *dst, size_t n, uint64_t off) -> bool {
+        size_t got = 0;
+        while (got < n) {
+            const ssize_t rlen = ::pread(f, dst + got, n - got, static_cast<off_t>(off + got));
+            if (rlen < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (rlen == 0) return false;
+            got += static_cast<size_t>(rlen);
+        }
+        return true;
+    };
+    auto rd32 = [](const uint8_t *p) -> uint32_t {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    };
+
+    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
+    if (file_size < kFlatPackHeaderBytes) {
+        (void)::flock(fd, LOCK_UN);
+        (void)::close(fd);
+        return (file_size == 0ull) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_CORRUPT;
+    }
+
+    uint64_t match_off = 0ull;
+    uint32_t match_len = 0u;
+    bool found = false;
+    {
+        static std::mutex s_fp_mu;
+        static std::unordered_map<std::string, FlatPackCachedIndex> s_fp_indices;
+        std::lock_guard<std::mutex> lk(s_fp_mu);
+        if (s_fp_indices.size() > 16u && s_fp_indices.find(fp_path) == s_fp_indices.end()) {
+            s_fp_indices.clear();
+        }
+        FlatPackCachedIndex &idx = s_fp_indices[fp_path];
+        if (idx.dev != st.st_dev || idx.ino != st.st_ino || file_size < idx.valid_end) {
+            idx.dev = st.st_dev;
+            idx.ino = st.st_ino;
+            idx.valid_end = 0ull;
+            idx.map.clear();
+        }
+        if (idx.valid_end == 0ull) {
+            uint8_t hdr[kFlatPackHeaderBytes]{};
+            if (!pread_exact(fd, hdr, kFlatPackHeaderBytes, 0ull) ||
+                std::memcmp(hdr, "NMAIRFP1", 8) != 0 ||
+                rd32(hdr + 8) != 1u || rd32(hdr + 12) != 0u) {
+                (void)::flock(fd, LOCK_UN);
+                (void)::close(fd);
+                return NM_AIR_CACHE_ERR_CORRUPT;
+            }
+            idx.valid_end = kFlatPackHeaderBytes;
+        }
+        while (idx.valid_end + kFlatPackRecHdrBytes <= file_size) {
+            uint8_t rh[kFlatPackRecHdrBytes]{};
+            if (!pread_exact(fd, rh, kFlatPackRecHdrBytes, idx.valid_end)) break;
+            const uint32_t rmagic = rd32(rh);
+            const uint32_t blen = rd32(rh + 4);
+            const uint64_t aligned = (static_cast<uint64_t>(blen) + 7ull) & ~7ull;
+            if (rmagic != kFlatPackRecMagic || blen < 128u || blen > kMaxCacheFileBytes ||
+                kFlatPackRecHdrBytes + aligned > file_size - idx.valid_end) {
+                break;
+            }
+            std::array<uint8_t, 32> karr{};
+            std::memcpy(karr.data(), rh + 8, 32u);
+            idx.map[karr] = {idx.valid_end + kFlatPackRecHdrBytes, blen};
+            idx.valid_end += kFlatPackRecHdrBytes + aligned;
+        }
+        std::array<uint8_t, 32> target{};
+        std::memcpy(target.data(), key->bytes, 32u);
+        const auto it = idx.map.find(target);
+        if (it != idx.map.end() && it->second.first + it->second.second <= file_size) {
+            match_off = it->second.first;
+            match_len = it->second.second;
+            found = true;
+        }
+    }
+
+    if (!found) {
+        (void)::flock(fd, LOCK_UN);
+        (void)::close(fd);
+        return NM_AIR_CACHE_MISS;
+    }
+
+    std::vector<uint8_t> raw(match_len);
+    const bool read_ok = pread_exact(fd, raw.data(), match_len, match_off);
+    (void)::flock(fd, LOCK_UN);
+    (void)::close(fd);
+    if (!read_ok) return NM_AIR_CACHE_ERR_IO;
+    return decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);
+}
+
+} // namespace
+
 NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
                                    uint32_t chip_id,
                                    const NmAirCacheKey *key,
@@ -1114,6 +1390,16 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
         return NM_AIR_CACHE_ERR_INVALID;
     }
     std::memset(out_shader, 0, sizeof(*out_shader));
+
+    if (flatpack_cache_enabled()) {
+        std::string dir(cache_dir);
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        const NmAirCacheStatus fp_st =
+            load_from_flatpack_file(dir + "/functions0.data", chip_id, key, out_shader);
+        if (fp_st == NM_AIR_CACHE_HIT || fp_st < 0) {
+            return fp_st;
+        }
+    }
 
     const std::string final_path = cache_entry_path(cache_dir, *key);
     const int fd = ::open(final_path.c_str(), O_RDONLY);

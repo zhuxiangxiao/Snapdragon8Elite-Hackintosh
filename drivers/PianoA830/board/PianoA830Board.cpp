@@ -151,9 +151,14 @@ bool bootArgument(void *, const char *name, uint32_t *value)
     if (!strcmp(name, "piano-gpu-trace") && *value == 3) *value = 1;
     return true;
   }
-  // No Android-curve preset (PianoGpuAndroidPreset.h); keep fuse-selected OPPs, ACD, and IRQ-driven fences by default.
+  // No Android-curve preset (PianoGpuAndroidPreset.h); keep fuse-selected OPPs, ACD, IRQ-driven fences,
+  // and KGSL 10ms/80ms/burstTopMs DCVS by default (explicit piano-gpu-governor=0 reverts to legacy mode).
   if (!strcmp(name, "piano-gpu-speedbin") || !strcmp(name, "piano-gpu-acd") || !strcmp(name, "piano-gpu-irq")) {
     *value = 1;   // Fuse-selected OPPs, AOSS/GMU ACD handshake, interrupt-driven fences.
+    return true;
+  }
+  if (!strcmp(name, "piano-gpu-governor")) {
+    *value = 2;   // KGSL governor: 10 ms windows, 80 ms idle drop, 50 ms busy burst race-to-top.
     return true;
   }
   if (runLevel >= 2 && !strcmp(name, "piano-gpu-status")) {

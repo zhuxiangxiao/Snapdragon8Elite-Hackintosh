@@ -220,6 +220,7 @@ public:
 
     /* Hooks (lock-free, interrupt-safe). */
     void noteSubmit();                  /* every submission (wake boost, idle clock) */
+    void noteInput();                   /* touch/pen/key/trackpad/mouse input: event-driven boost + slumber pre-wake */
     void forceQualificationVote() {__atomic_store_n(&forceVote_,true,__ATOMIC_RELEASE);env_.wake(env_.context);}
     void noteVsync();                   /* a display TE */
     void noteLateFrame(uint32_t lateUs);/* a swap after its target TE */
@@ -272,7 +273,8 @@ private:
     void window(uint64_t now);
     uint8_t decide(uint64_t now,uint32_t busyPermille,bool active);
     void steer(uint64_t now);
-    uint8_t wanted(uint64_t now) const;   /* governor level with the running boosts, under the ceilings */
+    uint8_t wantedLevel(uint64_t now,bool includeWake) const;
+    uint8_t wanted(uint64_t now) const {return wantedLevel(now,true);}
     void vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille);
     uint8_t fixedLevel() const;
     void updateWakeTargets();
@@ -330,7 +332,8 @@ private:
              seenUnderruns_=0;
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
-    uint32_t touchSeen_=0,parked_=0;
+    uint32_t touchSeen_=0,inputEvents_=0,inputSeen_=0,parked_=0;
+    uint64_t lastInputWakeNs_=0;
     bool touchPrimed_=false;
 #ifdef ADRENO830_MACOS
     uint8_t externalCeiling_=0;         /* UniXNU-piano: the level of adreno830_dcvs_set_ceiling's kHz, 0 = none */
@@ -384,6 +387,7 @@ int adreno830_dcvs_busy(uint64_t out[6]);  /* a swap that missed its target TE b
 void adreno830_dcvs_underruns(uint32_t total);     /* cumulative MDP INTF1 underruns (INTR_STATUS bit 26) */
 /* The submit path (NativeAdrenoUserClient/Submit): one call per submission, lock-free. */
 void adreno830_dcvs_submit(void);
+void adreno830_dcvs_input_boost(void);
 /* BootProgress RamoopsLog, some seconds before a timed reset (pagani-reset-after): the GPU drops to its lowest level and bus
  * so the SoC and the DRAM stacked on it cool down before the reset (a hot DRAM loses more of the log across it). Interrupt
  * safe; BootProgress carries a weak empty default. */

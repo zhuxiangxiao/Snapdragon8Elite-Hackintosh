@@ -125,6 +125,14 @@ int32_t nm_v2_resource_alloc_storage(NmV2Device *dev, uint16_t kind, uint64_t si
                                      uint32_t gpu_access_mask,
                                      uint32_t *out_gpu_access_mask,
                                      NmV2ResourceInfo *out_res);
+
+#define NM_V2_TOKEN_FLAG_MEMORYLESS 0x8000u
+
+int32_t nm_v2_resource_alloc_memoryless(NmV2Device *dev, uint16_t kind, uint64_t size_bytes,
+                                        uint32_t align_bytes, uint16_t pixel_format,
+                                        uint16_t layout, uint32_t width, uint32_t height,
+                                        uint32_t stride_bytes, uint32_t sample_count,
+                                        NmV2ResourceInfo *out_res);
 int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
 /* fix14 §1B B1: `sample_count` is supplied by the caller and validated against the layout, then
  * written back into the device's sample-count table (0 is treated as 1). */
@@ -1016,7 +1024,16 @@ int32_t nm_v2_batch_draw_indexed_multi(
     const NmV2DrawIndexedItem *items,
     uint32_t count);
 
+typedef struct NmV2CachedRenderPipeline NmV2CachedRenderPipeline;
+NmV2CachedRenderPipeline *nm_v2_cached_render_pipeline_create(const NmV2DrawBundle *template_bnd);
+void nm_v2_cached_render_pipeline_destroy(NmV2CachedRenderPipeline *pso);
+
 int32_t nm_v2_batch_commit_draw_bundle(NmV2CommandBatch *batch, const NmV2DrawBundle *bundle);
+int32_t nm_v2_batch_commit_draw_bundle_cached(NmV2CommandBatch *batch,
+                                              const NmV2DrawBundle *bundle,
+                                              const NmV2CachedRenderPipeline *cached_pso,
+                                              uint32_t cached_cull_mode,
+                                              uint32_t cached_front_facing_cw);
 int32_t nm_v2_batch_dispatch_compute_indirect_ex(NmV2CommandBatch *batch,
                                                  uint64_t ind_id, uint32_t ind_gen,
                                                  uint16_t ind_kind, uint16_t ind_flags,

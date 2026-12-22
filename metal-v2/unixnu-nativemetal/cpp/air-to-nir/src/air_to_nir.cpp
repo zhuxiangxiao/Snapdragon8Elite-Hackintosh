@@ -616,6 +616,18 @@ public:
             meta_.bindings.push_back(vb);
         }
 
+        if (mip_write_tex_index_ >= 0) {
+            NmAirBinding mb{};
+            mb.kind = NM_AIR_BIND_TEX_MIP_TABLE;
+            mb.access = NM_AIR_ACCESS_WRITE;
+            mb.metal_index = static_cast<uint32_t>(mip_write_tex_index_);
+            mb.desc_set = stage_desc_set();
+            mb.desc_slot = 232u;
+            mb.buffer_size = 16u;
+            std::snprintf(mb.name, sizeof(mb.name), "%s", "__nm_tex_mip_table");
+            meta_.bindings.push_back(mb);
+        }
+
         out.status = NM_AIR_OK;
         out.nir = b_.shader;
         out.meta = std::move(meta_);
@@ -629,6 +641,7 @@ private:
     const LoweringOptions &opts_;
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
+    int32_t mip_write_tex_index_ = -1;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     LoweredReflectionMeta meta_;
@@ -1258,9 +1271,20 @@ private:
         return base;
     }
 
+    static bool gfx_buf_va_table_env_enabled() {
+        static const bool s_en = []() {
+            const char *e = std::getenv("NM_AIR_ENABLE_GFX_BUF_VA_TABLE");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return s_en;
+    }
+
     bool can_materialize_buffer_va(const PointerRef &p) const {
         if (p.kind == PtrKind::GlobalAddr) return true;
-        if (entry_.stage == AirStage::Compute &&
+        const bool stage_ok = (entry_.stage == AirStage::Compute ||
+                               opts_.enable_gfx_buf_va_table ||
+                               gfx_buf_va_table_env_enabled());
+        if (stage_ok &&
             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
              p.kind == PtrKind::ArgumentBuffer) &&
             p.metal_index < 31u) {
@@ -1273,7 +1297,10 @@ private:
         if (p.kind == PtrKind::GlobalAddr) {
             return effective_global_va(p);
         }
-        if (entry_.stage == AirStage::Compute &&
+        const bool stage_ok = (entry_.stage == AirStage::Compute ||
+                               opts_.enable_gfx_buf_va_table ||
+                               gfx_buf_va_table_env_enabled());
+        if (stage_ok &&
             (p.kind == PtrKind::DeviceBuffer || p.kind == PtrKind::ConstantBuffer ||
              p.kind == PtrKind::ArgumentBuffer) &&
             p.metal_index < 31u) {
@@ -1381,6 +1408,41 @@ private:
             return make_bindless_handle_dynamic(2u, make_clamped_tier2_slot(p, kTier2MaxTexSlots));
         }
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
+    }
+
+    // Adreno `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and writes the descriptor's
+    // base mip level. When per-mip table emission is enabled (`opts_.enable_tex_mip_table` or
+    // `NM_AIR_ENABLE_TEX_MIP_TABLE=1`), redirect non-zero/dynamic lod writes on a direct bindless
+    // texture to the runtime-populated per-mip descriptor table at slots 232..247.
+    nir_def *make_tex_mip_write_bindless_handle(const PointerRef &p,
+                                                nir_def *lod,
+                                                bool &out_redirected) {
+        out_redirected = false;
+        static const bool s_enable_env = []() {
+            const char *e = std::getenv("NM_AIR_ENABLE_TEX_MIP_TABLE");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (!opts_.enable_tex_mip_table && !s_enable_env) {
+            return make_tex_bindless_handle(p);
+        }
+        uint64_t lod_const = 0;
+        if (!lod || (eval_const_u64(lod, lod_const) && lod_const == 0u)) {
+            return make_tex_bindless_handle(p);
+        }
+        if (opts_.bindless && p.kind == PtrKind::Texture && p.metal_index < 128u) {
+            if (mip_write_tex_index_ < 0) {
+                mip_write_tex_index_ = static_cast<int32_t>(p.metal_index);
+            } else if (mip_write_tex_index_ != static_cast<int32_t>(p.metal_index)) {
+                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                     "multiple distinct textures with non-zero/dynamic lod image writes in one shader");
+                return nullptr;
+            }
+            meta_.uses_bindless = true;
+            out_redirected = true;
+            nir_def *clamped_lod = nir_umin(&b_, as_u32(lod), nir_imm_int(&b_, 15));
+            return make_bindless_handle_dynamic(stage_desc_set(), nir_iadd_imm(&b_, clamped_lod, 232));
+        }
+        return make_tex_bindless_handle(p);
     }
 
     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
@@ -4449,13 +4511,16 @@ private:
                     ? nir_imm_int(&b_, 0)
                     : sample_idx;
             if (opts_.bindless) {
-                nir_def *h = make_tex_bindless_handle(tex_ptr);
+                bool redirected_mip = false;
+                nir_def *h = make_tex_mip_write_bindless_handle(tex_ptr, lod, redirected_mip);
+                if (!h) return false;
                 struct _nir_bindless_image_store_indices idx{};
                 idx.image_dim = store_dim;
                 idx.image_array = is_array;
                 idx.format = PIPE_FORMAT_NONE;
                 idx.src_type = store_src_type;
-                _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color, lod, idx);
+                _nir_build_bindless_image_store(&b_, h, coord, eff_sample_idx, color,
+                                                redirected_mip ? nir_imm_int(&b_, 0) : lod, idx);
             } else {
                 struct _nir_image_store_indices idx{};
                 idx.image_dim = store_dim;
@@ -5154,16 +5219,23 @@ private:
             return true;
         }
         // Mesa ir3 hardcodes cat5.type = TYPE_F32 for DSX/DSY/DSXPP/DSYPP instructions;
-        // widen FP16 inputs to FP32 before taking derivatives and narrow back, and use
-        // fine derivatives in fragment shaders (matching Metal dfdx/dfdy semantics).
+        // widen FP16 inputs to FP32 before taking derivatives and narrow back.
+        // Metal Shading Language §6.14 dfdx/dfdy/fwidth are 2x2 quad derivatives (identical to
+        // Vulkan OpDPdx/OpDPdy -> single-pass Adreno `dsx`/`dsy`). Using ddx_fine/ddy_fine forces
+        // two-pass `dsxpp.1` + `dsxpp.1.p` per axis (4x cat5 TP ops per fwidth!), saturating TPL1
+        // on macOS 27.3 Liquid Glass rounded-rect SDF shaders.
         const bool derivative_x = starts_with(name, "air.dfdx.") || starts_with(name, "air.fast_dfdx.");
         const bool derivative_y = starts_with(name, "air.dfdy.") || starts_with(name, "air.fast_dfdy.");
         if ((derivative_x || derivative_y || starts_with(name, "air.fwidth.")) &&
             !args.empty() && args[0].ssa) {
+            static const bool s_force_fine_deriv = []() {
+                const char *e = std::getenv("NM_AIR_FORCE_FINE_DERIV");
+                return e && e[0] != '\0' && e[0] != '0';
+            }();
             nir_def *value = args[0].ssa;
             const bool widen_f16 = (value->bit_size == 16);
             nir_def *src = widen_f16 ? nir_f2f32(&b_, value) : value;
-            const bool fine = (entry_.stage == AirStage::Fragment);
+            const bool fine = s_force_fine_deriv && (entry_.stage == AirStage::Fragment);
             nir_def *deriv = nullptr;
             if (derivative_x) {
                 deriv = fine ? nir_ddx_fine(&b_, src) : nir_ddx(&b_, src);
@@ -6778,8 +6850,11 @@ private:
                             case PtrKind::ConstGlobalData:
                             case PtrKind::FuncConstGlobal:
                             case PtrKind::FunctionRef:
+                            case PtrKind::Sampler:
                             case PtrKind::InlineSampler:
                             case PtrKind::ThreadgroupBuffer:
+                            case PtrKind::VisibleFuncTable:
+                            case PtrKind::BufferArray:
                                 return nir_imm_false(&b_);
                             case PtrKind::Selected: {
                                 if (!p.sel_cond || !p.sel_true || !p.sel_false) return nullptr;

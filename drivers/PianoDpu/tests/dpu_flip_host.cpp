@@ -233,7 +233,8 @@ struct DpuModel {
   void latchPipe(unsigned i)
   {
     const uint64_t b = kMdp + kPipes[i].base;
-    for (uint32_t off : {kSrc0Addr, kSrc1Addr, kYStride0, kSrcFormat, kSrcFormatRec1, kSrcXy, kSrcXyRec1, kSrcSize, kSrcSizeRec1, kMultirect})
+    for (uint32_t off : {kSrc0Addr, kSrc1Addr, kYStride0, kSrcFormat, kSrcFormatRec1, kSrcXy, kSrcXyRec1, kSrcSize,
+                         kSrcSizeRec1, kOutSize, kOutXy, kUnpack, kOpMode, kMultirect})
       active[b + off] = rd(b + off);
   }
   uint32_t act(unsigned pipe, uint32_t off) { return active[kMdp + kPipes[pipe].base + off]; }
@@ -265,6 +266,16 @@ struct DpuModel {
     if (pendingFlush && !latchNever) {
       for (unsigned i = 0; i < kPipeCount; ++i)
         if ((pendingFlush >> kPipes[i].flushBit) & 1u) latchPipe(i);
+      if (pendingFlush & kCtlFlushCtl) {
+        active[kMdp + kCtlBase + kCtlPipeActive] = rd(kMdp + kCtlBase + kCtlPipeActive);
+        active[kMdp + kCtlBase + kCtlFetchActive] = rd(kMdp + kCtlBase + kCtlFetchActive);
+      }
+      for (unsigned l = 0; l < kLmCount; ++l)
+        if ((pendingFlush >> kLmFlushBit[l]) & 1u)
+          for (unsigned st = 0; st < kLmStages; ++st)
+            for (uint32_t off : {kLmBlendOp, kLmFgSrcSel, kLmConstAlpha})
+              active[kMdp + kLmBase + kLmStride * l + lmStage(st) + off] =
+                  rd(kMdp + kLmBase + kLmStride * l + lmStage(st) + off);
       pendingFlush = 0;
     }
     if (rawLatch || (en & (1u << 27))) status |= 1u << 27;
@@ -1675,6 +1686,146 @@ int main(int argc, char **argv)
     auto q4096 = makeScaled(&s4096, 4096, 2736);
     CHECK(r.f.request(q4096) == kPianoDpuFlipSize);
     r.f.revert("2-pipe qseed4 cleanup");
+    CHECK(r.hw.liveCookies == 0);
+  }
+  {
+    // Track 3 D-P0-1: DMA4 hardware cursor plane (split LM0/LM1 stage 1 above stage 0, ping-pong 0x08000000/0x08080000,
+    // negative/edge clipping, 0-upload moves, piano-dpu-hwcursor=0 Guardrail B, and 4K60 DP yield park).
+    Rig r;
+    CHECK(r.ready());
+    CHECK(sm::kTablePages == 130 && r.f.path.cursorStage == 1 && r.f.path.leftLm == 0 && r.f.path.rightLm == 1 &&
+          r.f.path.leftWidth == 1600);
+
+    // Allocate 1 L3 page + 2 x 64-page cursor slots inside r.ram so SMMU walks DRAM after clean().
+    const size_t baseWords = r.ram.cpu.size();
+    const size_t extraWords = 512 + 2 * sm::kCursorSlotPages * 512;
+    r.ram.cpu.resize(baseWords + extraWords, 0);
+    r.ram.dram.resize(baseWords + extraWords, 0);
+    r.f.tables.cpu = r.ram.cpu.data();
+    uint64_t *l3Cpu = r.ram.cpu.data() + baseWords;
+    const uint64_t l3Pa = r.ram.pa + baseWords * 8;
+    uint8_t *slot0Cpu = reinterpret_cast<uint8_t *>(l3Cpu + 512);
+    uint8_t *slot1Cpu = slot0Cpu + sm::kCursorSlotPages * 4096;
+    const uint64_t slot0BasePa = l3Pa + 4096;
+    const uint64_t slot1BasePa = slot0BasePa + sm::kCursorSlotPages * 4096ull;
+    std::vector<uint64_t> s0Pages(sm::kCursorSlotPages), s1Pages(sm::kCursorSlotPages);
+    for (unsigned i = 0; i < sm::kCursorSlotPages; ++i) {
+      s0Pages[i] = slot0BasePa + 4096ull * i;
+      s1Pages[i] = slot1BasePa + 4096ull * i;
+    }
+    CHECK(r.f.enableCursorArena(l3Cpu, l3Pa, slot0Cpu, s0Pages.data(), slot1Cpu, s1Pages.data()));
+
+    // 1. Atomic deferred cursor stage + main surface flip in a single VSync latch.
+    FakeSurface mainA(0x8d0000000ull, 2136ull * 12800);
+    std::vector<uint32_t> glyphA(64 * 64, 0x80402010u);
+    PianoDpuCursorRequest cr{};
+    cr.size = sizeof cr;
+    cr.version = kPianoDpuCursorVersion;
+    cr.visible = 1;
+    cr.flags = kPianoDpuCursorFlagDeferFlush;
+    cr.imageChanged = 1;
+    cr.srcRowBytes = 64 * 4;
+    cr.surfaceKey = 0x1111ull;
+    cr.pixels = glyphA.data();
+    cr.glyphW = 64;
+    cr.glyphH = 64;
+    cr.panelX = 120;
+    cr.panelY = 200;
+    const unsigned flushesBefore = r.dpu.flushWrites;
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown && r.dpu.flushWrites == flushesBefore);
+    PianoDpuFlipRequest fq = req(&mainA);
+    CHECK(r.f.request(fq) == kPianoDpuFlipShown && r.dpu.flushWrites == flushesBefore + 1);
+    CHECK(r.f.hwCursorActive() && r.f.st.cursorUploads == 1);
+    CHECK(r.dpu.act(kCursorPipeIndex, kSrc0Addr) == sm::cursorSlotIova(1));
+    CHECK(r.dpu.act(kCursorPipeIndex, kOutXy) == ((200u << 16) | 120u));
+    CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmFgSrcSel] == kLmSrcDma4Rect0);
+    CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmBlendOp] == kLmBlendOpPremultiV12);
+    CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmConstAlpha] == kLmConstAlphaOpaqueV12);
+    CHECK(r.dpu.active[kMdp + kLmBase + kLmStride + lmStage(1) + kLmFgSrcSel] == kLmSrcNone);
+    CHECK((r.dpu.active[kMdp + kCtlBase + kCtlPipeActive] & (1u << kPipes[kCursorPipeIndex].activeBit)) != 0);
+    CHECK(!(r.dpu.status & (1u << 26)) && (r.smmu.rd(r.f.plan.cb + sm::kFsr) & sm::kFsrFaults) == 0);
+
+    // 2. Pure cursor move across the x=1600 source-split boundary (stages BOTH LM0 and LM1, 0 pixel uploads!).
+    cr.flags = 0;
+    cr.imageChanged = 0;
+    cr.pixels = nullptr;
+    cr.panelX = 1580;
+    cr.panelY = 300;
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown && r.f.st.cursorUploads == 1 && r.f.st.cursorMoves == 1);
+    CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmFgSrcSel] == kLmSrcDma4Rect0);
+    CHECK(r.dpu.active[kMdp + kLmBase + kLmStride + lmStage(1) + kLmFgSrcSel] == kLmSrcDma4Rect0);
+    CHECK(r.dpu.act(kCursorPipeIndex, kOutXy) == ((300u << 16) | 1580u));
+
+    // 3. Move fully onto right half (LM1 only, LM0 unstaged) and then negative top-left edge clip (-20, -10).
+    cr.panelX = 1900;
+    cr.panelY = 400;
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown && r.f.st.cursorMoves == 2);
+    CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmFgSrcSel] == kLmSrcNone);
+    CHECK(r.dpu.active[kMdp + kLmBase + kLmStride + lmStage(1) + kLmFgSrcSel] == kLmSrcDma4Rect0);
+
+    cr.panelX = -20;
+    cr.panelY = -10;
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown && r.f.st.cursorUploads == 1);
+    CHECK(r.dpu.act(kCursorPipeIndex, kSrcXy) == ((10u << 16) | 20u));
+    CHECK(r.dpu.act(kCursorPipeIndex, kSrcSize) == ((54u << 16) | 44u));
+    CHECK(r.dpu.act(kCursorPipeIndex, kOutXy) == 0u);
+
+    // 4. Shape change switches ping-pong slot (slot 1 -> slot 0) without touching active slot 1.
+    std::vector<uint32_t> glyphB(32 * 32, 0xffeeddccu);
+    cr.imageChanged = 1;
+    cr.surfaceKey = 0x2222ull;
+    cr.pixels = glyphB.data();
+    cr.glyphW = 32;
+    cr.glyphH = 32;
+    cr.srcRowBytes = 32 * 4;
+    cr.panelX = 240;
+    cr.panelY = 260;
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown && r.f.st.cursorUploads == 2);
+    CHECK(r.dpu.act(kCursorPipeIndex, kSrc0Addr) == sm::cursorSlotIova(0));
+
+    // 5. External 2-pipe DP yield and piano-dpu-hwcursor=0 (Guardrail B) both park DMA4 cleanly.
+    static bool sDpHold = false;
+    sDpHold = true;
+    r.f.cfg.dpHoldsPipe = [](unsigned pipe) { return pipe == kCursorPipeIndex && sDpHold; };
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorYielded && !r.f.hwCursorActive());
+    CHECK((r.dpu.active[kMdp + kCtlBase + kCtlPipeActive] & (1u << kPipes[kCursorPipeIndex].activeBit)) == 0);
+    sDpHold = false;
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown && r.f.hwCursorActive());
+
+    r.dpu.writes.clear();
+    r.f.cfg.hwCursor = false;
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorOff && !r.f.hwCursorActive());
+    CHECK(r.f.state == State::ready);
+    CHECK((r.dpu.active[kMdp + kCtlBase + kCtlPipeActive] & (1u << kPipes[kCursorPipeIndex].activeBit)) == 0);
+    CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmFgSrcSel] == kLmSrcNone);
+    {
+      // Confirm the park CTL_FLUSH did NOT set the deactivated DMA4 flush bit.
+      bool sawParkFlush = false;
+      const uint32_t dma4FlushBit = 1u << kPipes[kCursorPipeIndex].flushBit;
+      for (const auto &w : r.dpu.writes) {
+        if (w.first == DpuModel::kFlush) {
+          sawParkFlush = true;
+          CHECK((w.second & dma4FlushBit) == 0u);
+          CHECK((w.second & kCtlFlushCtl) != 0u);
+        }
+      }
+      CHECK(sawParkFlush);
+    }
+    // Repeated cursor calls while hwCursor=false must stay clean (kPianoDpuCursorOff, no extra flush).
+    r.dpu.writes.clear();
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorOff && !r.f.hwCursorActive());
+    CHECK(r.f.state == State::ready);
+    CHECK(r.dpu.writes.empty());
+
+    r.f.cfg.hwCursor = true;
+    CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown && r.f.hwCursorActive());
+    CHECK(r.f.state == State::ready);
+
+    // 6. Returning to boot framebuffer (toBoot) atomically parks DMA4 so no ghost cursor remains over splash.
+    PianoDpuFlipRequest bootReq = req(nullptr);
+    CHECK(r.f.request(bootReq) == kPianoDpuFlipShown && !r.f.hwCursorActive());
+    CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmFgSrcSel] == kLmSrcNone);
+    r.f.revert("hwcursor cleanup");
     CHECK(r.hw.liveCookies == 0);
   }
   if (failures) {

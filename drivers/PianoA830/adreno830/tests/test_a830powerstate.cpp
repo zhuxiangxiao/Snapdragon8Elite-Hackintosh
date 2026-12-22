@@ -94,7 +94,7 @@ static void testSlumberSequence()
     runFor(20);
     CHECK(gPower.phase()==A830PowerSlumber);
     /* Exact order of S2..S10. */
-    const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","hfi:33:ffff0002:00000002","rsccSleep",
+    const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","hfi:33:00000000:00000000","rsccSleep",
                                              "irq:3f:off","cxPowerOff"};
     CHECK(gOps.calls==expected);
     const long mask=gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK),0);
@@ -108,7 +108,8 @@ static void testSlumberSequence()
     const long aoMask=gHw.writeAt(A830PowerWinGmu,M(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK),0xffffffffu);
     const long gmuClr=gHw.writeAt(A830PowerWinGmu,M(A8XX_GMUCX_GMU2HOST_INTR_CLR),0xffffffffu);
     const long aoClr=gHw.writeAt(A830PowerWinGmu,M(A8XX_GMUAO_AO_HOST_INTERRUPT_CLR),0xffffffffu);
-    const long cxMask=gHw.writeAt(A830PowerWinCxMisc,X(A8XX_CX_MISC_INT_0_MASK),0xffffffffu);
+    const long cxMask=gHw.writeAt(A830PowerWinCxMisc,X(A8XX_CX_MISC_INT_0_MASK),0u);
+    CHECK(gHw.writeAt(A830PowerWinCxMisc,X(A8XX_CX_MISC_INT_0_MASK),0xffffffffu)<0);
     CHECK(mask>=0 && counter>mask && fence>counter && fal>fence && client>fal && arb>client && release>arb);
     CHECK(gmuMask>release && aoMask>gmuMask && gmuClr>aoMask && aoClr>gmuClr && cxMask>aoClr);
     CHECK(gHw.readAny(A830PowerWinGpu,G(A8XX_RBBM_INT_0_STATUS)) && gHw.readAny(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE)));
@@ -230,7 +231,7 @@ static void testFailures()
         {"oobSet",A830SlumberStepOob,[] {gOps.fail["oobSet"]=kIOReturnTimeout;}},
         {"lowest idle",A830SlumberStepLowestIdle,[] {gHw.at(A830PowerWinGmu,M(A8XX_GMUCX_RPMH_POWER_STATE))=0xf;}},
         {"rpmh",A830SlumberStepRpmh,[] {gHw.at(A830PowerWinRscc,R(A8XX_RSCC_TCS_DRV0_STATUS(7)))=0;}},
-        {"prepare",A830SlumberStepPrepare,[] {gOps.fail["hfi:33:ffff0002:00000002"]=kIOReturnTimeout;}},
+        {"prepare",A830SlumberStepPrepare,[] {gOps.fail["hfi:33:00000000:00000000"]=kIOReturnTimeout;}},
         {"cx idle",A830SlumberStepCxIdle,[] {gHw.at(A830PowerWinGmu,M(A8XX_GMUAO_GPU_CX_BUSY_STATUS))=A830_GMU_CX_BUSY_KGSL;}},
         {"rscc",A830SlumberStepRscc,[] {gOps.fail["rsccSleep"]=kIOReturnTimeout;}},
         {"gbif",A830SlumberStepGbif,[] {gHw.gbifAck=false;}},
@@ -323,7 +324,7 @@ static void testAnnibale()
     gOps.oobDepth=1;
     runFor(300);
     CHECK(gPower.phase()==A830PowerSlumber && gOps.oobDepth==0);
-    const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","oobClear","hfi:33:ffff0002:00000002","rsccSleep",
+    const std::vector<std::string> expected={"oobSet","irq:01:off","oobClear","oobClear","hfi:33:00000000:00000000","rsccSleep",
                                              "irq:3f:off","cxPowerOff"};
     CHECK(gOps.calls==expected);
     /* The wake is the design's: the bring-up operations set it again (gmuStart), resume keeps it (not modelled here). */
@@ -385,7 +386,7 @@ static void testScreenRule()
     CHECK(gPower.phase()==A830PowerActive && gOps.calls.empty());
     runFor(20);
     CHECK(gPower.phase()==A830PowerSlumber && gPower.screenSlept() && gPower.stats().screenEntries==1 && gPower.cxOn());
-    const std::vector<std::string> entry={"oobSet","irq:01:off","oobClear","hfi:33:ffff0002:00000002","rsccSleep","irq:27:off"};
+    const std::vector<std::string> entry={"oobSet","irq:01:off","oobClear","hfi:33:00000000:00000000","rsccSleep","irq:27:off"};
     CHECK(gOps.calls==entry && gOps.count("cxPowerOff")==0);
     /* A touch on the dark display: no activity, no pre-wake. */
     gOps.calls.clear();

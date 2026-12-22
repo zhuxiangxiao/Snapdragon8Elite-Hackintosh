@@ -186,7 +186,23 @@ typedef struct NmPm4PassEmitStats {
     uint64_t a740_high_tile_demoted;
 } NmPm4PassEmitStats;
 
+typedef struct NmPm4FlexStats {
+    uint64_t gmem;
+    uint64_t sysmem;
+    uint64_t by_zero_draw;
+    uint64_t by_16x4;
+    uint64_t by_small_rt;
+    uint64_t by_load_low_draw;
+    uint64_t by_max_bins;
+    uint64_t by_replay_cap;
+    uint64_t by_ds_persist;
+    uint64_t by_plan_sysmem;
+    uint64_t by_ib_cap;
+    uint64_t by_plan_gmem;
+} NmPm4FlexStats;
+
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+void nm_pm4_a740_get_flex_stats(NmPm4FlexStats *out_stats);
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
 /* Host-test override for opt-in NATIVE_METAL_ENABLE_A740_GMEM_CLEAR_UBWC (-1=env, 0=off, 1=on). */

@@ -1,0 +1,632 @@
+diff --git a/bsd/kern/kern_sysctl.c b/bsd/kern/kern_sysctl.c
+index c2c2be3..dc07837 100644
+--- a/bsd/kern/kern_sysctl.c
++++ b/bsd/kern/kern_sysctl.c
+@@ -2712,7 +2712,47 @@ SYSCTL_PROC(_kern_perfcontrol_callout, OID_AUTO, update_cycles,
+     sysctl_perfcontrol_callout_stat, "I", "");
+ 
+ #if __AMP__
+-#if !CONFIG_CLUTCH
++#if !CONFIG_SCHED_EDGE
++extern int sched_amp_fast_spill;
++SYSCTL_INT(_kern, OID_AUTO, sched_amp_fast_spill,
++    CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sched_amp_fast_spill, 0, "");
++extern uint64_t sched_amp_fast_divert_events;
++SYSCTL_QUAD(_kern, OID_AUTO, sched_amp_fast_divert_events,
++    CTLFLAG_KERN | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sched_amp_fast_divert_events, "");
++extern uint64_t sched_amp_fast_spill_events;
++SYSCTL_QUAD(_kern, OID_AUTO, sched_amp_fast_spill_events,
++    CTLFLAG_KERN | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sched_amp_fast_spill_events, "");
++extern uint64_t sched_amp_fast_steal_events;
++SYSCTL_QUAD(_kern, OID_AUTO, sched_amp_fast_steal_events,
++    CTLFLAG_KERN | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sched_amp_fast_steal_events, "");
++extern uint64_t sched_amp_rebalance_pull_events;
++SYSCTL_QUAD(_kern, OID_AUTO, sched_amp_rebalance_pull_events,
++    CTLFLAG_KERN | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sched_amp_rebalance_pull_events, "");
++extern int sched_amp_spill_pdepth;
++SYSCTL_INT(_kern, OID_AUTO, sched_amp_spill_pdepth,
++    CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sched_amp_spill_pdepth, 0, "");
++extern int sched_amp_ecore_sticky_us;
++SYSCTL_INT(_kern, OID_AUTO, sched_amp_ecore_sticky_us,
++    CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sched_amp_ecore_sticky_us, 0, "");
++extern uint64_t sched_amp_ecore_sticky_events;
++SYSCTL_QUAD(_kern, OID_AUTO, sched_amp_ecore_sticky_events,
++    CTLFLAG_KERN | CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sched_amp_ecore_sticky_events, "");
++extern int sched_amp_rebal_cooldown_us;
++SYSCTL_INT(_kern, OID_AUTO, sched_amp_rebal_cooldown_us,
++    CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sched_amp_rebal_cooldown_us, 0, "");
++extern int sched_amp_steal_dwell_us;
++SYSCTL_INT(_kern, OID_AUTO, sched_amp_steal_dwell_us,
++    CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
++    &sched_amp_steal_dwell_us, 0, "");
+ extern int sched_amp_idle_steal;
+ SYSCTL_INT(_kern, OID_AUTO, sched_amp_idle_steal,
+     CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
+@@ -2725,7 +2765,7 @@ extern int sched_amp_spill_count;
+ SYSCTL_INT(_kern, OID_AUTO, sched_amp_spill_count,
+     CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
+     &sched_amp_spill_count, 0, "");
+-#endif /* !CONFIG_CLUTCH */
++#endif /* !CONFIG_SCHED_EDGE */
+ extern int sched_amp_spill_deferred_ipi;
+ SYSCTL_INT(_kern, OID_AUTO, sched_amp_spill_deferred_ipi,
+     CTLFLAG_KERN | CTLFLAG_RW | CTLFLAG_LOCKED,
+diff --git a/osfmk/kern/sched_amp.c b/osfmk/kern/sched_amp.c
+index d5aa40e..b403afb 100644
+--- a/osfmk/kern/sched_amp.c
++++ b/osfmk/kern/sched_amp.c
+@@ -46,6 +46,7 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/thread_group.h>
++#include <kern/clock.h>
+ #include <kern/sched_amp_common.h>
+ 
+ #include <sys/kdebug.h>
+@@ -106,7 +107,7 @@ static processor_t
+ sched_amp_choose_processor(processor_set_t pset, processor_t processor, thread_t thread, sched_options_t *options);
+ 
+ static bool
+-sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, __unused ast_t reason);
++sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason);
+ 
+ static bool
+ sched_amp_thread_should_yield(processor_t processor, thread_t thread);
+@@ -491,22 +492,61 @@ sched_amp_steal_thread(processor_set_t pset)
+ 		return THREAD_NULL;
+ 	}
+ 
++	processor_set_t eset = pset;
+ 	nset = pcore_set;
+ 
+ 	assert(nset != pset);
+ 
+-	if (sched_amp_get_pset_load_average(nset, 0) >= sched_amp_steal_threshold(nset, spill_pending)) {
++	bool ewma_can = (sched_amp_get_pset_load_average(nset, 0) >= sched_amp_steal_threshold(nset, spill_pending));
++	int min_fast_depth = (sched_amp_fast_spill >= 3)
++	    ? (sched_amp_spill_pdepth > 0 ? sched_amp_spill_pdepth : 1)
++	    : (sched_amp_st_protect_pcore(nset, eset) ? 2 : 1);
++	int disp_guard = spill_pending ? 0 : bit_count(nset->cpu_state_map[PROCESSOR_DISPATCHING]);
++	bool fast_can = (sched_amp_fast_spill >= 1) && (nset->pset_runq.count >= disp_guard + min_fast_depth);
++	bool can_steal = ewma_can || fast_can;
++
++	if (can_steal) {
++		int e_running = bit_count(eset->recommended_bitmask & eset->cpu_state_map[PROCESSOR_RUNNING]);
++		int e_runq = eset->pset_runq.count;
++
+ 		pset_unlock(pset);
+ 
+ 		pset = nset;
+ 
+ 		pset_lock(pset);
+ 
+-		/* Allow steal if load average still OK, no idle cores, and more threads on runq than active cores DISPATCHING */
+-		if ((sched_amp_get_pset_load_average(pset, 0) >= sched_amp_steal_threshold(pset, spill_pending)) &&
+-		    (pset->pset_runq.count > bit_count(pset->cpu_state_map[PROCESSOR_DISPATCHING])) &&
++		/* Allow steal if load average still OK (or fast spill active), no idle cores, and enough depth on P runq */
++		bool ewma_ok = (sched_amp_get_pset_load_average(pset, 0) >= sched_amp_steal_threshold(pset, spill_pending));
++		int min_depth = (sched_amp_fast_spill >= 3)
++		    ? (sched_amp_spill_pdepth > 0 ? sched_amp_spill_pdepth : 1)
++		    : (sched_amp_st_protect_pcore(pset, eset) ? 2 : 1);
++		int dguard = spill_pending ? 0 : bit_count(pset->cpu_state_map[PROCESSOR_DISPATCHING]);
++		bool fast_ok = (sched_amp_fast_spill >= 1) && (pset->pset_runq.count >= dguard + min_depth);
++		if (fast_ok && sched_amp_fast_spill == 2 && sched_amp_steal_dwell_us > 0 && pset->pset_runq.count < dguard + 2) {
++			int p_running = bit_count(pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_RUNNING]);
++			int total_runnable = e_running + e_runq + p_running + pset->pset_runq.count;
++			if (total_runnable >= 8) {
++				uint64_t last_rebal = os_atomic_load(&sched_amp_last_rebal_abs, relaxed);
++				if (last_rebal) {
++					uint64_t now = mach_absolute_time();
++					uint64_t dwell_abs = 0;
++					nanoseconds_to_absolutetime((uint64_t)sched_amp_steal_dwell_us * NSEC_PER_USEC, &dwell_abs);
++					if (now > last_rebal && (now - last_rebal) < dwell_abs) {
++						fast_ok = false;
++					}
++				}
++			}
++		}
++		if ((ewma_ok || fast_ok) &&
++		    (pset->pset_runq.count >= dguard + (ewma_ok ? 1 : min_depth)) &&
+ 		    (bit_count(pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_IDLE]) == 0)) {
+ 			thread = run_queue_dequeue(&pset->pset_runq, SCHED_HEADQ);
++			if (thread != THREAD_NULL && fast_ok) {
++				uint64_t steal_now = mach_absolute_time();
++				os_atomic_inc(&sched_amp_fast_steal_events, relaxed);
++				os_atomic_store(&sched_amp_last_spill_abs, steal_now, relaxed);
++				os_atomic_store(&sched_amp_last_steal_abs, steal_now, relaxed);
++			}
+ 			KDBG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_AMP_STEAL) | DBG_FUNC_NONE, spill_pending, 0, 0, 0);
+ 			SCHED(update_pset_load_average)(pset, 0);
+ 		}
+@@ -624,10 +664,55 @@ pcores_recommended(thread_t thread)
+ 
+ /* Return true if this thread should not continue running on this processor */
+ static bool
+-sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, __unused ast_t reason)
++sched_amp_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason)
+ {
+ 	if (processor->processor_set->pset_type == PSET_AMP_E) {
+ 		if (pcores_recommended(thread)) {
++			if (sched_amp_fast_spill && pcore_set != NULL && thread->th_bound_pset_id != pcore_set->pset_id) {
++				bool ui_crit = (sched_amp_fast_spill >= 2) && sched_amp_thread_is_ui_critical(thread);
++				if (sched_amp_fast_spill >= 3 && sched_amp_ecore_sticky_us > 0 && !ui_crit && ecore_set != NULL) {
++					int p_running = bit_count(pcore_set->recommended_bitmask & pcore_set->cpu_state_map[PROCESSOR_RUNNING]);
++					int e_running = bit_count(ecore_set->recommended_bitmask & ecore_set->cpu_state_map[PROCESSOR_RUNNING]);
++					int total_runnable = p_running + pcore_set->pset_runq.count + e_running + ecore_set->pset_runq.count;
++					if (total_runnable >= 8 || pcore_set->pset_runq.count >= 1) {
++						uint64_t ts_steal = os_atomic_load(&sched_amp_last_steal_abs, relaxed);
++						uint64_t ts_spill = os_atomic_load(&sched_amp_last_spill_abs, relaxed);
++						uint64_t last_ts = ts_steal > ts_spill ? ts_steal : ts_spill;
++						if (last_ts) {
++							uint64_t sticky_abs = 0;
++							uint64_t now = mach_absolute_time();
++							nanoseconds_to_absolutetime((uint64_t)sched_amp_ecore_sticky_us * NSEC_PER_USEC, &sticky_abs);
++							if (now > last_ts && (now - last_ts) < sticky_abs) {
++								os_atomic_inc(&sched_amp_ecore_sticky_events, relaxed);
++								return false;
++							}
++						}
++					}
++				}
++				if (reason & AST_REBALANCE) {
++					return true;
++				}
++				if ((pcore_set->recommended_bitmask & pcore_set->cpu_state_map[PROCESSOR_IDLE]) != 0) {
++					return true;
++				}
++				uint64_t running_map = pcore_set->recommended_bitmask & pcore_set->cpu_state_map[PROCESSOR_RUNNING];
++				for (int cpuid = lsb_first(running_map); cpuid >= 0; cpuid = lsb_next(running_map, cpuid)) {
++					processor_t p = processor_array[cpuid];
++					bool p_non_ui_equal = false;
++#if CONFIG_THREAD_GROUPS
++					p_non_ui_equal = ui_crit &&
++					    !sched_amp_tg_is_ui_critical(p->current_thread_group) &&
++					    (p->current_pri == thread->sched_pri) &&
++					    (p->current_pri < BASEPRI_RTQUEUES);
++#endif /* CONFIG_THREAD_GROUPS */
++					if (p->current_recommended_pset_type != PSET_AMP_P ||
++					    p->current_pri < thread->sched_pri ||
++					    p_non_ui_equal) {
++						return true;
++					}
++				}
++				return false;
++			}
+ 			return true;
+ 		}
+ 	} else if (processor->processor_set->pset_type == PSET_AMP_P) {
+@@ -669,6 +754,68 @@ sched_amp_choose_processor(processor_set_t pset, processor_t processor, thread_t
+ 		return PROCESSOR_NULL;
+ 	}
+ 
++	if (sched_amp_fast_spill && choose_pcores && (nset == pcore_set) &&
++	    (thread->th_bound_pset_id != pcore_set->pset_id) &&
++	    (thread->sched_pri < BASEPRI_RTQUEUES) &&
++	    (ecore_set != NULL) &&
++	    ((pcore_set->recommended_bitmask & pcore_set->cpu_state_map[PROCESSOR_IDLE]) == 0) &&
++	    ((ecore_set->recommended_bitmask & ecore_set->cpu_state_map[PROCESSOR_IDLE]) != 0)) {
++		bool ui_crit = (sched_amp_fast_spill >= 2) && sched_amp_thread_is_ui_critical(thread);
++		bool pcore_preemptible = false;
++		uint64_t running_map = pcore_set->recommended_bitmask & pcore_set->cpu_state_map[PROCESSOR_RUNNING];
++		for (int cpuid = lsb_first(running_map); cpuid >= 0; cpuid = lsb_next(running_map, cpuid)) {
++			processor_t p = processor_array[cpuid];
++			bool p_non_ui_equal = false;
++#if CONFIG_THREAD_GROUPS
++			p_non_ui_equal = ui_crit &&
++			    !sched_amp_tg_is_ui_critical(p->current_thread_group) &&
++			    (p->current_pri == thread->sched_pri);
++#endif /* CONFIG_THREAD_GROUPS */
++			if ((p->current_recommended_pset_type != PSET_AMP_P) ||
++			    (p->current_pri < thread->sched_pri) ||
++			    p_non_ui_equal) {
++				pcore_preemptible = true;
++				break;
++			}
++		}
++		bool allow_fast_divert = true;
++		if (sched_amp_fast_spill >= 3) {
++			if (ui_crit && pcore_set->pset_runq.count < 2) {
++				allow_fast_divert = false;
++			} else {
++				int p_running = bit_count(pcore_set->recommended_bitmask & pcore_set->cpu_state_map[PROCESSOR_RUNNING]);
++				bool p_idle_zero = ((pcore_set->recommended_bitmask & pcore_set->cpu_state_map[PROCESSOR_IDLE]) == 0);
++				bool e_idle_any = ((ecore_set->recommended_bitmask & ecore_set->cpu_state_map[PROCESSOR_IDLE]) != 0);
++				if (!(p_running >= 2 && p_idle_zero && e_idle_any)) {
++					allow_fast_divert = false;
++				}
++			}
++		} else if (sched_amp_fast_spill == 2) {
++			if (ui_crit && pcore_set->pset_runq.count < 2) {
++				allow_fast_divert = false;
++			} else if (sched_amp_st_protect_pcore(pcore_set, ecore_set) && pcore_set->pset_runq.count == 0) {
++				allow_fast_divert = false;
++			}
++		}
++		if (!pcore_preemptible && allow_fast_divert) {
++			pset_unlock(pcore_set);
++			pset_lock(ecore_set);
++			if (pset_is_recommended(ecore_set) &&
++			    ((ecore_set->recommended_bitmask & ecore_set->cpu_state_map[PROCESSOR_IDLE]) != 0)) {
++				nset = ecore_set;
++				os_atomic_inc(&sched_amp_fast_divert_events, relaxed);
++				os_atomic_store(&sched_amp_last_spill_abs, mach_absolute_time(), relaxed);
++			} else {
++				pset_unlock(ecore_set);
++				pset_lock(pcore_set);
++				if (!pset_is_recommended(pcore_set)) {
++					pset_unlock(pcore_set);
++					return PROCESSOR_NULL;
++				}
++			}
++		}
++	}
++
+ #if CONFIG_SCHED_SMT
+ 	return choose_processor_smt(nset, processor, thread);
+ #else /* CONFIG_SCHED_SMT */
+diff --git a/osfmk/kern/sched_amp_common.c b/osfmk/kern/sched_amp_common.c
+index ba68df4..a6fdbd8 100644
+--- a/osfmk/kern/sched_amp_common.c
++++ b/osfmk/kern/sched_amp_common.c
+@@ -44,7 +44,12 @@
+ #include <kern/thread.h>
+ #include <machine/atomic.h>
+ #include <sys/kdebug.h>
++#if CONFIG_THREAD_GROUPS
++#include <kern/thread_group.h>
++#endif /* CONFIG_THREAD_GROUPS */
++#include <kern/clock.h>
+ #include <kern/sched_amp_common.h>
++#include <pexpert/pexpert.h>
+ #include <stdatomic.h>
+ 
+ #if __AMP__
+@@ -56,7 +61,7 @@
+  * P-eligible threads and lesser P-E migrations from using deferred IPIs
+  * for spill.
+  */
+-int sched_amp_spill_deferred_ipi = 1;
++int sched_amp_spill_deferred_ipi = 0;
+ int sched_amp_pcores_preempt_immediate_ipi = 1;
+ 
+ #if !CONFIG_SCHED_EDGE
+@@ -74,6 +79,9 @@ processor_set_t pcore_set = NULL;
+ void
+ sched_amp_init(void)
+ {
++#if !SCHED_TEST_HARNESS
++	PE_parse_boot_argn("sched_amp_fast_spill", &sched_amp_fast_spill, sizeof(sched_amp_fast_spill));
++#endif /* !SCHED_TEST_HARNESS */
+ 	sched_timeshare_init();
+ }
+ 
+@@ -102,9 +110,22 @@ sched_amp_update_pset_load_average(processor_set_t pset, __unused uint64_t curti
+ }
+ 
+ /* Spill threshold load average is ncpus in pset + (sched_amp_spill_count/(1 << PSET_LOAD_FRACTIONAL_SHIFT) */
+-int sched_amp_spill_count = 3;
+-int sched_amp_idle_steal = 1;
+-int sched_amp_spill_steal = 1;
++int sched_amp_fast_spill = 3;
++int sched_amp_spill_count = 0;
++int sched_amp_idle_steal = 0;
++int sched_amp_spill_steal = 0;
++uint64_t sched_amp_fast_divert_events = 0;
++uint64_t sched_amp_fast_spill_events = 0;
++uint64_t sched_amp_fast_steal_events = 0;
++uint64_t sched_amp_rebalance_pull_events = 0;
++int sched_amp_rebal_cooldown_us = 500;
++int sched_amp_steal_dwell_us = 500;
++uint64_t sched_amp_last_spill_abs = 0;
++uint64_t sched_amp_last_rebal_abs = 0;
++int sched_amp_spill_pdepth = 1;
++int sched_amp_ecore_sticky_us = 2000;
++uint64_t sched_amp_last_steal_abs = 0;
++uint64_t sched_amp_ecore_sticky_events = 0;
+ 
+ /*
+  * sched_perfcontrol_inherit_recommendation_from_tg changes amp
+@@ -271,8 +292,23 @@ should_spill_to_ecores(processor_set_t nset, thread_t thread)
+ 		return false;
+ 	}
+ 
+-	if ((sched_amp_get_pset_load_average(nset, 0) >= sched_amp_spill_threshold(nset)) &&  /* There is already a load on P cores */
++	bool fast_ok = false;
++	if (sched_amp_fast_spill == 1) {
++		fast_ok = (nset->pset_runq.count > 0);
++	} else if (sched_amp_fast_spill >= 2) {
++		if (!(sched_amp_thread_is_ui_critical(thread) && nset->pset_runq.count < 2)) {
++			int min_fast_depth = sched_amp_st_protect_pcore(nset, ecore_set) ? 2 : 1;
++			fast_ok = (nset->pset_runq.count >= min_fast_depth);
++		}
++	}
++
++	if ((fast_ok ||
++	    (sched_amp_get_pset_load_average(nset, 0) >= sched_amp_spill_threshold(nset))) && /* There is already a load on P cores */
+ 	    pset_should_accept_spilled_thread(ecore_set, thread->sched_pri)) { /* There are lower priority E cores */
++		if (fast_ok) {
++			os_atomic_inc(&sched_amp_fast_spill_events, relaxed);
++			os_atomic_store(&sched_amp_last_spill_abs, mach_absolute_time(), relaxed);
++		}
+ 		return true;
+ 	}
+ 
+@@ -333,6 +369,9 @@ sched_amp_balance(processor_t cprocessor, processor_set_t cpset)
+ {
+ 	assert(cprocessor == current_processor());
+ 
++	int running_pcores = (cpset->pset_type == PSET_AMP_P) ?
++	    bit_count(cpset->recommended_bitmask & cpset->cpu_state_map[PROCESSOR_RUNNING]) : 0;
++
+ 	pset_unlock(cpset);
+ 
+ 	if (!ecore_set || cpset->pset_type == PSET_AMP_E || !cprocessor->is_recommended) {
+@@ -348,6 +387,34 @@ sched_amp_balance(processor_t cprocessor, processor_set_t cpset)
+ 
+ 	pset_lock(pset);
+ 
++	int running_ecores = bit_count(pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_RUNNING]);
++	if (sched_amp_fast_spill >= 2 && (pset->pset_runq.count > 0 || running_ecores >= 3)) {
++		pset_unlock(pset);
++		return false;
++	}
++	if (sched_amp_fast_spill >= 2 && sched_amp_rebal_cooldown_us > 0) {
++		uint64_t now = mach_absolute_time();
++		uint64_t last_rebal = os_atomic_load(&sched_amp_last_rebal_abs, relaxed);
++		uint64_t last_spill = os_atomic_load(&sched_amp_last_spill_abs, relaxed);
++		/* Pure ST (0 active P-cores, <=1 active E-core): only 50us anti-duplicate-WFE-IPI guard */
++		if (running_pcores == 0 && running_ecores <= 1) {
++			uint64_t anti_spam_abs = 0;
++			nanoseconds_to_absolutetime(50ULL * NSEC_PER_USEC, &anti_spam_abs);
++			if (last_rebal && now > last_rebal && (now - last_rebal) < anti_spam_abs) {
++				pset_unlock(pset);
++				return false;
++			}
++		} else {
++			uint64_t cool_abs = 0;
++			nanoseconds_to_absolutetime((uint64_t)sched_amp_rebal_cooldown_us * NSEC_PER_USEC, &cool_abs);
++			if ((last_rebal && now > last_rebal && (now - last_rebal) < cool_abs) ||
++			    (last_spill && now > last_spill && (now - last_spill) < cool_abs)) {
++				pset_unlock(pset);
++				return false;
++			}
++		}
++	}
++
+ 	processor_t eprocessor;
+ 	uint64_t ast_processor_map = 0;
+ 
+@@ -361,6 +428,9 @@ sched_amp_balance(processor_t cprocessor, processor_set_t cpset)
+ 			if (ipi_type[eprocessor->cpu_id] != SCHED_IPI_NONE) {
+ 				bit_set(ast_processor_map, eprocessor->cpu_id);
+ 				assert(eprocessor != cprocessor);
++				if (sched_amp_fast_spill >= 2) {
++					break;
++				}
+ 			}
+ 		}
+ 	}
+@@ -372,6 +442,11 @@ sched_amp_balance(processor_t cprocessor, processor_set_t cpset)
+ 		sched_ipi_perform(ast_processor, ipi_type[cpuid]);
+ 	}
+ 
++	if (ast_processor_map != 0) {
++		os_atomic_inc(&sched_amp_rebalance_pull_events, relaxed);
++		os_atomic_store(&sched_amp_last_rebal_abs, mach_absolute_time(), relaxed);
++	}
++
+ 	/* Core should light-weight idle using WFE if it just sent out rebalance IPIs */
+ 	return ast_processor_map != 0;
+ }
+@@ -453,6 +528,13 @@ sched_amp_ipi_policy(processor_t dst, thread_t thread, boolean_t dst_idle, sched
+ 			}
+ 		}
+ 		break;
++	case SCHED_IPI_EVENT_REBALANCE:
++		if (sched_amp_fast_spill >= 2 && !dst_idle && pset == ecore_set &&
++		    pset->pset_runq.count == 0 &&
++		    bit_count(pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_RUNNING]) <= 2) {
++			return SCHED_IPI_IMMEDIATE;
++		}
++		break;
+ 	default:
+ 		break;
+ 	}
+diff --git a/osfmk/kern/sched_amp_common.h b/osfmk/kern/sched_amp_common.h
+index d8b5f6b..d00cfe8 100644
+--- a/osfmk/kern/sched_amp_common.h
++++ b/osfmk/kern/sched_amp_common.h
+@@ -52,6 +52,76 @@ void sched_amp_update_pset_load_average(processor_set_t pset, __unused uint64_t
+  *              bring it back to run on its recommended cluster type.
+  */
+ 
++#if !CONFIG_SCHED_EDGE
++#if CONFIG_THREAD_GROUPS
++#include <kern/thread_group.h>
++#endif /* CONFIG_THREAD_GROUPS */
++extern int sched_amp_fast_spill;
++extern int sched_amp_idle_steal;
++extern int sched_amp_spill_steal;
++extern int sched_amp_spill_count;
++extern uint64_t sched_amp_fast_divert_events;
++extern uint64_t sched_amp_fast_spill_events;
++extern uint64_t sched_amp_fast_steal_events;
++extern uint64_t sched_amp_rebalance_pull_events;
++extern int sched_amp_rebal_cooldown_us;
++extern int sched_amp_steal_dwell_us;
++extern uint64_t sched_amp_last_spill_abs;
++extern uint64_t sched_amp_last_rebal_abs;
++extern int sched_amp_spill_pdepth;
++extern int sched_amp_ecore_sticky_us;
++extern uint64_t sched_amp_last_steal_abs;
++extern uint64_t sched_amp_ecore_sticky_events;
++
++static inline bool
++sched_amp_tg_is_ui_critical(struct thread_group *tg)
++{
++#if CONFIG_THREAD_GROUPS
++	return (tg != NULL) &&
++	       ((thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0);
++#else
++	(void)tg;
++	return false;
++#endif
++}
++
++static inline bool
++sched_amp_thread_is_ui_critical(thread_t thread)
++{
++#if CONFIG_THREAD_GROUPS
++	return sched_amp_tg_is_ui_critical(thread_group_get(thread));
++#else
++	(void)thread;
++	return false;
++#endif
++}
++
++static inline bool
++sched_amp_pcore_has_transient_kernel(processor_set_t pset)
++{
++	uint64_t rmap = pset->recommended_bitmask & pset->cpu_state_map[PROCESSOR_RUNNING];
++	for (int cid = lsb_first(rmap); cid >= 0; cid = lsb_next(rmap, cid)) {
++		if (processor_array[cid]->current_pri >= BASEPRI_KERNEL) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline bool
++sched_amp_st_protect_pcore(processor_set_t pset, processor_set_t eset)
++{
++	if (sched_amp_fast_spill < 2 || eset == NULL) {
++		return false;
++	}
++	if (eset->pset_runq.count > 0 ||
++	    bit_count(eset->recommended_bitmask & eset->cpu_state_map[PROCESSOR_RUNNING]) >= 2) {
++		return false;
++	}
++	return sched_amp_pcore_has_transient_kernel(pset);
++}
++#endif /* !CONFIG_SCHED_EDGE */
++
+ /* Spill logic */
+ int sched_amp_spill_threshold(processor_set_t pset);
+ void pset_signal_spill(processor_set_t pset, int spilled_thread_priority);
+diff --git a/osfmk/kern/thread_group.c b/osfmk/kern/thread_group.c
+index 5ff055f..3e85904 100644
+--- a/osfmk/kern/thread_group.c
++++ b/osfmk/kern/thread_group.c
+@@ -337,10 +337,35 @@ thread_group_set_name(__unused struct thread_group *tg, __unused const char *nam
+ 		    *(uint32_t*)(void*)&tg->tg_name[sizeof(uint32_t) * 2]
+ 		    );
+ #endif /* defined(__LP64__) */
++		if (strcmp(name, "WindowServer") == 0 || strcmp(name, "com.apple.WindowServer") == 0) {
++			thread_group_mark_ui_critical(tg);
++		}
+ 	}
+ 	thread_group_release(tg);
+ }
+ 
++void
++thread_group_mark_ui_critical(struct thread_group *tg)
++{
++	if (tg == NULL || tg == tg_system) {
++		return;
++	}
++	thread_group_flags_update_lock();
++	uint32_t add = THREAD_GROUP_FLAGS_STRICT_TIMERS;
++	if ((tg->tg_flags & THREAD_GROUP_EXCLUSIVE_FLAGS_MASK) == THREAD_GROUP_FLAGS_DEFAULT) {
++		add |= THREAD_GROUP_FLAGS_CRITICAL;
++	}
++	if ((tg->tg_flags & add) != add) {
++		__kdebug_only uint64_t old_flags = tg->tg_flags;
++		tg->tg_flags |= add;
++		assert(thread_group_valid_flags(tg->tg_flags));
++		machine_thread_group_flags_update(tg, tg->tg_flags);
++		KDBG(MACHDBG_CODE(DBG_MACH_THREAD_GROUP, MACH_THREAD_GROUP_FLAGS),
++		    tg->tg_id, tg->tg_flags, old_flags);
++	}
++	thread_group_flags_update_unlock();
++}
++
+ void
+ thread_group_set_flags(struct thread_group *tg, uint32_t flags)
+ {
+diff --git a/osfmk/kern/thread_group.h b/osfmk/kern/thread_group.h
+index 803ba82..f11863b 100644
+--- a/osfmk/kern/thread_group.h
++++ b/osfmk/kern/thread_group.h
+@@ -123,6 +123,7 @@ void            thread_group_resync(boolean_t create);
+ struct thread_group *thread_group_create_and_retain(uint32_t flags);
+ void            thread_group_init_thread(thread_t t, task_t task);
+ void            thread_group_set_name(struct thread_group *tg, const char *name);
++void            thread_group_mark_ui_critical(struct thread_group *tg);
+ void            thread_group_flags_update_lock(void);
+ void            thread_group_flags_update_unlock(void);
+ void            thread_group_set_flags(struct thread_group *tg, uint32_t flags);
+diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
+index 8e22ab1..2dbfb8a 100644
+--- a/osfmk/kern/work_interval.c
++++ b/osfmk/kern/work_interval.c
+@@ -349,6 +349,11 @@ work_interval_deallocate(struct work_interval *work_interval)
+ 	if (work_interval_telemetry_data_enabled(work_interval)) {
+ 		recount_work_interval_deinit(&work_interval->wi_recount);
+ 	}
++#if CONFIG_THREAD_GROUPS
++	if (work_interval->wi_group != NULL) {
++		thread_group_release(work_interval->wi_group);
++	}
++#endif
+ 	kfree_type(struct work_interval, work_interval);
+ }
+ 
+@@ -1199,7 +1204,20 @@ kern_work_interval_create(thread_t thread,
+ 		snprintf(name, sizeof(name), "WI%lld (pid %d)", work_interval_id,
+ 		    work_interval->wi_creator_pid);
+ 
+-		tg = thread_group_create_and_retain(THREAD_GROUP_FLAGS_DEFAULT);
++		uint32_t default_tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++		const uint32_t wi_type = create_flags & WORK_INTERVAL_TYPE_MASK;
++		if (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER ||
++		    wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
++			default_tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
++		} else {
++			struct thread_group *home_group = thread_group_get_home_group(thread);
++			if (home_group != NULL) {
++				default_tg_flags = thread_group_get_flags(home_group) &
++				    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS);
++			}
++		}
++
++		tg = thread_group_create_and_retain(default_tg_flags);
+ 
+ 		thread_group_set_name(tg, name);
+ 
+@@ -1422,7 +1440,16 @@ kern_work_interval_set_workload_id(mach_port_name_t port_name,
+ 		 */
+ #if CONFIG_THREAD_GROUPS
+ 		if (!wc_avail) {
+-			tg_flags = THREAD_GROUP_FLAGS_DEFAULT;
++			const uint32_t wi_type = work_interval->wi_create_flags & WORK_INTERVAL_TYPE_MASK;
++			if (wi_type == WORK_INTERVAL_TYPE_CA_RENDER_SERVER ||
++			    wi_type == WORK_INTERVAL_TYPE_FRAME_COMPOSITOR) {
++				tg_flags = THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS;
++			} else {
++				struct thread_group *home_group = thread_group_get_home_group(current_thread());
++				tg_flags = home_group != NULL ? (thread_group_get_flags(home_group) &
++				    (THREAD_GROUP_FLAGS_CRITICAL | THREAD_GROUP_FLAGS_STRICT_TIMERS))
++				    : THREAD_GROUP_FLAGS_DEFAULT;
++			}
+ 		} else {
+ 			struct thread_group *home_group =
+ 			    thread_group_get_home_group(current_thread());

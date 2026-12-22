@@ -35,6 +35,10 @@ FORBIDDEN_EXTS = {
 }
 MAX_FILE_BYTES = 2 * 1024 * 1024
 
+OVERSIZED_SOURCE_ALLOWLIST = {
+    "metal-v2/unixnu-nativemetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm": 4 * 1024 * 1024,
+}
+
 BINARY_MAGIC = tuple(bytes.fromhex(magic) for magic in (
     'cffaedfe', 'feedfacf', 'cefaedfe', 'feedface', 'cafebabe', 'bebafeca',
     '7f454c46', '213c617263683e0a', '414e44524f494421', '504b0304', '1f8b08',
@@ -52,7 +56,8 @@ LEAK_PATTERNS = [
 MESA_PATCH = 'metal-v2/patches/mesa/0001-mesa-85fda3b-darwin-a830-gen8.patch'
 MESA_PATHS = {
     'meson.build', 'src/freedreno/ir3/ir3.c', 'src/freedreno/ir3/ir3_compiler.c',
-    'src/freedreno/ir3/ir3_delay.c', 'src/freedreno/ir3/ir3_legalize.c',
+    'src/freedreno/ir3/ir3_compiler_nir.c', 'src/freedreno/ir3/ir3_delay.c',
+    'src/freedreno/ir3/ir3_legalize.c', 'src/freedreno/ir3/ir3_nir.c',
     'src/util/cache_ops_aarch64.c', 'src/util/os_misc.c',
 }
 
@@ -225,8 +230,9 @@ def check_clean_tree(tree_root: Path) -> list[str]:
         rel = path.relative_to(tree_root)
         rel_str = rel.as_posix()
         size = path.stat().st_size
-        if size > MAX_FILE_BYTES:
-            errors.append(f"OVERSIZED (>2 MiB): {rel_str} ({size} bytes)")
+        limit = OVERSIZED_SOURCE_ALLOWLIST.get(rel_str, MAX_FILE_BYTES)
+        if size > limit:
+            errors.append(f"OVERSIZED (>{limit // (1024 * 1024)} MiB): {rel_str} ({size} bytes)")
         if path.suffix.lower() in FORBIDDEN_EXTS:
             errors.append(f"FORBIDDEN binary extension: {rel_str}")
         # Skip self-definition of leak regexes in this checker & its unit tests

@@ -858,6 +858,19 @@ nmv2_status_t nmv2_iova_alloc(nmv2_transport_t *t, uint64_t size, uint64_t align
         if (aligned == 0u || aligned > r_end || (r_end - aligned) < req_size) {
             continue;
         }
+        /* Adreno Gen8 CP/SP 32-bit offset rollover guard: prevent any <= 4 GiB BO
+         * from straddling a 2^32 boundary inside multi-4G client windows (512 GiB VA). */
+        if (req_size <= (UINT64_C(1) << 32) &&
+            (aligned >> 32) != ((aligned + req_size - 1u) >> 32)) {
+            uint64_t next_4g = (aligned | UINT64_C(0xFFFFFFFF)) + 1u;
+            if (next_4g == 0u) {
+                continue;
+            }
+            aligned = align_up_u64(next_4g, align);
+            if (aligned == 0u || aligned > r_end || (r_end - aligned) < req_size) {
+                continue;
+            }
+        }
         uint64_t head = aligned - r_start;
         uint64_t tail = r_end - (aligned + req_size);
 

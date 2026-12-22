@@ -915,10 +915,24 @@ static void test_concurrent_lazy_m3(void) {
 
 static const char *g_only = NULL;
 #define RUN(name, fn) do { if (!g_only || strcmp(g_only, name) == 0) { fprintf(stderr, "case %s\n", name); fn(); } } while (0);
+/* The 63.5 GiB WindowServer window: an 8 KiB BO after a near-line BO lands across the 4 GiB line,
+ * never straddling it, and the preserved pre-boundary gap is still free. */
+static void test_iova_no_32b_rollover(void) {
+    nmv2_transport_t *t = NULL;
+    CHECK(harness_open(&t) == NMV2_OK);
+    nmv2_iova_allocator_init(&t->iova_alloc, UINT64_C(0x20000000), UINT64_C(0xFE0000000));
+    uint64_t io1 = 0, io2 = 0, io3 = 0;
+    CHECK(nmv2_iova_alloc(t, UINT64_C(0xDFFFF000), 4096u, &io1) == NMV2_OK && io1 == UINT64_C(0x20000000));
+    CHECK(nmv2_iova_alloc(t, 8192u, 4096u, &io2) == NMV2_OK && io2 == UINT64_C(0x100000000));
+    CHECK(nmv2_iova_alloc(t, 4096u, 4096u, &io3) == NMV2_OK && io3 == UINT64_C(0xFFFFF000));
+    nmv2_transport_close_ex(t, UINT64_C(1000000000));
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) g_only = argv[1];
     signal(SIGUSR1, dump_handler); pthread_t self = pthread_self(); pthread_t wd; pthread_create(&wd, NULL, watchdog, &self); pthread_detach(wd);
     RUN("publication_race", test_publication_race)
+    RUN("iova_no_32b_rollover", test_iova_no_32b_rollover)
     RUN("pending_129th", test_pending_129th)
     RUN("tag_eviction", test_tag_eviction)
     RUN("failed_kernel_free", test_failed_kernel_free)

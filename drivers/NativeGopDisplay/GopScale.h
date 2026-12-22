@@ -28,10 +28,10 @@ inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t d
 
 inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job,
                  const BaseGeometry &geometry, const Rect &cursor, const Rect &whole,
-                 bool scaled, bool flipEnabled, bool retryPending, bool damageOk)
+                 bool scaled, bool flipEnabled, bool retryPending, bool damageOk, bool hwCursorOk = false)
 {
   if (!scaled)
-    return gopcompose::planJob(panel, job, cursor, whole, damageOk);
+    return gopcompose::planJob(panel, job, cursor, whole, damageOk, hwCursorOk);
   // A refresh of an already-presented hardware-scaled surface needs no copy or cache clean.
   // A newer frame delayed by a GPU fence timeout (retryPending) still retries hardware scanout.
   if (panel.flipped && job.refresh && !retryPending)
@@ -41,13 +41,25 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
     return draw;
   const bool fullJob = job.kind == gopcompose::Job::kFull;
   if (fullJob || panel.flipped || (!panel.current && job.base) || retryPending) {
-    if (panel.flipped && !fullJob && cursor.empty() && !retryPending)
-      return draw;
-    const bool canFlip = flipEnabled && job.base && cursor.empty() && geometry.destination == whole;
+    if (panel.flipped && !fullJob && !retryPending) {
+      if (hwCursorOk) {
+        draw.onlyHwCursor = true;
+        draw.rect[0] = whole;
+        draw.count = 1;
+        draw.full = true;
+        draw.bootBack = true;
+        return draw;
+      }
+      if (cursor.empty())
+        return draw;
+    }
+    const bool canFlip = flipEnabled && job.base && (cursor.empty() || hwCursorOk) && geometry.destination == whole;
     // Try DPU scaling on swaps and post-fence-timeout retries, never on post-fallback VBL refreshes.
-    if (canFlip && ((!job.refresh && job.flip && fullJob) || (job.refresh && retryPending)))
+    if (canFlip && ((!job.refresh && job.flip && fullJob) || (job.refresh && retryPending))) {
       draw.tryFlip = true;
-    draw.cursorForced = (job.flip || (flipEnabled && retryPending)) && !cursor.empty();
+      draw.tryHwCursor = hwCursorOk && !cursor.empty();
+    }
+    draw.cursorForced = (job.flip || (flipEnabled && retryPending)) && !cursor.empty() && !hwCursorOk;
     draw.rect[0] = whole;
     draw.count = 1;
     draw.full = true;

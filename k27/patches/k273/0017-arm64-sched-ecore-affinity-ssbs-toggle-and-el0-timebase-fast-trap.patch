@@ -1,0 +1,222 @@
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+index e80e5f7..ea87b75 100644
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -337,6 +337,7 @@ main(int     argc,
+ 	DECLARE("CPU_RESET_HANDLER", offsetof(cpu_data_t, cpu_reset_handler));
+ 	DECLARE("CPU_PHYS_ID", offsetof(cpu_data_t, cpu_phys_id));
+ 	DECLARE("CPU_TPIDR_EL0", offsetof(cpu_data_t, cpu_tpidr_el0));
++	DECLARE("CPU_BASE_TIMEBASE", offsetof(cpu_data_t, cpu_base_timebase));
+ 
+ #ifdef APPLEEVEREST
+ 	DECLARE("PER_CPU_MASTER", offsetof(cpu_data_t, cluster_master));
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+index 13d2819..0b897eb 100644
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -1014,6 +1014,81 @@ el1_sp1_serror_vector_long:
+ .endmacro
+ 
+ el0_synchronous_vector_64_long:
++#if !__ARM_KERNEL_PROTECT__
++	/*
++	 * Zero-spill EL0 fast-trap for mach_absolute_time (-3) and
++	 * mach_continuous_time (-4) when droidvm-timebase-hz=24000000 scales the
++	 * 19.2 MHz architected counter by 5/4 (cnt + (cnt >> 2)). Preserves all
++	 * user GPRs x1..x30, NEON q0..q31, SP_EL0, SPSR_EL1, and falls back to the
++	 * full FLEH/SLEH path whenever piano-fast-timebase=0 or kdebug is active.
++	 */
++	cmn		w16, #3
++	b.eq	Lpiano_el0_timebase_check
++	cmn		w16, #4
++	b.ne	Lpiano_el0_sync_slow
++Lpiano_el0_timebase_check:
++	stp		x1, x2, [sp, #-32]!
++	stp		x3, x4, [sp, #16]
++	mrs		x1, ESR_EL1
++	movz	w2, #0x5600, lsl #16
++	movk	w2, #0x0080
++	cmp		x1, x2
++	b.ne	Lpiano_el0_timebase_bail
++	adrp	x1, EXT(piano_fast_timebase_active)@page
++	ldr		w1, [x1, EXT(piano_fast_timebase_active)@pageoff]
++	cbz		w1, Lpiano_el0_timebase_bail
++	adrp	x1, EXT(kdebug_enable)@page
++	ldr		w1, [x1, EXT(kdebug_enable)@pageoff]
++	cbnz	w1, Lpiano_el0_timebase_bail
++	mrs		x1, TPIDR_EL1
++	cbz		x1, Lpiano_el0_timebase_bail
++	ldr		x1, [x1, ACT_CPUDATAP]
++	cbz		x1, Lpiano_el0_timebase_bail
++	cmn		w16, #4
++	b.eq	Lpiano_el0_conttime_loop
++Lpiano_el0_abstime_loop:
++	ldr		x2, [x1, CPU_BASE_TIMEBASE]
++	isb		sy
++	mrs		x0, CNTVCT_EL0
++	ldr		x3, [x1, CPU_BASE_TIMEBASE]
++	cmp		x2, x3
++	b.ne	Lpiano_el0_abstime_loop
++	add		x0, x0, x0, lsr #2
++	add		x0, x0, x2
++	b		Lpiano_el0_timebase_ret
++Lpiano_el0_conttime_loop:
++	adrp	x3, EXT(mach_absolutetime_asleep)@page
++	add		x3, x3, EXT(mach_absolutetime_asleep)@pageoff
++1:
++	ldr		x4, [x3]
++	dmb		ishld
++	ldr		x2, [x1, CPU_BASE_TIMEBASE]
++	isb		sy
++	mrs		x0, CNTVCT_EL0
++	ldr		x1, [x1, CPU_BASE_TIMEBASE]
++	cmp		x2, x1
++	b.ne	2f
++	add		x0, x0, x0, lsr #2
++	add		x0, x0, x2
++	dmb		ishld
++	ldr		x1, [x3]
++	cmp		x4, x1
++	b.eq	3f
++2:
++	mrs		x1, TPIDR_EL1
++	ldr		x1, [x1, ACT_CPUDATAP]
++	b		1b
++3:
++	add		x0, x0, x4
++Lpiano_el0_timebase_ret:
++	ldp		x3, x4, [sp, #16]
++	ldp		x1, x2, [sp], #32
++	ERET_NO_STRAIGHT_LINE_SPECULATION
++Lpiano_el0_timebase_bail:
++	ldp		x3, x4, [sp, #16]
++	ldp		x1, x2, [sp], #32
++Lpiano_el0_sync_slow:
++#endif /* !__ARM_KERNEL_PROTECT__ */
+ 	EL0_64_VECTOR	sync
+ 	EL0_64_VECTOR_SWITCH_TO_KERN_STACK
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 6211af2..c9929c2 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3373,6 +3373,18 @@ ml_interrupt_prewarm(__unused uint64_t deadline)
+  * back to counter ticks, and userspace takes the timebase through the mach_absolute_time trap (user_timebase_type).
+  */
+ uint32_t ml_timebase_scale_num = 1, ml_timebase_scale_den = 1;
++uint32_t piano_fast_timebase_active = 0;
++
++static void
++piano_fast_timebase_init(void)
++{
++	uint32_t enabled = 1;
++	(void)PE_parse_boot_argn("piano-fast-timebase", &enabled, sizeof(enabled));
++	if (enabled != 0 && ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4) {
++		piano_fast_timebase_active = 1;
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, piano_fast_timebase_init);
+ 
+ static inline bool
+ timebase_scaled(void)
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index d8f1b19..cf23d60 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3014,7 +3014,8 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ }
+ 
+ 
+-__attribute__((noreturn))
++extern uint32_t piano_fast_timebase_active;
++
+ static void
+ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ {
+@@ -3032,6 +3033,16 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ 	}
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++	if (piano_fast_timebase_active != 0) {
++		uint32_t masked = instr & 0xFFFFFFE0u;
++		/* Emulate trapped EL0 MRS Xt, CNTPCT_EL0 / CNTVCT_EL0 / CNTPCTSS_EL0 / CNTVCTSS_EL0 with scaled timebase. */
++		if (masked == 0xD53BE020u || masked == 0xD53BE040u ||
++		    masked == 0xD53BE0A0u || masked == 0xD53BE0C0u) {
++			virt_compat_set_xreg(saved_state64(state), instr & 0x1Fu, mach_absolute_time(), false);
++			add_saved_state_pc(state, 4);
++			return;
++		}
++	}
+ 	codes[1] = instr;
+ 
+ 	exception_triage(exception, codes, numcodes);
+diff --git a/osfmk/arm64/status.c b/osfmk/arm64/status.c
+index c615764..b93bd71 100644
+--- a/osfmk/arm64/status.c
++++ b/osfmk/arm64/status.c
+@@ -36,7 +36,16 @@
+ #include <arm/misc_protos.h>
+ #include <arm64/machine_machdep.h>
+ #include <arm64/proc_reg.h>
++#include <pexpert/pexpert.h>
+ #include <sys/random.h>
++
++TUNABLE(bool, piano_user_ssbs, "piano-ssbs", true);
++
++static inline uint32_t
++piano_user64_cpsr_default(void)
++{
++	return piano_user_ssbs ? PSR64_USER64_DEFAULT : (PSR64_USER64_DEFAULT & ~PSR64_SSBS_64);
++}
+ #if __has_feature(ptrauth_calls)
+ #include <ptrauth.h>
+ #endif
+@@ -2087,7 +2096,7 @@ machine_thread_state_initialize(thread_t thread)
+ 		} else {
+ 			context->ns.ns_32.fpcr = FPCR_DEFAULT_32;
+ 		}
+-		context->ss.ss_64.cpsr = PSR64_USER64_DEFAULT;
++		context->ss.ss_64.cpsr = piano_user64_cpsr_default();
+ 	}
+ 
+ 	thread->machine.DebugData = NULL;
+@@ -2736,7 +2745,7 @@ thread_set_wq_state64(thread_t       thread,
+ 	 * like sp.
+ 	 */
+ 	thread_state64_to_saved_state(state, saved_state);
+-	set_user_saved_state_cpsr(saved_state, PSR64_USER64_DEFAULT);
++	set_user_saved_state_cpsr(saved_state, piano_user64_cpsr_default());
+ 
+ 	if (curth != thread) {
+ 		thread_unlock(thread);
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+index 3e35085..ba18c05 100644
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1921,6 +1921,8 @@ processor_set_tasks_with_flavor(
+ 	}
+ }
+ 
++TUNABLE(bool, piano_amp_ecore_bg, "piano-amp-ecore-bg", true);
++
+ #endif /* !SCHED_TEST_HARNESS */
+ 
+ pset_type_t
+@@ -1952,6 +1954,17 @@ recommended_pset_type(thread_t thread)
+ 		return pset_array[thread->th_bound_pset_id]->pset_type;
+ 	}
+ 
++#if !SCHED_TEST_HARNESS
++	if (piano_amp_ecore_bg) {
++		if (get_threadtask(thread) == kernel_task && thread->sched_pri < BASEPRI_RTQUEUES) {
++			return PSET_AMP_E;
++		}
++		if (thread->base_pri <= BASEPRI_UTILITY) {
++			return PSET_AMP_E;
++		}
++	}
++#endif /* !SCHED_TEST_HARNESS */
++
+ 	if (thread->base_pri <= MAXPRI_THROTTLE) {
+ 		if (os_atomic_load(&sched_perfctl_policy_bg, relaxed) != SCHED_PERFCTL_POLICY_FOLLOW_GROUP) {
+ 			return PSET_AMP_E;

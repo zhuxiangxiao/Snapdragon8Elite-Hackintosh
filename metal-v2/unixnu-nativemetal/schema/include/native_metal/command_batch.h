@@ -244,6 +244,18 @@ enum NmIbSegmentFlags {
 #define NM_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
 #define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
 #define NM_ATT_FLAG_HAS_SEPARATE_STENCIL (1u << 6)
+#define NM_ATT_FLAG_MEMORYLESS           (1u << 7)
+
+/* Optional 8-byte payload flags for NM_CMD_DRAW_INDEXED_PRIMITIVES[_INDIRECT].
+ * Declared as an unscoped enum (matching NM_IB_SEG_* above) so C and global C++
+ * callers (pm4-a830) get compile-time constants without macro-expanding
+ * `namespace nm::pm4 { constexpr uint32_t NM_PRIM_RESTART_FLAG_* }` in pm4-a740. */
+#ifndef NM_PRIM_RESTART_FLAG_DISABLE
+enum {
+    NM_PRIM_RESTART_FLAG_DISABLE      = 1u << 0,
+    NM_PRIM_RESTART_FLAG_CUSTOM_INDEX = 1u << 1,
+};
+#endif
 
 /* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
 #define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)

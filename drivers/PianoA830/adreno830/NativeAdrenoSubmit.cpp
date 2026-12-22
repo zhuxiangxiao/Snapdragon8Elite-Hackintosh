@@ -79,6 +79,17 @@ uint32_t NativeAdrenoSubmit::rangeActiveCountLocked(uint32_t range) const
     }
     return count;
 }
+uint32_t NativeAdrenoSubmit::appInflightStateLocked(uint32_t *oldest_fence) const
+{
+    uint32_t count=0,oldest=0;
+    for(const auto &job:jobs_) {
+        if(!job.active || job.queue/NativeAdrenoSubmitRangeQueues==0)continue;
+        ++count;
+        if(job.fence && (!oldest || atOrAfter(oldest,job.fence)))oldest=job.fence;
+    }
+    if(oldest_fence)*oldest_fence=oldest;
+    return count;
+}
 NativeAdrenoSubmit::Job *NativeAdrenoSubmit::slotLocked(uint32_t range)
 {
     if(!jobs_[range].active)return &jobs_[range];
@@ -233,6 +244,30 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         bool known=false;
         for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
         if(!known)handles[handle_count++]=buffer.handle;
+    }
+    /* Compositor-priority pacing: WindowServer (range 0) always enters the ring immediately,
+     * while non-compositor apps (range != 0) share a bounded global in-flight depth so heavy
+     * background apps cannot queue dozens of milliseconds of GPU work ahead of the compositor. */
+    if(range!=0) {
+        const uint32_t cap=__atomic_load_n(&app_inflight_cap_,__ATOMIC_ACQUIRE);
+        if(cap>0) {
+            uint32_t oldest_app_fence=0;
+            uint32_t app_active=appInflightStateLocked(&oldest_app_fence);
+            if(app_active>=cap) {
+                ++stats_.sweeps;
+                const IOReturn swept=retireCompletedLocked();
+                if(swept)return SUBMIT_REFUSE(Other,swept);
+                app_active=appInflightStateLocked(&oldest_app_fence);
+            }
+            if(app_active>=cap) {
+                if(retry_fence) {
+                    const uint32_t done=completedValue(),newest=ring_->lastSubmitted();
+                    *retry_fence=oldest_app_fence?oldest_app_fence:(atOrAfter(done,newest)?newest:NativeAdrenoNextFence(done));
+                }
+                ++stats_.retries;
+                return SUBMIT_REFUSE(QueueFull,NativeAdrenoSubmitRetry);
+            }
+        }
     }
     /* A job slot: the range's own one, or (range 0) a shared one. Completed jobs are retired here only when that finds none: the
      * fence interrupt's retire_call keeps the slots clean, the submit path does not walk the jobs (ARCHITECTURE 5.4). */

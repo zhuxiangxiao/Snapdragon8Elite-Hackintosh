@@ -560,17 +560,23 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         IOLockLock(g.lock);
         /* Nothing to serve: sleep until the render server's connection maps the page (or the doorbell rings). */
         while(!gMailboxOwner || !gMailboxMapped || !gMailboxWords)IOLockSleep(g.lock,&gMailboxDoorbell,THREAD_UNINT);
-        const uint64_t now=nowUs();
-        AbsoluteTime deadline=0;
 #ifdef ADRENO830_MACOS
-        /* 1 ms after a request and 16 ms otherwise was the pace before 2026-11-12 (piano-gpu-mailbox-poll=1 keeps it): now a look every
-         * 100 ms while the doorbell rings for the requests, and the display-off wait (board/PianoGpuIdle.h). */
-        (void)active_until;
-        clock_interval_to_deadline(gMailboxPace.waitMs(now,__atomic_load_n(&gMailboxDark,__ATOMIC_ACQUIRE)!=0),kMillisecondScale,&deadline);
+        const uint32_t rings_now=__atomic_load_n(&gMailboxRings,__ATOMIC_ACQUIRE);
+        const bool should_sleep=pianogpu::mailboxShouldSleep(rings_now,rings_seen,gMailboxWords[1],last,gMailboxWords[2]);
 #else
-        clock_interval_to_deadline(now<active_until?1:16,kMillisecondScale,&deadline);
+        const bool should_sleep=!(gMailboxWords[1]!=last && gMailboxWords[1]!=gMailboxWords[2]);
 #endif
-        IOLockSleepDeadline(g.lock,&gMailboxDoorbell,deadline,THREAD_UNINT);
+        if(should_sleep) {
+            const uint64_t now=nowUs();
+            AbsoluteTime deadline=0;
+#ifdef ADRENO830_MACOS
+            (void)active_until;
+            clock_interval_to_deadline(gMailboxPace.waitMs(now,__atomic_load_n(&gMailboxDark,__ATOMIC_ACQUIRE)!=0),kMillisecondScale,&deadline);
+#else
+            clock_interval_to_deadline(now<active_until?1:16,kMillisecondScale,&deadline);
+#endif
+            IOLockSleepDeadline(g.lock,&gMailboxDoorbell,deadline,THREAD_UNINT);
+        }
         AGXDeviceUserClient *owner=gMailboxOwner;
         if(owner)owner->retain();
         IOLockUnlock(g.lock);
@@ -588,7 +594,7 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
             if(gMailboxPace.request(nowUs(),rang)) {
                 char line[200];
                 snprintf(line,sizeof line,"mailbox: %s (%u requests found after a ring, %u without)%s",
-                         gMailboxPace.trusted()?"the render server rings the doorbell: a look every 100 ms, no 1 ms polling"
+                         gMailboxPace.trusted()?"the render server rings the doorbell: a look every 1000 ms, no 1 ms polling"
                                                :"requests without the doorbell: polled again (1 ms for a second after each, else 16 ms)",
                          gMailboxPace.rung,gMailboxPace.unrung,gMailboxPace.trusted()?"":"; trusted again only while one in 64 at most is unrung");
                 boot_progress_gpu_event(line);
@@ -702,9 +708,10 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,unsigned limit,const char *&why)
     const bool listed=!kernel && NativeAdrenoListNamesProcess(NativeAdrenoSandboxGrantList,name_,sizeof name_);
     bool decoder=false;
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (gpu/slots2): also on the 256 GiB table, whose decoder slot 63 nobody else takes (the 64 GiB table's slot 58 stays as
-     * it was: never handed out, the decoder takes an ordinary slot there). */
-    if(!kernel && (g.windows==NativeAdrenoClientWindows16G || g.windows==NativeAdrenoClientWindows256G)) {
+    /* UniXNU-piano (gpu/slots2): also on the 256 and 512 GiB tables, whose decoder slot 63 nobody else takes (the 64 GiB table's slot
+     * 58 stays as it was: never handed out, the decoder takes an ordinary slot there). */
+    if(!kernel && (g.windows==NativeAdrenoClientWindows16G || g.windows==NativeAdrenoClientWindows256G ||
+                   g.windows==NativeAdrenoClientWindows512G)) {
         proc_t process=current_proc();
         if(process && csproc_get_platform_binary(process))
             decoder=NativeAdrenoDecoderClient(true,cs_identity_get(process));
@@ -1013,8 +1020,10 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
     View *v=viewSlot(type);
     if(v && v->descriptor && v->token==type) {
         v->descriptor->retain();*memory=v->descriptor;*options=kIOMapAnywhere|cache;
-        if(NativeAdrenoMemory *b=live_?box_->core.memoryForToken(type):nullptr)
+        if(NativeAdrenoMemory *b=live_?box_->core.memoryForToken(type):nullptr) {
             if(b->unmapped())*options=kIOMapAnywhere|(b->writeCombined()?kIOMapWriteCombineCache:kIOMapDefaultCache);
+            else if(b->writeCombined())*options=kIOMapAnywhere|kIOMapWriteCombineCache;
+        }
         native_adreno_view_diag[2]=native_adreno_view_diag[2]+1;
         IOLockUnlock(lock_);
         return kIOReturnSuccess;
@@ -1057,7 +1066,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
                 } else {
                     v->token=type;v->descriptor=descriptor;descriptor->retain();
                     *memory=descriptor;
-                    *options=kIOMapAnywhere|cache;
+                    *options=kIOMapAnywhere|(backing->writeCombined()?kIOMapWriteCombineCache:cache);
                     native_adreno_view_diag[1]=native_adreno_view_diag[1]+1;
                     status=kIOReturnSuccess;
                 }
@@ -2454,6 +2463,7 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
         return kIOReturnNoMemory;
     }
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.windows=windows;
+    submit->setAppInflightCap(native_adreno_app_inflight_cap());
     g.input_bits=input_bits;g.output_bits=output_bits;g.service=service;
     /* The VM's phase and kind counters count from here on (pagani-gpu-kopt bit 5): the clients' mappings, which is what they are for. */
     native_adreno_vm_now_us=NativeAdrenoKoptOn(NativeAdrenoKoptVmClock)?nowUs:nullptr;
@@ -2539,6 +2549,17 @@ extern "C" uint32_t native_adreno_coherent_imports(void)
     /* Level 2 is a promise about GPU-written imports and own BOs (the plugin skips their invalidates): only with CachedCoherent published. */
     if(level==2 && !(g.info && (g.info->flags&NativeAdrenoDeviceCachedCoherent)))level=1;
     return level;
+}
+static uint32_t gAppInflightCap=2u;
+extern "C" uint32_t native_adreno_app_inflight_cap(void)
+{
+    return __atomic_load_n(&gAppInflightCap,__ATOMIC_ACQUIRE);
+}
+extern "C" void native_adreno_set_app_inflight_cap(uint32_t cap)
+{
+    if(cap>NativeAdrenoSubmitJobs)cap=NativeAdrenoSubmitJobs;
+    __atomic_store_n(&gAppInflightCap,cap,__ATOMIC_RELEASE);
+    if(g.submit)g.submit->setAppInflightCap(cap);
 }
 extern "C" uint32_t native_adreno_publish_stats(uint32_t *closed)
 {

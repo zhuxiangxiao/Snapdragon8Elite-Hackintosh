@@ -19,7 +19,8 @@ extern "C" {
 #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
 #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
 
-typedef struct NmAirCompiler NmAirCompiler;
+typedef struct NmAirCompiler     NmAirCompiler;
+typedef struct NmAirCompilerPool NmAirCompilerPool;
 
 typedef enum NmAirShaderStage {
     NM_AIR_STAGE_VERTEX   = 0,
@@ -58,8 +59,10 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_FS_DESC_SET_1   = 1u << 5, /* Emit Fragment bindless resources in desc_set=1 (SP_BINDLESS_BASE[1]) for VS/FS isolation */
     NM_AIR_FLAG_RASTER_SAMPLES_2 = 1u << 6, /* Render pipeline rasterSampleCount == 2 (air.get_num_samples) */
     NM_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
-    NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
-    NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+    NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8,  /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+    NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9,  /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+    NM_AIR_FLAG_TEX_MIP_TABLE    = 1u << 10, /* Redirect non-zero/dynamic LOD image writes to per-mip table slots 232..247 */
+    NM_AIR_FLAG_GFX_BUF_VA_TABLE = 1u << 11, /* Populate __nm_buf_va_table (UBO slot 31) on VS/FS graphics encoders */
 };
 
 enum NmAirReflectionFlags {
@@ -96,8 +99,10 @@ typedef enum NmAirBindingKind {
     NM_AIR_BIND_SAMPLER            = 5,
     NM_AIR_BIND_INLINE_SAMPLER     = 6,
     NM_AIR_BIND_FRAMEBUFFER_FETCH  = 7,
-    NM_AIR_BIND_ARGUMENT_BUFFER    = 8, /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
-    NM_AIR_BIND_VISIBLE_FN_TABLE   = 9, /* Metal visible_function_table at [[buffer(N)]] */
+    NM_AIR_BIND_ARGUMENT_BUFFER    = 8,  /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
+    NM_AIR_BIND_VISIBLE_FN_TABLE   = 9,  /* Metal visible_function_table at [[buffer(N)]] */
+    NM_AIR_BIND_ARGBUF_TP_PTR      = 10, /* Promoted read-only Tier-2 argbuf 64-bit buffer ptr -> TP L1 descriptor (slots 200..231) */
+    NM_AIR_BIND_TEX_MIP_TABLE      = 11, /* Per-mip image-store descriptor table (slots 232..247); metal_index=T, buffer_size=slot_count */
 } NmAirBindingKind;
 
 typedef enum NmAirAccessFlags {
@@ -579,6 +584,34 @@ void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
 NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                            const NmAirCompileRequest *req,
                            NmAirCompiledShader *out_shader);
+
+/* Bounded multi-slot AIR -> NIR -> IR3 compiler pool with 16 MiB stack persistent worker threads
+ * and deadlock-free VS || FS dual-stage parallel compilation.
+ * Runtime rollback switch: NM_V2_COMPILER_POOL=0 forces 1-slot inline serial execution on the caller thread;
+ * NATIVE_METAL_AIR_COMPILER_WORKERS=1..8 configures slot count (default 4 when max_workers == 0). */
+NmAirStatus nm_air_compiler_pool_create(uint32_t chip_id,
+                                        uint32_t max_workers,
+                                        NmAirCompilerPool **out_pool);
+void        nm_air_compiler_pool_destroy(NmAirCompilerPool *pool);
+uint32_t    nm_air_compiler_pool_worker_limit(const NmAirCompilerPool *pool);
+uint32_t    nm_air_compiler_pool_live_count(NmAirCompilerPool *pool);
+NmAirStatus nm_air_compiler_pool_touch(NmAirCompilerPool *pool, uint64_t now_ns);
+uint32_t    nm_air_compiler_pool_trim_idle(NmAirCompilerPool *pool,
+                                           uint64_t now_ns,
+                                           uint64_t idle_timeout_ns,
+                                           uint64_t *out_next_delay_ns);
+NmAirStatus nm_air_compiler_pool_compile(NmAirCompilerPool *pool,
+                                         uint64_t now_ns,
+                                         const NmAirCompileRequest *req,
+                                         NmAirCompiledShader *out_shader);
+void        nm_air_compiler_pool_compile_pair(NmAirCompilerPool *pool,
+                                              uint64_t now_ns,
+                                              const NmAirCompileRequest *req_a,
+                                              NmAirCompiledShader *out_a,
+                                              NmAirStatus *out_status_a,
+                                              const NmAirCompileRequest *req_b,
+                                              NmAirCompiledShader *out_b,
+                                              NmAirStatus *out_status_b);
 
 void        nm_air_shader_free(NmAirCompiledShader *shader);
 

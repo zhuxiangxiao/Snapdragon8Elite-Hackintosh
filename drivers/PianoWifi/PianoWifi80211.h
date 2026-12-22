@@ -1618,11 +1618,17 @@ IOReturn PianoWifi80211::ucRequest(IOExternalMethodArguments *args, bool large, 
   }
   if (cmd == kUcGetCmd && type == kScanResult && e == kErrEndOfResults) {
     uint32_t records = 0;
+    bool logEnd = false;
     IOLockLock(fLock);
     records = fUcScanRecords;
     fUcScanActive = false;
+    if (fScanLines < kScanLinesMax) {
+      ++fScanLines;
+      logEnd = true;
+    }
     IOLockUnlock(fLock);
-    note80211("%s: %u records served through the user client, list end 5", fIfName, unsigned(records));
+    if (logEnd)
+      note80211("%s: %u records served through the user client, list end 5", fIfName, unsigned(records));
   }
   const IOReturn result = e > 0 ? IOReturn(e) : kIOReturnError;
   if (!(cmd == kUcGetCmd && type == kScanResult && e == kErrEndOfResults))
@@ -1632,6 +1638,9 @@ IOReturn PianoWifi80211::ucRequest(IOExternalMethodArguments *args, bool large, 
 
 void PianoWifi80211::noteUserClient(const char *what, task_t task, uint32_t type, uint64_t calls)
 {
+  static uint32_t sUcOpenCloseLogs;
+  const uint32_t n = __atomic_add_fetch(&sUcOpenCloseLogs, 1u, __ATOMIC_RELAXED);
+  if (n > 24u && strncmp(what, "refused", 7) != 0) return;
   char name[32] = "?";
   int pid = -1;
   if (task) {
@@ -1649,6 +1658,9 @@ void PianoWifi80211::noteSelector(uint32_t selector, uint32_t inBytes, uint32_t 
                                   uint32_t outDescriptorBytes, uint32_t scalarIn, uint32_t scalarOut, uint32_t requestType,
                                   uint32_t answered, IOReturn result, uint64_t calls)
 {
+  static uint32_t sUcSelectorLogs;
+  const uint32_t n = __atomic_add_fetch(&sUcSelectorLogs, 1u, __ATOMIC_RELAXED);
+  if (n > 24u) return;
   if (requestType == ~0u)
     note80211("%s: selector %u type ? -> %#x; struct in %u (descriptor %u) out %u (descriptor %u), scalars in %u out %u, wrote %u, call %llu",
               fIfName, unsigned(selector), unsigned(result), unsigned(inBytes), unsigned(inDescriptorBytes), unsigned(outBytes),

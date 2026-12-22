@@ -377,11 +377,44 @@ static void failuresB() {
     }
     bootB();openB();qual.fault(A830QualSensor,gEnv.now);gEnv.now+=5000000000ull;qual.tick(gEnv.now,gpu(),board(100),true);CHECK(unsafe==1);
 }
+static void idleRelaxLeaseTransition() {
+    const piano_skin_temps cool=skinOf(20000);
+    bootFull();qual.daily();
+    // Daily mode self-arms once two fresh board rounds are cool:
+    for(unsigned i=0;i<55;++i)tickF(740,&cool);
+    CHECK(qual.ready() && qual.high() && !qual.reason());
+    driveF(240,740,&cool);
+    CHECK(dcvs.level()==14 && !qual.reason());
+
+    // Enter idle relax: current tick validates 100 ms active gap, then issues 2500 ms IdleLease for 1000 ms sleep.
+    qual.setNextIdleRelax(true);
+    tickF(600,&cool);
+    CHECK(qual.currentLeaseNs()==A830R3bThermal::IdleLease && !qual.reason());
+
+    // Mid-sleep (600 ms > 250 ms active Lease!) user wakes GPU and votes level 11: MUST NOT false-latch to 160 MHz!
+    gEnv.now+=600000000ull;
+    qual.checkLease(gEnv.now,A830ExitContext::Dcvs);
+    power.setTarget(11,10);
+    CHECK(!qual.reason() && !power.qualificationLatched() && power.targetLevel()==11);
+
+    // Qualification thread finishes its 1000 ms sleep (+400 ms = 1000 ms total) and returns to 100 ms active cadence:
+    qual.setNextIdleRelax(false);
+    gEnv.now+=400000000ull;
+    raw=Sm8750TsensValidBit|610u;
+    qual.tick(gEnv.now,gpu(),board(uint32_t(gEnv.now/5000000000ull)+1),true,false,&cool);
+    CHECK(!qual.reason() && qual.high() && qual.currentLeaseNs()==A830R3bThermal::Lease);
+
+    // Active 250 ms lease is immediately back in force: a 251 ms stall now trips A830QualSensor as required.
+    gEnv.now+=A830R3bThermal::Lease+1000000ull;
+    qual.checkLease(gEnv.now,A830ExitContext::Dcvs);
+    CHECK(qual.reason()==A830QualSensor);
+}
 #ifndef A830_R3B_ENTRY
 #define A830_R3B_ENTRY main
 #endif
 int A830_R3B_ENTRY() {
     pureBoundaries();topLevels();androidProfile();dockedProfile();bindNames();stepsAndBoard();failuresB();residencyBudget();
-    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park (%u checks)\n",gChecks);
+    idleRelaxLeaseTransition();
+    std::printf("PASS: R3b real policy/DCVS/power/recovery boundaries, thermal/board dwell, stale250/251, idle2500ms, strict off/low M9/late ACK, independent105 halt, external/boost/wake/park (%u checks)\n",gChecks);
     return 0;
 }

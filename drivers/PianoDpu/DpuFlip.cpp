@@ -112,7 +112,6 @@ void cleanBandMain(void *arg, wait_result_t)
   IOLockUnlock(gCleanLock);
   thread_terminate(current_thread());
 }
-uint64_t gCleanSplits = 0, gCleanInline = 0;
 uint32_t *gCleanThreadsLive[2] = {};   // the Hw's and the flipper's copies (the summary prints the flipper's)
 int cleanThreadsSysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
@@ -176,7 +175,6 @@ void cleanSplit(const uint8_t *p, size_t n, unsigned threads)
       IOLockLock(gCleanLock);
       --pending;
       IOLockUnlock(gCleanLock);
-      ++gCleanInline;
       cleanRange(work[i].p, work[i].n);
     }
   }
@@ -186,7 +184,6 @@ void cleanSplit(const uint8_t *p, size_t n, unsigned threads)
   while (pending) IOLockSleep(gCleanLock, (event_t)&pending, THREAD_UNINT);
   IOLockUnlock(gCleanLock);
   dsb();
-  ++gCleanSplits;
 }
 
 IOMemoryMap *mapIo(uint64_t pa, uint64_t bytes)
@@ -385,6 +382,45 @@ class KernelHw {
 
   // The tables: one physically contiguous, cacheable buffer (cleaned after every write), kept for the boot.
   IOBufferMemoryDescriptor *tableMemory = nullptr, *guardMemory = nullptr;
+  IOBufferMemoryDescriptor *cursorL3Memory = nullptr, *cursorSlotMemory[smmu::kCursorSlots] = {};
+  bool cursorSlotPrepared[smmu::kCursorSlots] = {};
+
+  bool allocCursorArena(uint64_t **l3Cpu, uint64_t *l3Pa, uint8_t *slotCpu[smmu::kCursorSlots],
+                        uint64_t *scratchPages, const char **why)
+  {
+    if (!contiguous(cursorL3Memory, 4096, l3Pa)) {
+      *why = "no contiguous L3 page";
+      return false;
+    }
+    *l3Cpu = static_cast<uint64_t *>(cursorL3Memory->getBytesNoCopy());
+    const uint64_t slotBytes = uint64_t(smmu::kCursorSlotPages) * 4096ull;
+    for (unsigned s = 0; s < smmu::kCursorSlots; ++s) {
+      if (!cursorSlotMemory[s])
+        cursorSlotMemory[s] = IOBufferMemoryDescriptor::inTaskWithOptions(
+            kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryMapperNone), slotBytes, 4096);
+      if (!cursorSlotMemory[s] || !cursorSlotMemory[s]->getBytesNoCopy()) {
+        *why = "no cursor slot buffer";
+        return false;
+      }
+      if (!cursorSlotPrepared[s]) {
+        if (cursorSlotMemory[s]->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+          *why = "cursor slot prepare failed";
+          return false;
+        }
+        cursorSlotPrepared[s] = true;
+      }
+      slotCpu[s] = static_cast<uint8_t *>(cursorSlotMemory[s]->getBytesNoCopy());
+      bzero(slotCpu[s], size_t(slotBytes));
+      cleanRange(slotCpu[s], size_t(slotBytes));
+      unsigned count = 0;
+      if (!listPages(cursorSlotMemory[s], scratchPages + s * smmu::kCursorSlotPages, smmu::kCursorSlotPages, &count, why) ||
+          count != smmu::kCursorSlotPages) {
+        *why = "cursor slot page count mismatch";
+        return false;
+      }
+    }
+    return true;
+  }
   bool contiguous(IOBufferMemoryDescriptor *&bmd, uint64_t bytes, uint64_t *pa)
   {
     if (!bmd)
@@ -590,6 +626,7 @@ constinit KernelHw gHw;
 constinit flip::Flipper<KernelHw> gFlipper(gHw);
 IOLock *volatile gLock;
 const OSSymbol *volatile gSymbol;
+const OSSymbol *volatile gCursorSymbol;
 const OSSymbol *volatile gVsyncSymbol;
 volatile bool gServing;            // step 4 ready: requests go to the engine (else refused without the lock)
 volatile bool gPanelPaused;        // under gLock: no flips or watch while timing is stopped
@@ -862,6 +899,41 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   return true;
 }
 
+bool cursorFunction(const OSSymbol *name, void *request, IOReturn *result)
+{
+  if (!name) return false;
+  const OSSymbol *ours = __atomic_load_n(&gCursorSymbol, __ATOMIC_ACQUIRE);
+  if (ours ? !name->isEqualTo(ours) : !name->isEqualTo(kPianoDpuCursorFunction)) return false;
+  PianoDpuCursorRequest *r = static_cast<PianoDpuCursorRequest *>(request);
+  *result = kIOReturnSuccess;
+  if (!r || r->size < sizeof(PianoDpuCursorRequest) || r->version != kPianoDpuCursorVersion) {
+    if (r && pianoDpuCursorResultFits(r->size)) r->result = kPianoDpuCursorVersionMismatch;
+    *result = kIOReturnBadArgument;
+    return true;
+  }
+  if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) {
+    r->result = kPianoDpuCursorOff;
+    r->latchUs = 0;
+    return true;
+  }
+  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+  IOLockLock(lock);
+  if (__atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE)) {
+    r->result = kPianoDpuCursorPaused;
+    r->latchUs = 0;
+    IOLockUnlock(lock);
+    return true;
+  }
+  const bool before = gFlipper.watching();
+  gFlipper.cursorRequest(*r);
+  observeCursorYieldLocked();
+  const bool after = gFlipper.watching();
+  if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+  IOLockUnlock(lock);
+  if (after && !before) gWatch.kick();
+  return true;
+}
+
 bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
 {
   if (!name) return false;
@@ -987,6 +1059,48 @@ void registerCleanSkipSysctl()
   sysctl_register_oid(&oid);
 }
 
+int hwCursorSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+  IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
+  if (!lock) return ENXIO;
+  IOLockLock(lock);
+  int value = gFlipper.cfg.hwCursor ? 1 : 0;
+  IOLockUnlock(lock);
+  const int err = sysctl_handle_int(oid, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (value != 0 && value != 1) return EINVAL;
+  IOLockLock(lock);
+  gFlipper.cfg.hwCursor = value != 0;
+  gFlipper.cursorHasStaged = false;
+  gFlipper.cursorStaged = {};
+  if (!gFlipper.cfg.hwCursor && !__atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE))
+    gFlipper.parkCursorNow();
+  if (gFlipper.state != flip::State::ready)
+    __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
+  observeCursorYieldLocked();
+  IOLockUnlock(lock);
+  note("DMA4 hardware cursor now %s (machdep.piano_dpu_hwcursor=%d)", value ? "on" : "off", value);
+  return 0;
+}
+
+void registerHwCursorSysctl()
+{
+  static bool registered = false;
+  if (registered) return;
+  registered = true;
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_dpu_hwcursor";
+  oid.oid_handler = hwCursorSysctl;
+  oid.oid_fmt = "I";
+  oid.oid_descr = "PianoDpu DMA4 hardware cursor plane (0 software fallback, 1 DMA4 overlay)";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
+
 }  // namespace
 
 void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel)
@@ -999,6 +1113,7 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   if (cfg.level > 4) cfg.level = 4;
   gCursorYield.reset(cursor_yield::kDefaultCursorPipeIndex, true);
   cfg.dpHoldsPipe = &dpHoldsCursorPipe;
+  cfg.hwCursor = bootArg("piano-dpu-hwcursor", 1) != 0;
   cfg.irq = bootArg("piano-dpu-irq", 1) != 0;
   cfg.clean = bootArg("piano-dpu-clean", 1);
   if (cfg.clean > 2) cfg.clean = 2;
@@ -1062,19 +1177,22 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   }
   IOLock *lock = flipTransactionLock();
   const OSSymbol *symbol = OSSymbol::withCStringNoCopy(kPianoDpuFlipFunction);
+  const OSSymbol *cursorSym = OSSymbol::withCStringNoCopy(kPianoDpuCursorFunction);
   const OSSymbol *vsyncSym = OSSymbol::withCStringNoCopy(kPianoDpuVsyncFunction);
-  if (!lock || !ensureIntrLock() || !symbol || !vsyncSym) {
+  if (!lock || !ensureIntrLock() || !symbol || !cursorSym || !vsyncSym) {
     stage(-6, "B1b: no lock");
     publish("failed: no lock");
     return;
   }
   __atomic_store_n(&gSymbol, symbol, __ATOMIC_RELEASE);
+  __atomic_store_n(&gCursorSymbol, cursorSym, __ATOMIC_RELEASE);
   __atomic_store_n(&gVsyncSymbol, vsyncSym, __ATOMIC_RELEASE);
   if (cfg.cleanSkip) {
     registerCleanSkipSysctl();
     note("piano-dpu-clean-skip=%u: %s policy; machdep.piano_dpu_clean_skip selects 0=full, 1=strict-wc, 2=pmap-wc",
          cfg.cleanSkip, cfg.cleanSkip >= 2 ? "pmap-WC" : "strict WC");
   }
+  if (cfg.level == 4) registerHwCursorSysctl();
   gFlipper.pages = static_cast<uint64_t *>(IOMalloc(smmu::kSlotPages * sizeof(uint64_t)));   // kept for the boot
   stage(7, cfg.level == 1 ? "B1b step 1: the boot framebuffer's addresses flushed again"
            : cfg.level == 2 ? "B1b step 2: the boot framebuffer shifted by 64 rows and back"
@@ -1083,6 +1201,17 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   IOLockLock(lock);
   const bool ok = gFlipper.ladder(s, m, identity);
   const bool ready = gFlipper.state == flip::State::ready;
+  if (ready && gFlipper.pages && gFlipper.path.cursorStage >= 0) {
+    uint64_t *l3Cpu = nullptr;
+    uint64_t l3Pa = 0;
+    uint8_t *slotCpu[smmu::kCursorSlots] = {};
+    const char *why = nullptr;
+    if (gHw.allocCursorArena(&l3Cpu, &l3Pa, slotCpu, gFlipper.pages, &why))
+      gFlipper.enableCursorArena(l3Cpu, l3Pa, slotCpu[0], gFlipper.pages,
+                                 slotCpu[1], gFlipper.pages + smmu::kCursorSlotPages);
+    else
+      note("hwcursor: kernel buffer allocation skipped (%s); software cursor remains available", why ? why : "?");
+  }
   if (ready) observeCursorYieldLocked();
   else gCursorYield.setPanelOnline(false);
   IOLockUnlock(lock);
@@ -1105,6 +1234,8 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     const uint32_t seen = gWatch.now();   // before the look: a surface shown after it wakes the wait below
     IOLockLock(lock);
     const bool paused = __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE);
+    if (!paused && gCursorYield.flipNeedsCursorParkCommit() && gFlipper.hwCursorActive())
+      gFlipper.parkCursorNow();
     observeCursorYieldLocked();
     if (!paused) gFlipper.watch();
     const bool watching = !paused && gFlipper.watching();

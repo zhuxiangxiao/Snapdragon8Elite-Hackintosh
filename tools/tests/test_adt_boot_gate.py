@@ -72,8 +72,13 @@ def pack(node):
     return out
 
 
+SYNTHETIC_SERIAL_32B = b"DVMPIANO001".ljust(32, b"\x00")
+SYNTHETIC_UDID_16B = bytes.fromhex("0123456789abcdef0123456789abcdef")
+
+
 def synth_adt(model=b"Mac17,11", fixups=fixups_bytes(TEXT_FIXUPS), no_effaceable=True,
-              root_matching=True, boot_args=True, nvram=True, chip_id=None, extra_chosen=()):
+              root_matching=True, boot_args=True, nvram=True, chip_id=None, extra_chosen=(),
+              serial=SYNTHETIC_SERIAL_32B, udid=SYNTHETIC_UDID_16B):
     chosen_props = [("name", b"chosen\0")]
     if fixups is not None:
         chosen_props.append(("text-fixups", fixups))
@@ -87,6 +92,8 @@ def synth_adt(model=b"Mac17,11", fixups=fixups_bytes(TEXT_FIXUPS), no_effaceable
         chosen_props += [("nvram-bank-size", struct.pack("<I", len(bank))),
                          ("nvram-proxy-data", bank),
                          ("nvram-raw", struct.pack("<I", 0))]
+    if udid is not None:
+        chosen_props.append(("unique-device-id", udid))
     if chip_id is not None:
         chosen_props.append(("unique-chip-id", chip_id))
     chosen_props += list(extra_chosen)
@@ -96,7 +103,10 @@ def synth_adt(model=b"Mac17,11", fixups=fixups_bytes(TEXT_FIXUPS), no_effaceable
     defaults_props.append(("fp-identity-scrambler-version", struct.pack("<I", 2)))
     product = ([("name", b"product\0"),
                 ("product-soc-name", b"Snapdragon 8 Elite\0")], [])
-    return pack(([("model", model + b"\0")],
+    root_props = [("model", model + b"\0")]
+    if serial is not None:
+        root_props.append(("serial-number", serial))
+    return pack((root_props,
                  [(chosen_props, []), (defaults_props, []), product]))
 
 
@@ -175,9 +185,15 @@ class K273TomlParity(unittest.TestCase):
         self.assertEqual(encoded.count(b"\x00"), 14)
 
     def test_required_273_defaults_and_product_values(self):
+        self.assertEqual(self.config["adt"]["root"]["string"]["model"], "Mac17,11")
         defaults = self.config["adt"]["defaults"]["u32"]
         self.assertEqual(defaults["no-effaceable-storage"], 1)
         self.assertEqual(defaults["fp-identity-scrambler-version"], 2)
+        product_str = self.config["adt"]["product"]["string"]
+        self.assertEqual(product_str["product-name"], "Xiaomi Pad 8 Pro")
+        self.assertEqual(product_str["product-description"], "Xiaomi Pad 8 Pro")
+        chosen_bytes = self.config["adt"]["chosen"]["bytes"]
+        self.assertEqual(len(bytes.fromhex(chosen_bytes["unique-device-id"])), 16)
         product = self.config["adt"]["product"]["u32"]
         self.assertEqual(product["artwork-device-subtype"], 0x7c2)
         self.assertEqual(product["has-round-cornered-mac-display"], 1)
@@ -274,6 +290,19 @@ class Gate6aRequiredProperties(unittest.TestCase):
         ok, detail = gates.gate6a_adt_boot_properties(adt)
         self.assertFalse(ok)
         self.assertIn("nvram-raw", detail)
+
+    def test_unpadded_or_missing_serial_number_fails(self):
+        for bad_serial in (None, b"DVMPIANO001\x00", b"\x00" * 32, b"A" * 32,
+                           b"DVMPIANO001\x00" + b"X" + b"\x00" * 19):
+            ok, detail = gates.gate6a_adt_boot_properties(synth_adt(serial=bad_serial))
+            self.assertFalse(ok, f"expected Gate 6A rejection for serial={bad_serial!r}")
+            self.assertIn("/:serial-number", detail)
+
+    def test_missing_or_zero_unique_device_id_fails(self):
+        for bad_udid in (None, bytes(16), b"\x01" * 15, b"\x01" * 17):
+            ok, detail = gates.gate6a_adt_boot_properties(synth_adt(udid=bad_udid))
+            self.assertFalse(ok, f"expected Gate 6A rejection for udid len={None if bad_udid is None else len(bad_udid)}")
+            self.assertIn("/chosen:unique-device-id", detail)
 
     def test_non_273_model_skips(self):
         ok, detail = gates.gate6a_adt_boot_properties(synth_adt(model=b"VirtualMac2,1"))

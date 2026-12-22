@@ -85,7 +85,8 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
       dom[d].levels[i].khz = kTable[d][i];
       dom[d].levels[i].key = i;
     }
-    sched[d].rateLimitAbs = uint64_t(schedutil::rateLimitUs(dom[d])) * kTicksPerUs;
+    sched[d].upRateLimitAbs = uint64_t(schedutil::rateLimitUs(dom[d])) * kTicksPerUs;
+    sched[d].downRateLimitAbs = uint64_t(schedutil::rateLimitUs(dom[d])) * kTicksPerUs;
     sched[d].nextLevel = policy == Policy::max ? 15u : 0u;
     sched[d].maxLevel = 15u;
   }
@@ -164,7 +165,7 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
       if (off) off->core = -1;
       if (on) { on->core = int(c); on->last = int(c); }
       running[c] = next[c];
-      if (policy == Policy::task && sched[d].shouldUpdate(now)) {
+      if (policy == Policy::task && sched[d].shouldUpdate(now, true)) {
         const uint32_t reqKhz = tracker.domainDemandKhz(domainMask[d], now, curKhz, maxKhz);
         unsigned target = scmi::slowestAtLeast(dom[d], reqKhz);
         const uint32_t curTarget = sched[d].nextLevel;
@@ -281,6 +282,8 @@ int main()
     check(schedutil::rateLimitUs(d) == 1500u, "rateLimitUs defaults to 1.5x CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS (1500 us)");
     d.levels[15].latencyUs = 30;
     check(schedutil::rateLimitUs(d) == 45u, "rateLimitUs derives 1.5x SM8750 30 us latency (45 us)");
+    check(schedutil::upRateLimitUs(d) == 500u, "upRateLimitUs floors at 500 us");
+    check(schedutil::downRateLimitUs(d) == 5000u, "downRateLimitUs floors at 5000 us");
     d.levels[15].latencyUs = 800;
     check(schedutil::rateLimitUs(d) == 1200u, "rateLimitUs derives 1.5x domain max-OPP latency");
     d.rateLimitUs = 2000;
@@ -289,7 +292,8 @@ int main()
   }
   {
     schedutil::SchedutilDomain sd{};
-    sd.rateLimitAbs = 100;
+    sd.upRateLimitAbs = 100;
+    sd.downRateLimitAbs = 100;
     sd.maxLevel = 6;
     scmi::Domain dom{};
     dom.count = 16;

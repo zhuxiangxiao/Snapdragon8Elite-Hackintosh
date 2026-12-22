@@ -12,13 +12,14 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    access_flags, as_bytes, device_flags, manifest_flags, method, params_flags, status_page,
-    NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+    access_flags, as_bytes, device_flags, manifest_flags, method, params_flags,
+    status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
-    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiQueueReply,
-    NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit, NativeAdrenoAbiSubmitAccessLegacy,
-    NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
+    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiFencePage, NativeAdrenoAbiParams,
+    NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
+    NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitManifest,
+    NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
     NativeAdrenoAbiSurfaceGenQuery,
     NativeAdrenoAbiSurfaceGenReply, NativeAdrenoAbiTimestamp, NativeAdrenoAbiWaitFence,
     NativeAdrenoSharedStatus, NgpMode, NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES,
@@ -77,8 +78,18 @@ pub trait XnuAdrenoTransport: Send {
         None
     }
 
-    /// Unmaps a previously mapped shared status page.
+    /// Maps the `PianoA830` read-only retired-fence page (`NativeAdrenoFencePageType = 0x464E`, `'FNC1'`).
+    fn map_fence_page(&mut self) -> Option<*const NativeAdrenoAbiFencePage> {
+        None
+    }
+
+    /// Unmaps a previously mapped shared status or `'FNC1'` fence page.
     fn unmap_status_page(&mut self, _ptr: *const NativeAdrenoSharedStatus) {}
+
+    /// Kernel `AGXAccelerator` `"NativeAdrenoCoherentImports"` level (`0`=none, `1`=GPU-RO coherent, `2`=RO+RW).
+    fn coherent_imports_level(&self) -> u32 {
+        0
+    }
 }
 
 // ============================================================================
@@ -92,7 +103,7 @@ pub mod iokit {
 
     use super::*;
     use crate::abi::{
-        as_bytes, NativeAdrenoAbiWaitFence, NATIVE_ADRENO_PLUGIN_OPEN_TYPE,
+        as_bytes, fence_page, NativeAdrenoAbiWaitFence, NATIVE_ADRENO_PLUGIN_OPEN_TYPE,
         NATIVE_ADRENO_TUNNEL_MAGIC,
     };
 
@@ -139,6 +150,62 @@ pub mod iokit {
             from_task: MachPort,
             at_address: MachVmAddress,
         ) -> KernReturn;
+        fn IORegistryEntryCreateCFProperty(
+            entry: IoService,
+            key: *const core::ffi::c_void,
+            allocator: *const core::ffi::c_void,
+            options: u32,
+        ) -> *const core::ffi::c_void;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const core::ffi::c_void,
+            c_str: *const core::ffi::c_char,
+            encoding: u32,
+        ) -> *const core::ffi::c_void;
+        fn CFNumberGetValue(
+            number: *const core::ffi::c_void,
+            the_type: isize,
+            value_ptr: *mut core::ffi::c_void,
+        ) -> u8;
+        fn CFGetTypeID(cf: *const core::ffi::c_void) -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFRelease(cf: *const core::ffi::c_void);
+    }
+
+    fn query_coherent_imports_level(service: IoService) -> u32 {
+        const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+        const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+        if service == 0 {
+            return 0;
+        }
+        unsafe {
+            let key = CFStringCreateWithCString(
+                core::ptr::null(),
+                c"NativeAdrenoCoherentImports".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if key.is_null() {
+                return 0;
+            }
+            let prop = IORegistryEntryCreateCFProperty(service, key, core::ptr::null(), 0);
+            CFRelease(key);
+            if prop.is_null() {
+                return 0;
+            }
+            let mut val: i64 = 0;
+            if CFGetTypeID(prop) == CFNumberGetTypeID() {
+                let _ = CFNumberGetValue(
+                    prop,
+                    K_CF_NUMBER_SINT64_TYPE,
+                    (&mut val as *mut i64).cast::<core::ffi::c_void>(),
+                );
+            }
+            CFRelease(prop);
+            if val > 0 { (val as u32).min(2) } else { 0 }
+        }
     }
 
     enum TransportChannel {
@@ -149,10 +216,134 @@ pub mod iokit {
     pub struct IoKitAdrenoTransport {
         connect: IoConnect,
         channel: TransportChannel,
+        coherent_imports_level: u32,
     }
 
     // SAFETY: Exclusively owned behind `&mut self` (and `Mutex` in `NmV2Device`).
     unsafe impl Send for IoKitAdrenoTransport {}
+
+    /// Executes an arbitrary `Tunnel`-mode ABI call directly on an IOKit `io_connect_t` without
+    /// requiring `&mut IoKitAdrenoTransport` so blocking `BO_ALLOC` / `BO_CPU_MAP` / `BO_IMPORT` /
+    /// `BO_MAP` / `GET_STATUS` traps run outside `DeviceInner`'s mutex.
+    pub fn call_tunnel_raw(
+        connect: IoConnect,
+        selector: u32,
+        abi_method: u32,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> Result<usize, XnuAdrenoError> {
+        let total_len = 8 + input.len();
+        // G-P0-1: 4224 B covers full 4088 B SubmitManifest without 4 KiB stack zeroing or Vec alloc!
+        let mut stack_buf = [core::mem::MaybeUninit::<u8>::uninit(); 4224];
+        let mut heap_buf: Vec<u8>;
+        let send_slice: &[u8] = if total_len <= stack_buf.len() {
+            unsafe {
+                let dst = stack_buf.as_mut_ptr().cast::<u8>();
+                core::ptr::copy_nonoverlapping(
+                    NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes().as_ptr(),
+                    dst,
+                    4,
+                );
+                core::ptr::copy_nonoverlapping(abi_method.to_le_bytes().as_ptr(), dst.add(4), 4);
+                if !input.is_empty() {
+                    core::ptr::copy_nonoverlapping(input.as_ptr(), dst.add(8), input.len());
+                }
+                core::slice::from_raw_parts(dst, total_len)
+            }
+        } else {
+            heap_buf = Vec::with_capacity(total_len);
+            heap_buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
+            heap_buf.extend_from_slice(&abi_method.to_le_bytes());
+            heap_buf.extend_from_slice(input);
+            &heap_buf
+        };
+        let mut out_len = output.len();
+        let (out_ptr, out_len_ptr) = if out_len == 0 {
+            (core::ptr::null_mut(), core::ptr::null_mut())
+        } else {
+            (output.as_mut_ptr(), &mut out_len as *mut usize)
+        };
+        let kr: IoReturn = unsafe {
+            IOConnectCallStructMethod(
+                connect,
+                selector,
+                send_slice.as_ptr(),
+                send_slice.len(),
+                out_ptr,
+                out_len_ptr,
+            )
+        };
+        if kr != KERN_SUCCESS {
+            return Err(XnuAdrenoError::IoKitError {
+                method: abi_method,
+                status: kr,
+            });
+        }
+        Ok(out_len)
+    }
+
+    /// Maps a BO CPU view (`IOConnectMapMemory64`) directly on a `Tunnel`-mode IOKit connection
+    /// without requiring mutable access to the owning transport or holding `DeviceInner`.
+    pub fn map_cpu_view_raw(
+        connect: IoConnect,
+        token: u32,
+    ) -> Result<(*mut u8, usize), XnuAdrenoError> {
+        let mut addr: MachVmAddress = 0;
+        let mut size: MachVmSize = 0;
+        let kr = unsafe {
+            IOConnectMapMemory64(
+                connect,
+                token,
+                mach_task_self(),
+                &mut addr,
+                &mut size,
+                K_IO_MAP_ANYWHERE,
+            )
+        };
+        if kr != KERN_SUCCESS || addr == 0 || size == 0 {
+            return Err(XnuAdrenoError::IoKitError {
+                method: method::BO_CPU_MAP,
+                status: kr,
+            });
+        }
+        Ok((addr as *mut u8, size as usize))
+    }
+
+    /// Unmaps a previously mapped BO CPU view directly on a `Tunnel`-mode IOKit connection
+    /// without holding `DeviceInner`'s mutex.
+    pub fn unmap_cpu_view_raw(
+        connect: IoConnect,
+        token: u32,
+        addr: *mut u8,
+    ) -> Result<(), XnuAdrenoError> {
+        let kr = unsafe {
+            IOConnectUnmapMemory64(connect, token, mach_task_self(), addr as MachVmAddress)
+        };
+        if kr != KERN_SUCCESS {
+            return Err(XnuAdrenoError::IoKitError {
+                method: method::BO_CPU_UNMAP,
+                status: kr,
+            });
+        }
+        Ok(())
+    }
+
+    /// Fetches `NativeAdrenoAbiStatus` (`GET_STATUS`) directly on `(connect, selector)` outside
+    /// `DeviceInner`'s mutex.
+    pub fn poll_status_tunnel_raw(
+        connect: IoConnect,
+        selector: u32,
+    ) -> Result<crate::abi::NativeAdrenoAbiStatus, XnuAdrenoError> {
+        let mut st = crate::abi::NativeAdrenoAbiStatus::default();
+        let out_bytes = unsafe {
+            core::slice::from_raw_parts_mut(
+                (&mut st as *mut crate::abi::NativeAdrenoAbiStatus).cast::<u8>(),
+                core::mem::size_of::<crate::abi::NativeAdrenoAbiStatus>(),
+            )
+        };
+        call_tunnel_raw(connect, selector, method::GET_STATUS, &[], out_bytes)?;
+        Ok(st)
+    }
 
     /// Executes `NativeAdrenoMethodWaitFence` directly on a `Tunnel`-mode IOKit connection
     /// without requiring mutable access to the owning transport, matching `NativeAdrenoPublish.cpp:847`
@@ -211,6 +402,7 @@ pub mod iokit {
             if kr != KERN_SUCCESS || connect == 0 {
                 return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
             }
+            let coherent_imports_level = query_coherent_imports_level(accelerator_service);
 
             let mut probe_hdr = [0u8; 8];
             probe_hdr[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
@@ -234,6 +426,7 @@ pub mod iokit {
                 return Ok(Self {
                     connect,
                     channel: TransportChannel::Tunnel { selector },
+                    coherent_imports_level,
                 });
             }
 
@@ -262,6 +455,7 @@ pub mod iokit {
                             seq: 0,
                             poisoned: false,
                         },
+                        coherent_imports_level,
                     });
                 }
                 unsafe {
@@ -410,47 +604,7 @@ pub mod iokit {
                     Self::call_mailbox(*base, seq, poisoned, abi_method, input, output)
                 }
                 TransportChannel::Tunnel { selector } => {
-                    let total_len = 8 + input.len();
-                    let mut stack_buf = [0u8; 4096];
-                    let mut heap_buf: Vec<u8>;
-                    let send_slice: &[u8] = if total_len <= stack_buf.len() {
-                        stack_buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
-                        stack_buf[4..8].copy_from_slice(&abi_method.to_le_bytes());
-                        if !input.is_empty() {
-                            stack_buf[8..total_len].copy_from_slice(input);
-                        }
-                        &stack_buf[..total_len]
-                    } else {
-                        heap_buf = Vec::with_capacity(total_len);
-                        heap_buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
-                        heap_buf.extend_from_slice(&abi_method.to_le_bytes());
-                        heap_buf.extend_from_slice(input);
-                        &heap_buf
-                    };
-
-                    let mut out_len = output.len();
-                    let (out_ptr, out_len_ptr) = if out_len == 0 {
-                        (core::ptr::null_mut(), core::ptr::null_mut())
-                    } else {
-                        (output.as_mut_ptr(), &mut out_len as *mut usize)
-                    };
-                    let kr: IoReturn = unsafe {
-                        IOConnectCallStructMethod(
-                            self.connect,
-                            *selector,
-                            send_slice.as_ptr(),
-                            send_slice.len(),
-                            out_ptr,
-                            out_len_ptr,
-                        )
-                    };
-                    if kr != KERN_SUCCESS {
-                        return Err(XnuAdrenoError::IoKitError {
-                            method: abi_method,
-                            status: kr,
-                        });
-                    }
-                    Ok(out_len)
+                    call_tunnel_raw(self.connect, *selector, abi_method, input, output)
                 }
             }
         }
@@ -538,17 +692,75 @@ pub mod iokit {
             Some(ptr)
         }
 
-        fn unmap_status_page(&mut self, ptr: *const NativeAdrenoSharedStatus) {
-            if !ptr.is_null() && self.connect != 0 {
+        fn map_fence_page(&mut self) -> Option<*const NativeAdrenoAbiFencePage> {
+            let mut addr: MachVmAddress = 0;
+            let mut size: MachVmSize = 0;
+            let kr = unsafe {
+                IOConnectMapMemory64(
+                    self.connect,
+                    fence_page::MEMORY_TYPE,
+                    mach_task_self(),
+                    &mut addr,
+                    &mut size,
+                    K_IO_MAP_ANYWHERE,
+                )
+            };
+            if kr != KERN_SUCCESS || addr == 0 {
+                return None;
+            }
+            if (size as usize) < size_of::<NativeAdrenoAbiFencePage>() {
                 unsafe {
                     let _ = IOConnectUnmapMemory64(
                         self.connect,
-                        status_page::MEMORY_TYPE,
+                        fence_page::MEMORY_TYPE,
+                        mach_task_self(),
+                        addr,
+                    );
+                }
+                return None;
+            }
+            let ptr = addr as *const NativeAdrenoAbiFencePage;
+            let (magic, version) = unsafe {
+                (
+                    core::ptr::read_volatile(&(*ptr).magic),
+                    core::ptr::read_volatile(&(*ptr).version),
+                )
+            };
+            if magic != fence_page::MAGIC || version != fence_page::VERSION {
+                unsafe {
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        fence_page::MEMORY_TYPE,
+                        mach_task_self(),
+                        addr,
+                    );
+                }
+                return None;
+            }
+            Some(ptr)
+        }
+
+        fn unmap_status_page(&mut self, ptr: *const NativeAdrenoSharedStatus) {
+            if !ptr.is_null() && self.connect != 0 {
+                unsafe {
+                    let magic = core::ptr::read_volatile(&(*ptr).magic);
+                    let mem_type = if magic == fence_page::MAGIC {
+                        fence_page::MEMORY_TYPE
+                    } else {
+                        status_page::MEMORY_TYPE
+                    };
+                    let _ = IOConnectUnmapMemory64(
+                        self.connect,
+                        mem_type,
                         mach_task_self(),
                         ptr as MachVmAddress,
                     );
                 }
             }
+        }
+
+        fn coherent_imports_level(&self) -> u32 {
+            self.coherent_imports_level
         }
     }
 }

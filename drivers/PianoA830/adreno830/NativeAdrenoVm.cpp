@@ -14,6 +14,14 @@ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_a
 #else
 #include <IOKit/IOLocks.h>
 #endif
+/* The poison diagnostic and the stream-fault guard are kernel-only: the host unit tests compile this
+ * file into standalone binaries that link neither Adreno830Start.cpp nor A830PowerState.cpp. */
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+#include "Adreno830Status.h"
+#include "A830PowerState.h"
+extern "C" uint32_t adreno830_smmu_tlb_timeouts(void);
+extern "C" int snprintf(char *,size_t,const char *,...) __attribute__((format(printf,3,4)));
+#endif
 /* The effective coherence level of ARCHITECTURE 4.14.1 (NativeAdrenoVm::setCoherence): 0 none, 1 GPU-read-only imports
  * write-back inner-shareable, 2 also GPU-written imports and own BOs mapped write-back. Counters: maintenance passes skipped for
  * coherent mappings at map, unmap, submission and completion. */
@@ -108,10 +116,41 @@ struct PhaseClock {
  * owned streams FAULT (their SMRs stay valid, so the SIDs stay blocked). Only this path poisons; no fault status does. */
 IOReturn NativeAdrenoVm::fail(ArmSmmu4KStatus status)
 {
+    const bool was_poisoned=poisoned_;
     poisoned_=true;result_.operation=status;result_.complete=false;
     for(size_t i=0;mappings_ && i<high_;++i)if(mappings_[i].memory)mappings_[i].memory->quarantine();
     for(auto &r:regions_)if(r.arena) {r.tables->quarantine();r.state->poisoned=1;}
     if(paged_) {for(size_t i=0;i<pg_->chunk_count;++i)pg_->chunks[i].quarantine();pg_->space.poisoned=1;}   /* GPU-PAGED P1: every table page kept */
+#if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
+    A830PowerState *power=adreno830_power_state();
+    if(!was_poisoned) {
+        const uint64_t pend=paged_ && pg_?(pg_->sweep?UINT64_MAX:pg_->trim_count):0;
+        const uint64_t l2b=paged_ && pg_?pg_->space.counters.l2_blocks:0;
+        const uint64_t l2p=paged_ && pg_?pg_->space.counters.l2_blocks_peak:0;
+        char line[160];
+        snprintf(line,sizeof line,
+            "vm poison: cb%u status=%d stage=%u phase=%d cx=%d slumber=%u/%u tlb_to=%u pend=%llu l2b=%llu/%llu",
+            bank_,int(status),unsigned(native_adreno_trace_stage),
+            power?int(power->phase()):-1,power?int(power->cxOn()):-1,
+            power?power->stats().entries:0u,power?power->stats().wakes:0u,
+            adreno830_smmu_tlb_timeouts(),
+            (unsigned long long)pend,(unsigned long long)l2b,(unsigned long long)l2p);
+        boot_progress_gpu_event(line);
+    }
+    if(has_programmer_) {
+        if(!power || power->accessBegin(false)) {
+            result_.quarantine=programmer_.fault(programmer_.cookie,bank_,streams_,stream_count_)==kIOReturnSuccess?
+                ArmSmmu4KSuccess:ArmSmmu4KIoError;
+            if(power)power->accessEnd(false);
+        } else {
+            result_.quarantine=ArmSmmu4KIoError;
+        }
+    } else if(kit_streams_) {
+        ArmSmmu4KStreamResult routes;
+        result_.quarantine=ArmSmmu4KFaultStreams(&io_,kit_streams_,&routes);
+    }
+#else
+    (void)was_poisoned;
     if(has_programmer_)
         result_.quarantine=programmer_.fault(programmer_.cookie,bank_,streams_,stream_count_)==kIOReturnSuccess?
             ArmSmmu4KSuccess:ArmSmmu4KIoError;
@@ -119,6 +158,7 @@ IOReturn NativeAdrenoVm::fail(ArmSmmu4KStatus status)
         ArmSmmu4KStreamResult routes;
         result_.quarantine=ArmSmmu4KFaultStreams(&io_,kit_streams_,&routes);
     }
+#endif
     return kIOReturnIOError;
 }
 IOReturn NativeAdrenoVm::attachCommon(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *context,const NativeAdrenoVmRegion *lower,
@@ -1571,7 +1611,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     /* Reserve, then commit: the table pages this map needs, from the free list, before the device reference and the record. */
     size_t need=0;
     ArmSmmu4KStatus status=ArmSmmu4KPagedNeed(&pg_->space,iova,bytes,&need);
-    if(status==ArmSmmu4KOverlap)return fail(ArmSmmu4KStateMismatch);   /* a valid leaf where no record is: tables and records disagree */
+    if(status==ArmSmmu4KOverlap) {native_adreno_trace_stage=20;return fail(ArmSmmu4KStateMismatch);}   /* a valid leaf where no record is: tables and records disagree */
     if(status)return VM_REFUSE(Aperture,kIOReturnBadArgument,iova,bytes,pg_->config.aperture,memory);
     if(pg_->space.counters.table_pages+need>pg_->config.table_cap_pages) {
         ++pg_->stats.refused_tables;
@@ -1591,7 +1631,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     for(size_t i=free_hint_;i<NativeAdrenoVmMaxObjects;++i)if(!mappings_[i].memory) {
         record=&mappings_[i];free_hint_=i+1;if(high_<i+1)high_=i+1;break;
     }
-    if(!record) {ArmSmmu4KPagedCancel(&pg_->space,&reservation);memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
+    if(!record) {native_adreno_trace_stage=21;ArmSmmu4KPagedCancel(&pg_->space,&reservation);memory->quarantine();return fail(ArmSmmu4KStateMismatch);}
     *record=Mapping{};
     record->memory=memory;record->iova=iova;record->spans=1;record->permissions=permissions;
     record->writeback=writeback;record->shareability=shareability;record->render=render;
@@ -1601,7 +1641,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     if(coherentMapping(writeback))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
     else if(!memory->scanout()) {
         checked=memory->publishForDevice(0,bytes,permissions&ArmSmmu4KWrite,distrust_write_combined_);
-        if(checked) {ArmSmmu4KPagedCancel(&pg_->space,&reservation);return fail(ArmSmmu4KIoError);}
+        if(checked) {native_adreno_trace_stage=22;ArmSmmu4KPagedCancel(&pg_->space,&reservation);return fail(ArmSmmu4KIoError);}
     }
     clock.lap(0,2);
     PagedSpans cursor={memory->spans(),memory->spanCount(),0};
@@ -1610,11 +1650,11 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     ArmSmmu4KPagedPlan plan;
     status=ArmSmmu4KPagedMap(&pg_->space,&reservation,iova,bytes,&runs,&attrs,&plan);
     ArmSmmu4KPagedCancel(&pg_->space,&reservation);   /* what the map did not take (nothing, as Need counted it) */
-    if(status)return fail(status);
+    if(status) {native_adreno_trace_stage=23;return fail(status);}
     if(sync_after_map_) {
         ArmSmmu4KProgramResult synced;
         const ArmSmmu4KStatus sync=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
-        if(sync)return fail(sync);
+        if(sync) {native_adreno_trace_stage=24;return fail(sync);}
         NativeAdrenoP0bAdd(&native_adreno_p0b_tlbi[0],1);
     }
     clock.lap(0,3);
@@ -1711,21 +1751,26 @@ void NativeAdrenoVm::noteTrim(uint64_t iova,uint64_t bytes)
     if(pg_->trim_count>=NativeAdrenoVmPagedTrimRanges) {pg_->sweep=true;pg_->sweep_cursor=0;pg_->trim_count=0;++pg_->stats.trim_full;return;}
     pg_->trim[pg_->trim_count++]={lo,hi-lo};
 }
-/* The unmap's table half: the leaves of the record's range cleared (no table unlinked, so the plan never depends on the walk caches:
- * the TLB rule of REPLAY.md), TLBIVAL of <= 512 pages or TLBIASID, one TLBSYNC; a range that left tables empty is noted for the tick. */
+/* The unmap's table half: the leaves (and any L2 2 MiB blocks) of the record's range cleared (no table page is unlinked here,
+ * capacity = 0, so plan.retired is always 0; clearing or splitting an L2 2 MiB block sets plan.walk = 1 with kind Asid so walk/block
+ * TLBs are invalidated), TLBIVAL of <= 512 4 KiB pages or TLBIASID, one TLBSYNC; empty tables are noted for the tick. */
 IOReturn NativeAdrenoVm::unmapPagedTables(const Mapping &record,size_t at)
 {
     const uint64_t bytes=record.memory->bytes();
     const size_t slot=size_t(&record-mappings_);
+    native_adreno_trace_stage=120;
     if(at>=spanCount() || ranges_[at].iova!=record.iova || ranges_[at].bytes!=bytes || ranges_[at].physical!=slot ||
         ranges_[at].permissions!=record.permissions || ranges_[at].writeback!=record.writeback || ranges_[at].shareability!=record.shareability)
         return fail(ArmSmmu4KStateMismatch);
     const ArmSmmu4KPagedAttrs expect={record.permissions,record.writeback,record.shareability};
     ArmSmmu4KPagedPlan plan;
+    native_adreno_trace_stage=121;
     ArmSmmu4KStatus status=ArmSmmu4KPagedUnmap(&pg_->space,record.iova,bytes,&expect,nullptr,0,&plan);
     if(status)return fail(status);
-    if(plan.walk || plan.retired)return fail(ArmSmmu4KStateMismatch);
+    native_adreno_trace_stage=122;
+    if(plan.retired)return fail(ArmSmmu4KStateMismatch);
     ArmSmmu4KProgramResult synced;
+    native_adreno_trace_stage=123;
     if(plan.kind==ArmSmmu4KPagedTlbPages) {
         const ArmSmmu4KRange r={plan.iova,0,plan.pages*UINT64_C(4096),record.permissions,record.writeback,record.shareability};
         status=ArmSmmu4KSyncContextTlbPages(&io_,context_offset_,context_->asid,&r,1,budget_,&synced);
@@ -1780,13 +1825,13 @@ IOReturn NativeAdrenoVm::trimTables(size_t *out)
         pg_->sweep_cursor+=bytes;
         if(pg_->sweep_cursor>=end) {pg_->sweep=false;pg_->sweep_cursor=0;}
     }
-    if(status)return fail(status);   /* the unlinked pages stay owned */
+    if(status) {native_adreno_trace_stage=40;return fail(status);}   /* the unlinked pages stay owned */
     if(n) {
         /* TLBIVAL is leaf-only: an unlinked table needs the walk caches cleared, so one TLBIASID + TLBSYNC for the whole batch, and
          * only after it the pages go back to the free list. */
         ArmSmmu4KProgramResult synced;
         const ArmSmmu4KStatus sync=ArmSmmu4KSyncContextTlb(&io_,context_offset_,context_->asid,0,budget_,&synced);
-        if(sync)return fail(sync);
+        if(sync) {native_adreno_trace_stage=41;return fail(sync);}
         ArmSmmu4KPagedRelease(&pg_->space,pg_->retired,n);
         pg_->stats.trim_retired+=n;
     }

@@ -267,6 +267,27 @@ int main()
     keyText(0x01020304u, t);
     CHECK(std::strcmp(t, "????") == 0);
   }
+  // 8. 'CHLS' (piano-smc-chls=1): absent when config.chls == false; ui16 read/write (0x0050 = 80%, 0x0000 = off) when true.
+  {
+    Smc off;
+    uint16_t val = 0xffff;
+    uint8_t sz = 2;
+    CHECK(iokitReadKey(off, kKeyCHLS, reinterpret_cast<uint8_t *>(&val), &sz) == 0xe00002f0u);
+
+    Smc on;
+    on.config.chls = true;
+    on.config.chlsWord = 0x0050;
+    uint8_t dest[2] = {};
+    sz = 2;
+    CHECK(iokitReadKey(on, kKeyCHLS, dest, &sz) == 0 && sz == 2);
+    // _smcReadKey reverses big-endian {0x00, 0x50} into little-endian {0x50, 0x00} == 80:
+    CHECK(dest[0] == 80 && dest[1] == 0);
+
+    int writes = 0;
+    const uint8_t force80[2] = {0x10, 0x50};
+    CHECK(powerdWrite(on, kKeyCHLS, force80, 2, 0xb8, &writes) == 0 && writes == 1);
+    CHECK(decodeChlsPercent(0x1050) == 80 && decodeChlsPercent(0x0050) == 80 && decodeChlsPercent(0x0000) == 0);
+  }
   std::printf("smc_host: %d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
 }

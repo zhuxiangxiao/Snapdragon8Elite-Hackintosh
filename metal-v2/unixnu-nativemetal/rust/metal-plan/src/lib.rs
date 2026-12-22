@@ -1772,7 +1772,7 @@ mod tests {
             );
         }
         // More than one draw, more than one colour attachment, or a depth attachment that
-        // is used: GMEM.
+        // is used: GMEM (UBWC color target).
         assert_eq!(run(744, load_store(), None, 2, &mut cache), (1, 0));
         assert_eq!(
             run(
@@ -1821,6 +1821,63 @@ mod tests {
             (tf.gmem_pass_count, tf.sysmem_pass_count, tf.gmem_fused_pass_count),
             (1, 0, 1)
         );
+
+        // Large multi-tile Linear 5-draw Load+Store UI composite (e.g. 3200x2136 scanout
+        // without HW VSC/UBWC) routes to SYSMEM to avoid 20-bin Load+Store replay overhead.
+        let lin_rt = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 734,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x4C00_0000,
+                        address_space_generation: 1,
+                        size_bytes: 3200u64 * 2136u64 * 4u64,
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                        cpu_access_mask: 0,
+                        gpu_access_mask: 3,
+                        capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: 3200,
+                    height: 2136,
+                    stride_bytes: 3200 * 4,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let mut p_lin = CommandPlan::new(749, BackendKind::XnuAdreno, 0, flags_gmem);
+        p_lin
+            .begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![mk_att(lin_rt, LoadAction::Load, StoreAction::Store)],
+                    depth_stencil_attachment: None,
+                    render_width: 3200,
+                    render_height: 2136,
+                    sample_count: 1,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+        for _ in 0..5 {
+            p_lin.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        }
+        p_lin.end_render_pass().unwrap();
+        let t_lin = p_lin.freeze_to_batch(&reg, &mut cache, 1).unwrap().telemetry;
+        assert_eq!((t_lin.gmem_pass_count, t_lin.sysmem_pass_count), (0, 1));
     }
 
     #[test]
@@ -4567,9 +4624,12 @@ mod tests {
             )
             .unwrap();
 
-        // Verify alias matrix.
+        // Verify alias matrix (G-P0-10: disjoint non-heap sub-range views [0,16384) vs
+        // [16384,32768) do NOT alias; overlapping [0,32768) vs [16384,32768) and root DO alias).
         assert!(reg.resources_alias(standalone, view2));
-        assert!(reg.resources_alias(view2, sibling_view));
+        assert!(reg.resources_alias(standalone, sibling_view));
+        assert!(reg.resources_alias(view1, sibling_view));
+        assert!(!reg.resources_alias(view2, sibling_view));
         assert!(!reg.resources_alias(view2, unrelated));
         assert!(reg.resources_alias(heap, h_view));
         assert!(reg.resources_alias(h_view, h_overlap));

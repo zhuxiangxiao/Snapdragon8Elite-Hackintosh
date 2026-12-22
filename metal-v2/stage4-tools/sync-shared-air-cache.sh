@@ -13,18 +13,27 @@ set -euo pipefail
 cat > /tmp/x1e-sync-air.sh <<'\''EOS'\''
 #!/bin/sh
 set -eu
-DST="/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3"
-mkdir -p "$DST"
+ROOT="/Library/GPUBundles/NativeAdrenoMetal.cache"
+DST="$ROOT/air-v3"
+FLAT_STAGE="$ROOT/flatpacks"
+mkdir -p "$DST" "$FLAT_STAGE"
 BEFORE=$(find "$DST" -type f 2>/dev/null | wc -l | tr -d " ")
-for d in $(find /private/var/folders /var/tmp -maxdepth 6 -type d -name "NativeAdrenoMetalV2-air-cache" 2>/dev/null); do
-  rsync -a --ignore-existing "$d/" "$DST/" 2>/dev/null || \
+IDX=0
+for d in $(find /private/var/folders /var/tmp /Users -maxdepth 8 -type d -name "NativeAdrenoMetalV2-air-cache" 2>/dev/null); do
+  for fp in "$d"/functions*.data; do
+    if [ -f "$fp" ]; then
+      IDX=$((IDX + 1))
+      cp -f "$fp" "$FLAT_STAGE/functions_${IDX}.data" 2>/dev/null || true
+    fi
+  done
+  rsync -a --ignore-existing --exclude="functions*.data*" "$d/" "$DST/" 2>/dev/null || \
   cp -Rn "$d/." "$DST/" 2>/dev/null || true
 done
-chown -R root:wheel /Library/GPUBundles/NativeAdrenoMetal.cache
-find /Library/GPUBundles/NativeAdrenoMetal.cache -type d -exec chmod 755 {} +
-find /Library/GPUBundles/NativeAdrenoMetal.cache -type f -exec chmod 644 {} +
-CNT=$(find "$DST" -type f | wc -l | tr -d " ")
-SZ=$(du -sh "$DST" | awk "{print \$1}")
+chown -R root:wheel "$ROOT"
+find "$ROOT" -type d -exec chmod 755 {} +
+find "$ROOT" -type f -exec chmod 644 {} +
+CNT=$(find "$DST" "$FLAT_STAGE" -type f | wc -l | tr -d " ")
+SZ=$(du -sh "$ROOT" | awk "{print \$1}")
 echo "C4 shared AIR cache synced: before=$BEFORE files=$CNT size=$SZ"
 EOS
 chmod +x /tmp/x1e-sync-air.sh

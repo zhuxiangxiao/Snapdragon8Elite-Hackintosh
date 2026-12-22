@@ -287,15 +287,26 @@ impl BindlessDescriptorPool {
 
 /// Rule 3: Explicit residency lease set (`useResource`, `useHeap`, indirect bindings)
 /// owned by an in-flight command batch until GPU completion retires it.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct ResourceLeaseSet {
     leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
     tx_active: bool,
     tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
-    /// R5: 4-slot MRU `(key, mask)` skip avoiding redundant FxHashMap lookups on repeated compute/draw buffers.
+    /// PR #84: 64-slot direct-mapped `(key, mask)` skip cache avoiding redundant FxHashMap lookups
+    /// across up to 64 active buffer/texture bindings per encoder.
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
-    recent: [((u64, u32), u32); 4],
-    recent_next: usize,
+    recent: [((u64, u32), u32); 64],
+}
+
+impl Default for ResourceLeaseSet {
+    fn default() -> Self {
+        Self {
+            leases: FxHashMap::default(),
+            tx_active: false,
+            tx_undo: Vec::new(),
+            recent: [((0, 0), 0); 64],
+        }
+    }
 }
 
 impl ResourceLeaseSet {
@@ -304,9 +315,13 @@ impl ResourceLeaseSet {
             leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
             tx_active: false,
             tx_undo: Vec::with_capacity(undo_cap),
-            recent: [((0, 0), 0); 4],
-            recent_next: 0,
+            recent: [((0, 0), 0); 64],
         }
+    }
+
+    #[inline(always)]
+    fn recent_slot(key: (u64, u32)) -> usize {
+        ((key.0 ^ (key.0 >> 4) ^ (key.0 >> 12)) as usize) & 63
     }
 
     #[inline]
@@ -314,15 +329,12 @@ impl ResourceLeaseSet {
         if key.0 == 0 {
             return;
         }
-        for slot in &mut self.recent {
-            if slot.0 == key {
-                slot.1 |= mask;
-                return;
-            }
+        let slot = &mut self.recent[Self::recent_slot(key)];
+        if slot.0 == key {
+            slot.1 |= mask;
+        } else {
+            *slot = (key, mask);
         }
-        let idx = self.recent_next;
-        self.recent[idx] = (key, mask);
-        self.recent_next = (idx + 1) & 3;
     }
 
     #[inline]
@@ -345,10 +357,9 @@ impl ResourceLeaseSet {
         debug_assert!(!self.tx_active);
         let key = (token.id, token.generation);
         if key.0 != 0 {
-            for &(rk, rmask) in &self.recent {
-                if rk == key && (rmask & access_mask) == access_mask {
-                    return;
-                }
+            let (rk, rmask) = self.recent[Self::recent_slot(key)];
+            if rk == key && (rmask & access_mask) == access_mask {
+                return;
             }
         }
         let final_mask = match self.leases.entry(key) {
@@ -368,10 +379,9 @@ impl ResourceLeaseSet {
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
         if key.0 != 0 {
-            for &(rk, rmask) in &self.recent {
-                if rk == key && (rmask & access_mask) == access_mask {
-                    return;
-                }
+            let (rk, rmask) = self.recent[Self::recent_slot(key)];
+            if rk == key && (rmask & access_mask) == access_mask {
+                return;
             }
         }
         use std::collections::hash_map::Entry;
@@ -403,8 +413,7 @@ impl ResourceLeaseSet {
         self.leases.clear();
         self.tx_active = false;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 4];
-        self.recent_next = 0;
+        self.recent = [((0, 0), 0); 64];
     }
 
     pub fn begin_tx(&mut self) {
@@ -419,8 +428,7 @@ impl ResourceLeaseSet {
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 4];
-        self.recent_next = 0;
+        self.recent = [((0, 0), 0); 64];
         for (key, prev) in self.tx_undo.drain(..).rev() {
             match prev {
                 Some(v) => {
@@ -456,6 +464,9 @@ pub struct ResourceRegistry {
     address_space_generation: u64,
     limits: MemoryLimits,
     resources: FxHashMap<u64, ManagedResource>,
+    /// Per-heap index `(subresource_id, effective_heap_range)` avoiding O(total_resources) scans
+    /// inside `heap_range_has_overlap`.
+    heap_subresources: FxHashMap<u64, Vec<(u64, HeapSubRange)>>,
     pending_retire_records: VecDeque<NmRetireRecord>,
     descriptors: BindlessDescriptorPool,
     retired_total: u64,
@@ -472,10 +483,27 @@ impl ResourceRegistry {
             address_space_generation,
             limits,
             resources: FxHashMap::default(),
+            heap_subresources: FxHashMap::default(),
             pending_retire_records: VecDeque::new(),
             descriptors: BindlessDescriptorPool::new(desc_cap),
             retired_total: 0,
             owned_resident_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn unlink_heap_subresource(&mut self, token_id: u64, eff_hr: Option<HeapSubRange>) {
+        if let Some(hr) = eff_hr {
+            let mut empty = false;
+            if let Some(list) = self.heap_subresources.get_mut(&hr.heap_token.id) {
+                if let Some(pos) = list.iter().position(|&(id, _)| id == token_id) {
+                    list.swap_remove(pos);
+                }
+                empty = list.is_empty();
+            }
+            if empty {
+                self.heap_subresources.remove(&hr.heap_token.id);
+            }
         }
     }
 
@@ -617,7 +645,30 @@ impl ResourceRegistry {
                         },
                     }
                 } else {
-                    AliasDomain::WholeRoot(p.root_token)
+                    // G-P0-10: Disambiguate non-heap sub-range child views (e.g. Liquid Glass
+                    // multi-mip variable-blur pyramid views sharing one root BO at distinct VAs)
+                    // via byte-range AliasDomain::HeapRange while keeping effective_heap_range = None
+                    // so heap_subresources accounting remains untouched.
+                    let sub_domain = self.get_any(p.root_token).and_then(|root| {
+                        let root_va = root.descriptor.gpu_addr.va;
+                        let root_sz = root.descriptor.gpu_addr.size_bytes;
+                        let child_va = descriptor.gpu_addr.va;
+                        let child_sz = descriptor.gpu_addr.size_bytes;
+                        if root_va != 0 && root_sz > 0 && child_va >= root_va && child_sz > 0 {
+                            let rel_off = child_va - root_va;
+                            if rel_off.checked_add(child_sz).is_some_and(|end| end <= root_sz)
+                                && (rel_off != 0 || child_sz < root_sz)
+                            {
+                                return Some(AliasDomain::HeapRange(HeapSubRange {
+                                    heap_token: p.root_token,
+                                    offset: rel_off,
+                                    size: child_sz,
+                                }));
+                            }
+                        }
+                        None
+                    });
+                    sub_domain.unwrap_or(AliasDomain::WholeRoot(p.root_token))
                 };
                 (p.root_token, p.root_is_heap, eff_hr, domain)
             } else {
@@ -646,6 +697,12 @@ impl ResourceRegistry {
 
         let token = descriptor.token;
         self.domain_epoch = self.domain_epoch.wrapping_add(1);
+        if let Some(hr) = effective_heap_range {
+            self.heap_subresources
+                .entry(hr.heap_token.id)
+                .or_default()
+                .push((token.id, hr));
+        }
         self.resources.insert(
             token.id,
             ManagedResource {
@@ -784,10 +841,12 @@ impl ResourceRegistry {
             offset,
             size,
         };
-        self.resources.values().any(|r| {
-            r.effective_heap_range
-                .is_some_and(|hr| hr.heap_token == heap_token && hr.overlaps(&query))
-        })
+        self.heap_subresources
+            .get(&heap_token.id)
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|&(_, hr)| hr.heap_token == heap_token && hr.overlaps(&query))
+            })
     }
 
     #[inline]
@@ -1049,6 +1108,7 @@ impl ResourceRegistry {
         if entry.active_leases == 0 {
             entry.state = ResourceLifecycleState::Destroyed;
             if let Some(removed) = self.resources.remove(&token.id) {
+                self.unlink_heap_subresource(token.id, removed.effective_heap_range);
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
@@ -1096,6 +1156,7 @@ impl ResourceRegistry {
             }
             if should_remove {
                 if let Some(removed) = self.resources.remove(&token.id) {
+                    self.unlink_heap_subresource(token.id, removed.effective_heap_range);
                     self.domain_epoch = self.domain_epoch.wrapping_add(1);
                     if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                         self.owned_resident_bytes = self
@@ -1144,6 +1205,7 @@ impl ResourceRegistry {
         }
         for id in to_remove {
             if let Some(removed) = self.resources.remove(&id) {
+                self.unlink_heap_subresource(id, removed.effective_heap_range);
                 self.domain_epoch = self.domain_epoch.wrapping_add(1);
                 if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
                     self.owned_resident_bytes = self
@@ -1255,8 +1317,9 @@ impl ResourceRegistry {
             ..MemoryAccounting::default()
         };
         for res in self.resources.values() {
-            // Avoid double-counting sub-allocated heap resources in resident bytes.
-            let owns_backing = res.heap_range.is_none() && res.parent_token.is_none();
+            // Avoid double-counting sub-allocated heap resources or zero-DDR memoryless virtual tokens (va == 0).
+            let owns_backing =
+                res.heap_range.is_none() && res.parent_token.is_none() && res.descriptor.gpu_addr.va != 0;
             let sz = res.descriptor.gpu_addr.size_bytes;
             if owns_backing {
                 acc.allocated_bytes += sz;

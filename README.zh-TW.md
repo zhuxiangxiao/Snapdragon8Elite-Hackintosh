@@ -95,9 +95,9 @@ fastboot boot（測試）  ──► RAM 映像（UEFI FD + k27 核心 + ADT + �
 | **媒體** · 視訊硬體解碼 | ✅ | Iris 視訊核心 H.264 / HEVC 硬體解碼（Safari、QuickTime、Chrome 流暢播放） |
 | **瀏覽器** · Safari / Chrome GPU 加速 | ✅ | 免參數 WebGL 2 與 WebGPU（Adreno 830 硬體適配） |
 | **引導** · 三系統切換（Android / macOS / Debian） | ✅ | UniXNU 引導選單三系統切換（不觸碰預留 Windows 分區） |
+| **外設** · USB 主機 / OTG（10 Gbps + UASP） | ✅ | USB-C DRD 角色切換、10 Gbps SuperSpeed+ 外接 NVMe 硬碟盒實測（順序寫 **695 MB/s** / 順序讀 **584 MB/s** / 4K 隨機讀 7.1k IOPS）、UASP 與 `fskitd` 掛載已實機驗證 |
 | **應用** · 第三方 Metal 應用相容 | 🔧 | 地圖（Maps）、火炬之光 II 等部分應用視窗黑屏修復中 |
 | **媒體** · 視訊硬體編碼（Iris VPU） | 🔧 | 480p / 1080p H.264 硬體編碼自檢已通過，系統級接入除錯中 |
-| **輸入** · USB 主機 / OTG | 🔧 | 控制器已能啟動，VBUS 供電與外設列舉除錯中 |
 | **顯示** · 外接顯示器（USB-C DP） | 🔧 | 除錯中 |
 | **輸入** · 自動旋轉 | 🔧 | 加速度計資料已通，日常自動旋轉除錯中 |
 | **電源** · 睡眠與喚醒 | ⏳ | 保護套與電源鍵策略已具備，物理實機待驗證 |

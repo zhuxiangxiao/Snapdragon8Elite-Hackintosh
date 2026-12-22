@@ -288,7 +288,7 @@ typedef struct nmv2_transport_ops {
                                        uint64_t *out_ticket);
 } nmv2_transport_ops_t;
 
-#define NMV2_IOVA_MAX_RANGES 256u
+#define NMV2_IOVA_MAX_RANGES 1024u
 
 typedef struct nmv2_iova_range {
     uint64_t start;

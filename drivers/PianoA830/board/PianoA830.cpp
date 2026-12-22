@@ -843,9 +843,10 @@ extern "C" void adreno830_board_idle(A830IdleConfig *config)
 {
   if (!config) return;
   config->mode = uint8_t(bootArg("piano-gpu-idle", 1) > 2 ? 2 : bootArg("piano-gpu-idle", 1));
-  const uint32_t ms = bootArg("piano-gpu-idle-ms", 1000);
+  // 4 s quiet window avoids slumber/wake churn between interactive taps while slumbering cleanly on desktop idle.
+  const uint32_t ms = bootArg("piano-gpu-idle-ms", 4000);
   config->idleMs = ms < 100 ? 100 : ms > 60000 ? 60000 : ms;
-  config->slumber = bootArg("piano-gpu-idle-slumber", 0) != 0;
+  config->slumber = bootArg("piano-gpu-idle-slumber", 1) != 0;
   config->railVlvl = bootArg("piano-gpu-idle-rails", 0x140);
   // The scanout: the GOP framebuffer the panel reads from DDR at ABL's 120 Hz (NativeGopDisplay copies frames into it).
   const Adreno830Board *board = piano_a830_board();
@@ -2383,6 +2384,29 @@ void registerGpuDeadlineBoost()
   oid.oid_descr = "Display fence deadline GPU clock and bus boost (0/1)";
   oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
 }
+int sysctlGpuAppInflight(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int v = int(native_adreno_app_inflight_cap());
+  const int err = sysctl_handle_int(oidp, &v, 0, req);
+  if (err || !req->newptr) return err;
+  if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+  if (v < 0 || v > int(NativeAdrenoMaxClients)) return EINVAL;
+  native_adreno_set_app_inflight_cap(uint32_t(v));
+  piano_a830_note("app inflight cap: machdep.piano_gpu_app_inflight=%d (%s)",
+                  v, v ? "compositor priority active" : "disabled");
+  return 0;
+}
+void registerGpuAppInflight()
+{
+  const uint32_t cap = bootArg("piano-gpu-app-inflight", 2);
+  native_adreno_set_app_inflight_cap(cap);
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children; oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "piano_gpu_app_inflight"; oid.oid_handler = sysctlGpuAppInflight; oid.oid_fmt = "I";
+  oid.oid_descr = "Max concurrent non-compositor GPU ring jobs in flight (0=off, default 2)";
+  oid.oid_version = SYSCTL_OID_VERSION; sysctl_register_oid(&oid);
+}
 }  // namespace
 extern "C" IOReturn native_adreno_fence_event_wait(uint32_t seq, uint64_t timeout_ns);
 
@@ -2516,6 +2540,7 @@ bool PianoA830::start(IOService *provider)
   gCeilingLock = IOLockAlloc();
   registerGpuControls();
   registerGpuDeadlineBoost();
+  registerGpuAppInflight();
   setProperty("piano-gpu-ceiling-clients", pianogpu::kCeilingClients, 32);   // docs/policy.md §5.3: one slot per caller
   suspendConfigure(gLevel);
   if (gSuspendConfig.enabled) {

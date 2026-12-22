@@ -160,7 +160,7 @@ class NativeAdrenoMemory final {
     size_t huge2m_bytes_=0;
     IOMultiMemoryDescriptor *multi_=nullptr;
     IOReturn allocateParts(size_t bytes,uint64_t limit,unsigned parts,bool wc);
-    IOReturn allocateHuge2m(size_t bytes,uint64_t limit);
+    IOReturn allocateHuge2m(size_t bytes,uint64_t limit,bool wc=false);
     void releaseParts();
 public:
     NativeAdrenoMemory()=default;

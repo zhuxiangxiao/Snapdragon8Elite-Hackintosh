@@ -62,6 +62,24 @@ constexpr uint32_t kFourccBgra = 0x42475241u;      // 'BGRA'
 constexpr uint32_t kShiftRows = 64;                // level 2: the boot framebuffer shown 64 rows lower
 constexpr uint32_t kRowAlign = 64;                 // rows and offsets: multiples of 64 bytes (the policy: see checkSurface)
 
+// DPU 12.0 DMA4 hardware cursor constants (msm dpu_hw_mdss.h, dpu_hw_lm.c v12, dpu_hw_ctl.c):
+//   - DMA4 = kPipes[8] (base 0x2c000, DMA id 4, flushBit 13, activeBit 4), linear 'BGRA' 8888 with SRCC3_EN alpha (Guardrail A: linear);
+//   - LM v12 premultiplied blend: FG_ALPHA_FG_CONST (0) | BG_ALPHA_FG_PIXEL (2<<8) | BG_INV_ALPHA (1<<10) | COLOR_OUT3 (1<<30) = 0x40000600,
+//     CONST_ALPHA_V12 = 10-bit fg_alpha 0x3ff << 16 | bg_alpha 0 = 0x03ff0000;
+//   - LM FG_SRC_SEL: byte 0 = DMA4 rect 0 (0x04), byte 1 = none (0xc0) -> 0x0000c004; idle -> 0x0000c0c0;
+//   - CTL_FLUSH bit 17 = CTL_FLUSH_MASK_CTL whenever LM staging or CTL_PIPE_ACTIVE / CTL_FETCH_PIPE_ACTIVE changes.
+constexpr unsigned kCursorPipeIndex = 8u;
+constexpr uint32_t kCtlFlushCtl = 1u << 17;
+constexpr uint32_t kLmSrcNone = 0x0000c0c0u;
+constexpr uint32_t kLmSrcDma4Rect0 = 0x0000c004u;
+constexpr uint32_t kLmBlendOpPremultiV12 = 0x40000600u;
+constexpr uint32_t kLmConstAlphaOpaqueV12 = 0x03ff0000u;
+constexpr uint32_t kCursorFormatBgraAlpha = 0x000237ffu;
+constexpr uint32_t kCursorUnpackBgra = 0x03020001u;
+constexpr uint32_t kCursorDefaultFetchCfg = 0x00000087u;
+constexpr uint32_t kCursorDefaultQos = 0x00000001u;
+static_assert(smmu::kCursorMaxDim == kPianoDpuCursorMaxDim, "cursor dimension contract matches client header");
+
 // The SPI handler: what the MDSS line carries now. Clears the DPU's enabled status bits (the line drops) and returns them; 0 is a
 // stray (the caller's storm guard counts it).
 template <class Rd, class Wr>
@@ -80,6 +98,9 @@ struct PipeState {
   bool multirect = false;     // rect 1 fetches too (SRC1, YSTRIDE0's upper half, SRC_FORMAT_REC1)
   uint32_t addr[2] = {0, 0}, offset[2] = {0, 0}, ystride0 = 0, format[2] = {0, 0};
 };
+struct CursorStageSaved {
+  uint32_t op = 0, src = kLmSrcNone, alpha = 0;
+};
 struct FlipPath {
   bool ok = false;
   const char *why = nullptr;
@@ -90,7 +111,16 @@ struct FlipPath {
   unsigned rects = 0;
   bool alpha = false;         // a rect's format uses per-pixel alpha: cleared while a surface is shown
   bool counter = false;       // INTF1's frame counter runs
-  uint64_t flushPa() const { return kMdp + kCtlBase + kCtlStride * unsigned(ctl) + kCtlFlush; }
+  unsigned lms = 0;           // active LM bitmask on ctl
+  int leftLm = -1, rightLm = -1;
+  uint32_t leftWidth = kPanelWidth;
+  int cursorStage = -1;       // LM blend stage above splash pipes (-1 if unavailable)
+  uint32_t basePipeActive = 0, baseFetchActive = 0;
+  uint32_t baseFetchConfig = kCursorDefaultFetchCfg, baseQos = kCursorDefaultQos;
+  PipeRegs dma4Saved{};
+  CursorStageSaved lmStageSaved[kLmCount]{};
+  uint64_t ctlPa() const { return kMdp + kCtlBase + kCtlStride * unsigned(ctl); }
+  uint64_t flushPa() const { return ctlPa() + kCtlFlush; }
 };
 inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
 {
@@ -134,6 +164,44 @@ inline FlipPath flipPath(const Survey &s, uint32_t flushOverride)
     }
   }
   f.flushMask = flushOverride ? flushOverride : flipFlushMask(p.splashPipes);
+  f.lms = p.view.lms & ((1u << kLmCount) - 1u);
+  f.basePipeActive = s.ctls[p.ctl].pipeActive;
+  f.baseFetchActive = s.ctls[p.ctl].fetchActive;
+  if (f.count > 0) {
+    const PipeRegs &baseRegs = s.pipes[f.pipe[0].pipe];
+    if (baseRegs.fetchConfig) f.baseFetchConfig = baseRegs.fetchConfig;
+    if (baseRegs.qos) f.baseQos = baseRegs.qos;
+  }
+  f.dma4Saved = s.pipes[kCursorPipeIndex];
+  int maxStage = -1;
+  for (unsigned l = 0; l < kLmCount; ++l) {
+    if (!((f.lms >> l) & 1u)) continue;
+    const LmRegs &lr = s.lms[l];
+    const LmView lv = viewLm(lr);
+    if (lv.right) {
+      if (f.rightLm < 0) f.rightLm = int(l);
+    } else if (f.leftLm < 0) {
+      f.leftLm = int(l);
+      if (lv.out.w) f.leftWidth = lv.out.w;
+    }
+    for (unsigned st = 0; st < kLmStages; ++st)
+      for (unsigned k = 0; k < 2; ++k)
+        if (stagedPipe(lr.src[st], k, nullptr) >= 0 && int(st) > maxStage) maxStage = int(st);
+  }
+  const bool dma4Free = !((p.splashPipes >> kCursorPipeIndex) & 1u) &&
+                        !((p.view.pipes >> kCursorPipeIndex) & 1u) &&
+                        !viewPipe(s.pipes[kCursorPipeIndex]).configured;
+  if (dma4Free && f.lms && maxStage >= 0 && unsigned(maxStage + 1) < kLmStages) {
+    const unsigned cand = unsigned(maxStage + 1);
+    bool stageClean = true;
+    for (unsigned l = 0; l < kLmCount; ++l) {
+      if (!((f.lms >> l) & 1u)) continue;
+      f.lmStageSaved[l] = {s.lms[l].op[cand], s.lms[l].src[cand], s.lms[l].alpha[cand]};
+      if (stagedPipe(s.lms[l].src[cand], 0, nullptr) >= 0 || stagedPipe(s.lms[l].src[cand], 1, nullptr) >= 0)
+        stageClean = false;
+    }
+    if (stageClean) f.cursorStage = int(cand);
+  }
   f.ok = true;
   return f;
 }
@@ -232,7 +300,22 @@ struct Config {
   uint32_t detailFlips = 8;   // flips logged one by one
   uint32_t cadenceS = 0;      // piano-dpu-cadence=S (default 0 off): a "cadence N:" line every S s of flips (DpuCadence.h)
   uint32_t cleanThreads = 1;  // piano-dpu-clean-threads=N (1..8, default 1): the clean of a flip split over N threads (DpuFlip.cpp)
+  bool hwCursor = true;       // piano-dpu-hwcursor=1/0 (default 1): DMA4 hardware cursor overlay
   bool (*dpHoldsPipe)(unsigned) = nullptr;
+};
+
+struct CursorHwProg {
+  bool active = false;
+  uint8_t slot = 0;
+  uint32_t lmMask = 0;
+  uint16_t srcX = 0, srcY = 0, width = 0, height = 0, dstX = 0, dstY = 0;
+  uint32_t stride = 0;
+  bool operator==(const CursorHwProg &o) const
+  {
+    return active == o.active && (!active || (slot == o.slot && lmMask == o.lmMask && srcX == o.srcX && srcY == o.srcY &&
+                                              width == o.width && height == o.height && dstX == o.dstX && dstY == o.dstY &&
+                                              stride == o.stride));
+  }
 };
 
 enum class State : uint8_t { off, ready, failed };
@@ -318,6 +401,7 @@ struct Stats {
   uint64_t cleanSkips = 0, cleanInits = 0, cleanFailures = 0, aliasFailures = 0, cleanCheckUs = 0;
   uint64_t cleanFull = 0, cleanPolicyWrites = 0, cleanUnderruns = 0;
   uint64_t cleanReasons[unsigned(CleanReason::count)] = {};
+  uint64_t cursorUpdates = 0, cursorUploads = 0, cursorMoves = 0, cursorParks = 0, cursorRefused = 0;
 
   void recordCleanShown(CleanEpoch::Action action)
   {
@@ -379,6 +463,17 @@ class Flipper {
   CleanEpoch cleanEpochs[smmu::kSlots];
   uint64_t backingBytes[smmu::kSlots] = {};
   uint64_t *pages = nullptr;   // kSlotPages entries, the caller's (64 KiB: not in the kext's __DATA, which the KC has little room for)
+  bool cursorArenaReady = false;
+  uint64_t *cursorL3Cpu = nullptr;
+  uint64_t cursorL3Pa = 0;
+  uint8_t *cursorCpu[smmu::kCursorSlots] = {};
+  uint8_t cursorActiveSlot = 0;
+  uint64_t cursorKey = 0;
+  uint32_t cursorGlyphW = 0, cursorGlyphH = 0, cursorStride = 0;
+  CursorHwProg cursorCurrent{};
+  CursorHwProg cursorProgrammed{};
+  CursorHwProg cursorStaged{};
+  bool cursorHasStaged = false;
 
   void invalidateCleanEpochs()
   {
@@ -387,9 +482,52 @@ class Flipper {
   }
   bool usesPipe(unsigned pipe) const
   {
+    if (pipe == kCursorPipeIndex && hwCursorActive()) return true;
     for (unsigned i = 0; i < path.count; ++i)
       if (path.pipe[i].pipe == pipe) return true;
     return false;
+  }
+  bool hwCursorActive() const { return cursorCurrent.active || cursorProgrammed.active || (cursorHasStaged && cursorStaged.active); }
+  bool hwCursorReady() const
+  {
+    return state == State::ready && smmuOn && cfg.hwCursor && cursorArenaReady && path.cursorStage >= 0;
+  }
+  bool enableCursorArena(uint64_t *l3Cpu, uint64_t l3Pa, uint8_t *slot0Cpu, const uint64_t *slot0Pages,
+                         uint8_t *slot1Cpu, const uint64_t *slot1Pages)
+  {
+    cursorArenaReady = false;
+    if (!smmuOn || path.cursorStage < 0 || !l3Cpu || !slot0Cpu || !slot1Cpu || !slot0Pages || !slot1Pages) return false;
+    const char *why = nullptr;
+    if (!smmu::mapCursorArena(tables, l3Cpu, l3Pa, slot0Pages, slot1Pages, guardPa,
+                              [&](const void *p, size_t n) { hw.clean(p, n); }, &why)) {
+      hw.note("hwcursor: SMMU arena not mapped: %s", why ? why : "?");
+      return false;
+    }
+    SmmuIo io{hw};
+    const Walk w0 = smmu::lookup(tables, smmu::cursorSlotIova(0), l3Cpu, l3Pa);
+    const Walk w1 = smmu::lookup(tables, smmu::cursorSlotIova(1), l3Cpu, l3Pa);
+    const Walk wg = smmu::lookup(tables, smmu::cursorSlotIova(0) + smmu::kCursorSlotPages * 4096u, l3Cpu, l3Pa);
+    const bool synced = smmu::tlbSync(io, plan.cb);
+    if (!w0.ok || w0.pa != slot0Pages[0] || !w1.ok || w1.pa != slot1Pages[0] || !wg.ok || wg.pa != guardPa || !synced) {
+      smmu::unmapCursorArena(tables, l3Cpu, [&](const void *p, size_t n) { hw.clean(p, n); });
+      smmu::tlbSync(io, plan.cb);
+      hw.note("hwcursor: SMMU self-check failed (synced=%u)", synced ? 1u : 0u);
+      return false;
+    }
+    cursorL3Cpu = l3Cpu;
+    cursorL3Pa = l3Pa;
+    cursorCpu[0] = slot0Cpu;
+    cursorCpu[1] = slot1Cpu;
+    cursorActiveSlot = 0;
+    cursorKey = 0;
+    cursorGlyphW = cursorGlyphH = cursorStride = 0;
+    cursorCurrent = cursorProgrammed = cursorStaged = {};
+    cursorHasStaged = false;
+    cursorArenaReady = true;
+    hw.note("hwcursor: DMA4 ready on ctl%d stage %d (LM mask %#x, split left=%d/%upx right=%d), ping-pong IOVA %#x/%#x",
+            path.ctl, path.cursorStage, path.lms, path.leftLm, path.leftWidth, path.rightLm,
+            smmu::cursorSlotIova(0), smmu::cursorSlotIova(1));
+    return true;
   }
 
   // --------------------------------------------------------------------------------------------- the interrupt enables
@@ -438,7 +576,80 @@ class Flipper {
   uint32_t frames() { return hw.rd(kMdp + kIntfBase + kIntfStride + kIntfFrameCount); }
 
   // ------------------------------------------------------------------------------------------------- program and latch
-  void program(const Target &t)
+  uint32_t stageCursorRegisters(const CursorHwProg &next, bool force = false)
+  {
+    if (path.ctl < 0 || path.cursorStage < 0) return 0;
+    if (!force && next == cursorProgrammed) return 0;
+    const uint64_t dmaBase = kMdp + kPipes[kCursorPipeIndex].base;
+    const uint32_t dmaActiveBit = 1u << kPipes[kCursorPipeIndex].activeBit;
+    const uint32_t dmaFlushBit = 1u << kPipes[kCursorPipeIndex].flushBit;
+    const uint32_t targetLmMask = next.active ? (next.lmMask & path.lms) : 0u;
+    const uint32_t prevLmMask = cursorProgrammed.active ? (cursorProgrammed.lmMask & path.lms) : 0u;
+    // On DPU v12, CTL_FLUSH only clears an SSPP flush bit when that pipe remains active in
+    // CTL_PIPE_ACTIVE / CTL_FETCH_PIPE_ACTIVE. Detaching DMA4 (targetLmMask == 0) must flush
+    // the LM stages and CTL active mask without waiting on the deactivated DMA4 flush bit.
+    uint32_t mask = (targetLmMask != 0) ? dmaFlushBit : 0u;
+    if (targetLmMask != 0) {
+      const uint32_t sizeWord = (uint32_t(next.height) << 16) | next.width;
+      const uint32_t srcXyWord = (uint32_t(next.srcY) << 16) | next.srcX;
+      const uint32_t dstXyWord = (uint32_t(next.dstY) << 16) | next.dstX;
+      hw.wr(dmaBase + kSrcSize, sizeWord);
+      hw.wr(dmaBase + kSrcXy, srcXyWord);
+      hw.wr(dmaBase + kOutSize, sizeWord);
+      hw.wr(dmaBase + kOutXy, dstXyWord);
+      hw.wr(dmaBase + kSrc0Addr, smmu::cursorSlotIova(next.slot));
+      hw.wr(dmaBase + kYStride0, next.stride);
+      hw.wr(dmaBase + kSrcFormat, kCursorFormatBgraAlpha);
+      hw.wr(dmaBase + kUnpack, kCursorUnpackBgra);
+      hw.wr(dmaBase + kOpMode, 0u);
+      hw.wr(dmaBase + kFetchConfig, path.baseFetchConfig);
+      hw.wr(dmaBase + kQosCtrl, path.baseQos);
+      hw.wr(dmaBase + kMultirect, 0u);
+    } else {
+      hw.wr(dmaBase + kSrcSize, 0u);
+      hw.wr(dmaBase + kSrcXy, path.dma4Saved.srcXy);
+      hw.wr(dmaBase + kOutSize, 0u);
+      hw.wr(dmaBase + kOutXy, path.dma4Saved.outXy);
+      hw.wr(dmaBase + kSrc0Addr, path.dma4Saved.addr[0]);
+      hw.wr(dmaBase + kYStride0, path.dma4Saved.ystride[0]);
+      hw.wr(dmaBase + kSrcFormat, path.dma4Saved.format);
+      hw.wr(dmaBase + kUnpack, path.dma4Saved.unpack);
+      hw.wr(dmaBase + kOpMode, path.dma4Saved.opMode);
+      hw.wr(dmaBase + kMultirect, path.dma4Saved.multirect);
+    }
+    if (force || targetLmMask != prevLmMask || next.active != cursorProgrammed.active) {
+      const unsigned stOff = lmStage(unsigned(path.cursorStage));
+      for (unsigned l = 0; l < kLmCount; ++l) {
+        if (!((path.lms >> l) & 1u)) continue;
+        const bool wasOn = ((prevLmMask >> l) & 1u) != 0;
+        const bool nowOn = ((targetLmMask >> l) & 1u) != 0;
+        if (!force && wasOn == nowOn && next.active == cursorProgrammed.active) continue;
+        const uint64_t lmPa = kMdp + kLmBase + kLmStride * l + stOff;
+        if (nowOn) {
+          hw.wr(lmPa + kLmBlendOp, kLmBlendOpPremultiV12);
+          hw.wr(lmPa + kLmConstAlpha, kLmConstAlphaOpaqueV12);
+          hw.wr(lmPa + kLmFgSrcSel, kLmSrcDma4Rect0);
+        } else {
+          hw.wr(lmPa + kLmFgSrcSel, kLmSrcNone);
+          hw.wr(lmPa + kLmBlendOp, path.lmStageSaved[l].op);
+          hw.wr(lmPa + kLmConstAlpha, path.lmStageSaved[l].alpha);
+        }
+        mask |= 1u << kLmFlushBit[l];
+      }
+      const uint64_t ctlPa = path.ctlPa();
+      if (targetLmMask != 0) {
+        hw.wr(ctlPa + kCtlFetchActive, path.baseFetchActive | dmaActiveBit);
+        hw.wr(ctlPa + kCtlPipeActive, path.basePipeActive | dmaActiveBit);
+      } else {
+        hw.wr(ctlPa + kCtlFetchActive, path.baseFetchActive & ~dmaActiveBit);
+        hw.wr(ctlPa + kCtlPipeActive, path.basePipeActive & ~dmaActiveBit);
+      }
+      mask |= kCtlFlushCtl;
+    }
+    cursorProgrammed = targetLmMask != 0 ? next : CursorHwProg{};
+    return mask;
+  }
+  uint32_t program(const Target &t, const CursorHwProg *cursorOverride = nullptr)
   {
     const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
     for (unsigned i = 0; i < path.count; ++i) {
@@ -457,22 +668,35 @@ class Flipper {
       hw.wr(b + kSrcFormat, ps.format[0] & ~clear);
       if (ps.multirect) hw.wr(b + kSrcFormatRec1, ps.format[1] & ~clear);
     }
+    uint32_t flushMask = path.flushMask;
+    if (!t.surface) {
+      // Returning to boot framebuffer (toBoot / revert / ladder): always force-detach DMA4 and
+      // flush LM + CTL even if a prior park attempt failed to latch, preventing a ghost cursor.
+      cursorHasStaged = false;
+      cursorStaged = {};
+      if (cursorProgrammed.active || cursorCurrent.active)
+        flushMask |= stageCursorRegisters(CursorHwProg{}, true);
+    } else if (cursorOverride) {
+      flushMask |= stageCursorRegisters(*cursorOverride);
+    }
     // Follow staged values, not current: rollback must restore a failed flush too.
     programmed = t;
     programmedValid = true;
     hw.barrier();
-    hw.wr(path.flushPa(), path.flushMask);
+    hw.wr(path.flushPa(), flushMask);
     hw.barrier();
+    return flushMask;
   }
-  Latch waitLatch(uint64_t beforeSeq = 0)
+  Latch waitLatch(uint64_t beforeSeq = 0, uint32_t waitMask = 0)
   {
     Latch l;
+    const uint32_t expectedMask = waitMask ? waitMask : path.flushMask;
     const uint64_t t0 = hw.nowUs(), limit = uint64_t(cfg.latchMs) * 1000;
     for (;;) {
       l.flush = hw.rd(path.flushPa());
       const uint64_t dt = hw.nowUs() - t0;
       l.us = uint32_t(dt);
-      if (!(l.flush & path.flushMask)) {
+      if (!(l.flush & expectedMask)) {
         l.ok = true;
         const uint64_t seqNow = hw.lastVsyncSeq();
         const uint64_t tsNow = hw.lastVsyncAbs();
@@ -498,13 +722,67 @@ class Flipper {
   // One flush to t with the vsync interrupt on for it. current follows only a latch.
   Latch flushTo(const Target &t)
   {
+    const bool applyStagedCursor = t.surface && cursorHasStaged;
+    const CursorHwProg nextCursor = applyStagedCursor ? cursorStaged : CursorHwProg{};
+    const CursorHwProg prevProgrammed = cursorProgrammed;
     const uint64_t beforeSeq = hw.lastVsyncSeq();
     vsyncOn();
-    program(t);
-    const Latch l = waitLatch(beforeSeq);
+    const uint32_t flushMask = program(t, applyStagedCursor ? &nextCursor : nullptr);
+    const Latch l = waitLatch(beforeSeq, flushMask);
     vsyncOff();
-    if (l.ok) current = t;
+    if (l.ok) {
+      current = t;
+      if (!t.surface) {
+        cursorCurrent = {};
+      } else if (applyStagedCursor) {
+        cursorCurrent = nextCursor;
+        cursorHasStaged = false;
+      }
+    } else {
+      cursorProgrammed = prevProgrammed;
+    }
     return l;
+  }
+  Latch flushCursorOnly(const CursorHwProg &next, bool force = false)
+  {
+    cursorHasStaged = false;
+    const CursorHwProg prevProgrammed = cursorProgrammed;
+    const uint32_t mask = stageCursorRegisters(next, force);
+    if (!mask) {
+      Latch l;
+      l.ok = true;
+      cursorCurrent = next;
+      return l;
+    }
+    const uint64_t beforeSeq = hw.lastVsyncSeq();
+    vsyncOn();
+    hw.barrier();
+    hw.wr(path.flushPa(), mask);
+    hw.barrier();
+    const Latch l = waitLatch(beforeSeq, mask);
+    vsyncOff();
+    if (l.ok) cursorCurrent = next;
+    else cursorProgrammed = prevProgrammed;
+    return l;
+  }
+  bool parkCursorNow()
+  {
+    cursorHasStaged = false;
+    cursorStaged = {};
+    if (!cursorCurrent.active && !cursorProgrammed.active) return true;
+    if (state != State::ready) return false;
+    const Latch l = flushCursorOnly(CursorHwProg{}, true);
+    if (!l.ok) {
+      revert("cursor park did not latch");
+      return false;
+    }
+    const uint32_t f = fsr(), u = underruns();
+    if ((f & smmu::kFsrFaults) || (cfg.underrun && u)) {
+      revert((f & smmu::kFsrFaults) ? "an SMMU fault at cursor park" : "an underrun at cursor park");
+      return false;
+    }
+    ++st.cursorParks;
+    return true;
   }
 
   // ------------------------------------------------------------------------------------------------------------ setup
@@ -650,6 +928,9 @@ class Flipper {
   }
   bool smmuStop(const char *why)
   {
+    cursorArenaReady = false;
+    cursorCurrent = cursorProgrammed = cursorStaged = {};
+    cursorHasStaged = false;
     if (!smmuOn) return true;
     SmmuIo io{hw};
     const bool ok = smmu::restoreBank(plan, found, io);
@@ -875,7 +1156,9 @@ class Flipper {
     }
     const uint64_t cleanUs = hw.nowUs() - c0;
     const Target t{smmu::slotIova(unsigned(s)) + uint32_t(r.offset), uint32_t(r.rowBytes), true, r.sourceX, r.sourceY, sw, sh};
-    if (s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t)) {
+    const bool cursorPendingOnReshow = cursorHasStaged && !(cursorStaged == cursorCurrent);
+    if (!cursorPendingOnReshow && s == slots.shown && sameTarget(current, t) && programmedValid && sameTarget(programmed, t)) {
+      cursorHasStaged = false;
       ++st.reshows;
       if (cfg.cleanSkip) st.recordCleanShown(action);
       if (cfg.cadenceS) ++cad.reshows;
@@ -936,7 +1219,9 @@ class Flipper {
   {
     r.result = kPianoDpuFlipShown;
     r.latchUs = r.workUs = 0;
-    if (sameTarget(current, Target{}) && programmedValid && sameTarget(programmed, Target{}) && slots.pending < 0) return r.result;
+    if (sameTarget(current, Target{}) && programmedValid && sameTarget(programmed, Target{}) &&
+        slots.pending < 0 && !cursorCurrent.active && !cursorProgrammed.active && !cursorHasStaged)
+      return r.result;
     if (state != State::ready) return r.result = kPianoDpuFlipOff;
     const Latch l = flushTo(Target{});
     r.latchUs = l.us;
@@ -962,6 +1247,128 @@ class Flipper {
     r.latchTimeAbs = 0;
     r.latchSeq = 0;
     return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
+  }
+
+  uint32_t cursorRequest(PianoDpuCursorRequest &r)
+  {
+    if (r.size < sizeof(PianoDpuCursorRequest) || r.version != kPianoDpuCursorVersion) {
+      if (pianoDpuCursorResultFits(r.size)) r.result = kPianoDpuCursorVersionMismatch;
+      return kPianoDpuCursorVersionMismatch;
+    }
+    r.latchUs = 0;
+    const bool defer = (r.flags & kPianoDpuCursorFlagDeferFlush) != 0;
+    if (!hwCursorReady()) {
+      if (state == State::ready && (cursorCurrent.active || cursorProgrammed.active)) parkCursorNow();
+      ++st.cursorRefused;
+      return r.result = kPianoDpuCursorOff;
+    }
+    if (cfg.dpHoldsPipe && cfg.dpHoldsPipe(kCursorPipeIndex)) {
+      parkCursorNow();
+      ++st.cursorRefused;
+      return r.result = kPianoDpuCursorYielded;
+    }
+    auto applyNext = [&](const CursorHwProg &next, bool isMove) -> uint32_t {
+      if (defer) {
+        cursorStaged = next;
+        cursorHasStaged = true;
+        return r.result = kPianoDpuCursorShown;
+      }
+      const bool wasActive = cursorCurrent.active;
+      const Latch l = flushCursorOnly(next);
+      r.latchUs = l.us;
+      if (!l.ok) {
+        revert("a hardware cursor flush did not latch");
+        return r.result = kPianoDpuCursorFault;
+      }
+      const uint32_t f = fsr(), u = underruns();
+      if (f & smmu::kFsrFaults) {
+        hw.note("hwcursor: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi),
+                hw.smmuRd(plan.cb + smmu::kFarLo), hw.smmuRd(plan.cb + smmu::kFsynr0));
+        revert("an SMMU fault on DMA4 cursor");
+        return r.result = kPianoDpuCursorFault;
+      }
+      if (cfg.underrun && u) {
+        hw.note("hwcursor: underrun %08x on DMA4 cursor", u);
+        revert("an underrun on DMA4 cursor");
+        return r.result = kPianoDpuCursorFault;
+      }
+      if (!next.active) {
+        if (wasActive) ++st.cursorParks;
+      } else {
+        ++st.cursorUpdates;
+        if (isMove) ++st.cursorMoves;
+      }
+      return r.result = kPianoDpuCursorShown;
+    };
+    if (!r.visible) return applyNext(CursorHwProg{}, false);
+    if (!defer && slots.shown < 0) {
+      ++st.cursorRefused;
+      return r.result = kPianoDpuCursorUnsupported;
+    }
+    if (!r.glyphW || !r.glyphH || r.glyphW > smmu::kCursorMaxDim || r.glyphH > smmu::kCursorMaxDim) {
+      ++st.cursorRefused;
+      return r.result = kPianoDpuCursorUnsupported;
+    }
+    const bool needUpload = r.imageChanged != 0 || r.surfaceKey != cursorKey ||
+                            r.glyphW != cursorGlyphW || r.glyphH != cursorGlyphH || !cursorStride;
+    if (needUpload) {
+      const uint32_t rowBytes = r.glyphW * 4u;
+      const uint32_t dstStride = (rowBytes + (kRowAlign - 1u)) & ~(kRowAlign - 1u);
+      if (!r.pixels || r.srcRowBytes < rowBytes || uint64_t(dstStride) * r.glyphH > smmu::kCursorSlotPages * 4096ull) {
+        ++st.cursorRefused;
+        return r.result = kPianoDpuCursorUnsupported;
+      }
+      const uint8_t nextSlot = uint8_t((cursorActiveSlot ^ 1u) & 1u);
+      uint8_t *dst = cursorCpu[nextSlot];
+      const uint8_t *src = static_cast<const uint8_t *>(r.pixels);
+      for (uint32_t y = 0; y < r.glyphH; ++y) {
+        uint8_t *drow = dst + size_t(y) * dstStride;
+        const uint8_t *srow = src + size_t(y) * r.srcRowBytes;
+        for (uint32_t b = 0; b < rowBytes; ++b) drow[b] = srow[b];
+        for (uint32_t b = rowBytes; b < dstStride; ++b) drow[b] = 0;
+      }
+      hw.clean(dst, size_t(r.glyphH) * dstStride);
+      cursorActiveSlot = nextSlot;
+      cursorKey = r.surfaceKey;
+      cursorGlyphW = r.glyphW;
+      cursorGlyphH = r.glyphH;
+      cursorStride = dstStride;
+      ++st.cursorUploads;
+    }
+    const int64_t x0 = r.panelX < 0 ? 0 : int64_t(r.panelX);
+    const int64_t y0 = r.panelY < 0 ? 0 : int64_t(r.panelY);
+    const int64_t x1 = int64_t(r.panelX) + int64_t(r.glyphW) > int64_t(kPanelWidth)
+                           ? int64_t(kPanelWidth)
+                           : int64_t(r.panelX) + int64_t(r.glyphW);
+    const int64_t y1 = int64_t(r.panelY) + int64_t(r.glyphH) > int64_t(kPanelHeight)
+                           ? int64_t(kPanelHeight)
+                           : int64_t(r.panelY) + int64_t(r.glyphH);
+    if (x1 <= x0 || y1 <= y0) {
+      // Clipped completely off the panel edges: park DMA4 cleanly while keeping layer 0 zero-copy flipped.
+      return applyNext(CursorHwProg{}, false);
+    }
+    const uint32_t visW = uint32_t(x1 - x0), visH = uint32_t(y1 - y0);
+    const uint32_t cropX = uint32_t(x0 - int64_t(r.panelX)), cropY = uint32_t(y0 - int64_t(r.panelY));
+    const uint32_t dstX = uint32_t(x0), dstY = uint32_t(y0);
+    uint32_t lmMask = 0;
+    if (path.leftLm >= 0 && path.rightLm >= 0 && path.leftWidth > 0 && path.leftWidth < kPanelWidth) {
+      if (dstX < path.leftWidth) lmMask |= 1u << unsigned(path.leftLm);
+      if (dstX + visW > path.leftWidth) lmMask |= 1u << unsigned(path.rightLm);
+    } else {
+      lmMask = path.lms;
+    }
+    CursorHwProg next{};
+    next.active = lmMask != 0;
+    next.slot = cursorActiveSlot;
+    next.lmMask = lmMask;
+    next.srcX = uint16_t(cropX);
+    next.srcY = uint16_t(cropY);
+    next.width = uint16_t(visW);
+    next.height = uint16_t(visH);
+    next.dstX = uint16_t(dstX);
+    next.dstY = uint16_t(dstY);
+    next.stride = cursorStride;
+    return applyNext(next, !needUpload);
   }
 
   // The watch while a surface is shown (the caller's thread, every cfg.watchS): a fault or an underrun reverts. Also the summary.

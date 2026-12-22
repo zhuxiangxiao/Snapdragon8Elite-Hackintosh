@@ -409,7 +409,8 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_MASK),0xffffffffu);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUCX_GMU2HOST_INTR_CLR),0xffffffffu);
     wr(A830PowerWinGmu,gmuReg(A8XX_GMUAO_AO_HOST_INTERRUPT_CLR),0xffffffffu);
-    wr(A830PowerWinCxMisc,cxReg(A8XX_CX_MISC_INT_0_MASK),0xffffffffu);
+    /* GMU2HOST/AO mask registers are 1=masked, whereas CX_MISC_INT_0_MASK is 1=enabled (0=masked, matching A830Irq::maskCx and KGSL gen8_gmu_irq_enable). */
+    wr(A830PowerWinCxMisc,cxReg(A8XX_CX_MISC_INT_0_MASK),0u);
     wr(A830PowerWinCxMisc,cxReg(A8XX_CX_MISC_INT_CLEAR_CMD),0xffffffffu);
     io_.barrier(io_.context);
     if(ops_.irqEnable)

@@ -272,6 +272,7 @@ DEFAULT_ADT_DIFF_ALLOW = frozenset({
     "/chosen:piano-boot-args-ram",
     "/chosen:random-seed",
     "/product:product-soc-name",
+    *(f"/cpus/cpu{i}:clock-frequency" for i in range(8)),
 })
 
 # Per-unit/private values: the diff report shows their length and a marker,
@@ -370,6 +371,18 @@ def gate6a_adt_boot_properties(adt):
         return True, (f"not a 27.3 line (model={model.decode('utf-8', 'replace')!r}); "
                       "the Mac17,11 required-property checks do not apply")
     problems = []
+    serial = props.get(("/", "serial-number"))
+    if serial is None or len(serial) != 32:
+        problems.append("/:serial-number missing or not 32-byte fixed-length NUL-padded OSData")
+    else:
+        serial_prefix = serial.split(b"\x00", 1)[0]
+        if (not serial_prefix or len(serial_prefix) >= 32
+                or serial != serial_prefix.ljust(32, b"\x00")
+                or any(not 0x20 <= b <= 0x7e for b in serial_prefix)):
+            problems.append("/:serial-number must be 1..31 printable ASCII bytes NUL-padded to 32 bytes")
+    udid = props.get(("/chosen", "unique-device-id"))
+    if udid is None or len(udid) != 16 or udid == bytes(16):
+        problems.append("/chosen:unique-device-id missing, not 16 bytes, or all-zero placeholder")
     fixups = props.get(("/chosen", "text-fixups"))
     if not fixups or b"Storage," not in fixups or b"PlistFile," not in fixups:
         problems.append("/chosen:text-fixups missing or without Storage,/PlistFile, entries")
@@ -393,8 +406,8 @@ def gate6a_adt_boot_properties(adt):
             problems.append("/chosen:nvram-raw missing or not <u32 0> (IONVRAMV3Handler panics without it)")
     if problems:
         return False, "; ".join(problems)
-    return True, ("27.3 required properties present (text-fixups, no-effaceable-storage, "
-                  "root-matching, piano-boot-args-ram"
+    return True, ("27.3 required properties present (32B serial-number, 16B unique-device-id, "
+                  "text-fixups, no-effaceable-storage, root-matching, piano-boot-args-ram"
                   + (", NVV3 bank CRC-verified with nvram-raw = 0" if nvram is not None else "")
                   + ")")
 

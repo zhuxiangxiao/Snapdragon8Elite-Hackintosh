@@ -57,6 +57,7 @@ def pack(node):
 def synth_273_adt(fixups_bytes, bank):
     """A Mac17,11 ADT carrying the 27.3 required properties + an NVV3 bank."""
     chosen = ([('name', b'chosen\0'),
+               ('unique-device-id', bytes.fromhex('0123456789abcdef0123456789abcdef')),
                ('text-fixups', fixups_bytes),
                ('root-matching', b'<dict><key>IOProviderClass</key><string>IOMedia</string></dict>'),
                ('piano-boot-args-ram', b'piano-dpu-modes=120'),
@@ -68,7 +69,9 @@ def synth_273_adt(fixups_bytes, bank):
                  ('fp-identity-scrambler-version', struct.pack('<I', 2))], [])
     product = ([('name', b'product\0'),
                 ('product-soc-name', b'Snapdragon 8 Elite\0')], [])
-    return pack(([('model', b'Mac17,11\0')], [chosen, defaults, product]))
+    return pack(([('model', b'Mac17,11\0'),
+                  ('serial-number', b'DVMPIANO001'.ljust(32, b'\0'))],
+                 [chosen, defaults, product]))
 
 
 class EcosystemK27ArgsAndProfile(unittest.TestCase):

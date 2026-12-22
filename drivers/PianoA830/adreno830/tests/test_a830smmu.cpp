@@ -42,6 +42,7 @@ static uint32_t tcrOf(unsigned cb) {return annibale()?0x00803519u:cb==0?0xB5A035
 static uint32_t tcrOf0(uint32_t aperture_gib)
 {
     if(annibale())return tcrOf(0);
+    if(aperture_gib==512)return (0xB5A03520u&~0x003F003Fu)|0x00190019u;  /* 512 GiB: T0SZ = T1SZ = 25, the 39-bit input */
     if(aperture_gib==64)return (0xB5A03520u&~0x003F003Fu)|0x001C001Cu;   /* UniXNU-piano: T0SZ = T1SZ = 28, the 36-bit input */
     if(aperture_gib==256)return (0xB5A03520u&~0x003F003Fu)|0x001A001Au;  /* gpu/slots2: T0SZ = T1SZ = 26, the 38-bit input */
     return aperture_gib!=16?tcrOf(0):(0xB5A03520u&~0x003F003Fu)|0x001E001Eu;
@@ -833,9 +834,12 @@ static void wideFallbackCases()
      * UBS), tables on demand (a few pages, not a pool); on a 36-bit UBS it is the 64 GiB one, on a 32-bit UBS 4 GiB; paged 64 stays 64
      * GiB (the A/B switch); without paged mode 256 is the 64 GiB request with its preallocated 32833 pages. A BO maps at the top of
      * the last ordinary 4 GiB window (slot 62, below 244 GiB) and in the decoder window under the 8 KiB guard, through the root's
-     * level-1 slots 243 and 255 (the annibale T0SZ 25 walks the same root: slots 256-511 stay invalid); 256 GiB itself is refused. */
+     * level-1 slots 243 and 255 (the annibale T0SZ 25 walks the same root: slots 256-511 stay invalid); 256 GiB itself is refused.
+     * 512 GiB (39-bit): the same single root's level-1 slots 488 (below the last ordinary window's end) and 511 (the decoder's
+     * top); 512 GiB itself is refused. Without paged mode it is the 64 GiB request with its fallbacks. */
     struct CaseP {uint32_t idr2,gib;bool paged;uint64_t aperture;unsigned input_bits;};
-    const CaseP tableP[]={{0x5511,256,true,0x4000000000ull,38},{0x5211,256,true,0x4000000000ull,38},{0x5111,256,true,0x1000000000ull,36},
+    const CaseP tableP[]={{0x5511,512,true,0x8000000000ull,39},{0x5511,512,false,0x1000000000ull,36},
+                          {0x5511,256,true,0x4000000000ull,38},{0x5211,256,true,0x4000000000ull,38},{0x5111,256,true,0x1000000000ull,36},
                           {0x1011,256,true,0x100000000ull,32},{0x5511,64,true,0x1000000000ull,36},{0x5511,256,false,0x1000000000ull,36}};
     for(const CaseP &c:tableP) {
         Adreno830Status status{};
@@ -854,7 +858,8 @@ static void wideFallbackCases()
         CHECK(gpu.bringUp(config,nullptr,&report)==kIOReturnSuccess && gpu.ready() && gpu.paged()==c.paged);
         CHECK(gpu.apertureBytes()==c.aperture && gpu.inputBits()==c.input_bits &&
               (c.paged?report.table_pages>0 && report.table_pages<16:report.table_pages==32833u));
-        CHECK(model.at(A830SmmuModel::cb(0)+0x30)==(c.input_bits==38?tcrOf0(256):c.input_bits==36?tcrOf0(64):tcrOf(0)) &&
+        CHECK(model.at(A830SmmuModel::cb(0)+0x30)==(c.input_bits==39?tcrOf0(512):c.input_bits==38?tcrOf0(256):
+              c.input_bits==36?tcrOf0(64):tcrOf(0)) &&
               model.aborts==0 && model.violations==0);
         if(c.paged && c.aperture==0x4000000000ull) {
             NativeAdrenoVm *vm=gpu.vm();
@@ -871,6 +876,23 @@ static void wideFallbackCases()
             CHECK((vm->pagedLeaf(topDecoder+0x3000)&0x0000fffffffff000ull)==dec.spans()[0].physical+0x3000);
             CHECK(!vm->pagedLeaf(top62+0x4000) && !vm->pagedLeaf(0x3FFFFFE000ull));
             CHECK(vm->map(&past,0,0x4000000000ull,3,0,2,&refused)!=kIOReturnSuccess && !refused);   /* past the aperture */
+            CHECK(vm->unmap(h1)==kIOReturnSuccess && vm->unmap(h2)==kIOReturnSuccess && !vm->pagedLeaf(top62));
+        }
+        if(c.paged && c.aperture==0x8000000000ull) {
+            NativeAdrenoVm *vm=gpu.vm();
+            CHECK(vm && vm->paged());
+            NativeAdrenoMemory high,dec,past;
+            CHECK(!high.allocate(0x4000,36,false,0x4000) && !high.makeWriteCombined());
+            CHECK(!dec.allocate(0x4000,36,false,0x4000) && !dec.makeWriteCombined() && !past.allocate(0x1000,36,false,0x1000));
+            uint64_t h1=0,h2=0,refused=0;
+            const uint64_t top62=0x7A40000000ull-0x4000,topDecoder=0x7FFFFFE000ull-0x4000;
+            CHECK(vm->mapClient(&high,top62,ArmSmmu4KRead|ArmSmmu4KWrite,1,3,&h1)==kIOReturnSuccess && h1);
+            CHECK(vm->mapClient(&dec,topDecoder,ArmSmmu4KRead|ArmSmmu4KWrite,1,3,&h2)==kIOReturnSuccess && h2);
+            CHECK((vm->pagedLeaf(top62)&~0x0000fffffffff000ull)==0x0060000000000E43ull &&
+                  (vm->pagedLeaf(top62)&0x0000fffffffff000ull)==high.spans()[0].physical);
+            CHECK((vm->pagedLeaf(topDecoder+0x3000)&0x0000fffffffff000ull)==dec.spans()[0].physical+0x3000);
+            CHECK(!vm->pagedLeaf(top62+0x4000) && !vm->pagedLeaf(0x7FFFFFE000ull));
+            CHECK(vm->map(&past,0,0x8000000000ull,3,0,2,&refused)!=kIOReturnSuccess && !refused);   /* past the aperture */
             CHECK(vm->unmap(h1)==kIOReturnSuccess && vm->unmap(h2)==kIOReturnSuccess && !vm->pagedLeaf(top62));
         }
         CHECK(smmu.releaseAll()==kIOReturnSuccess);

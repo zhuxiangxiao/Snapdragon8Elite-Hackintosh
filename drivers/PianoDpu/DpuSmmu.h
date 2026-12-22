@@ -86,6 +86,18 @@ constexpr uint32_t slotIova(unsigned slot) { return kWindowBase + kSlotBytes * s
 static_assert(slotIova(kSlots) <= 0x80000000u, "the windows stay below 2 GiB, out of the identity range");
 static_assert((kWindowBase >> 30) == 0 && ((slotIova(kSlots) - 1) >> 30) == 0, "every window under L1[0]");
 
+// Dedicated 2 MiB L2[64] window at IOVA 0x08000000 for DMA4 hardware cursor double-buffering (2 x 256x256x4 = 2 x 64 pages,
+// separated by 64 guard/unmapped pages each). Backed by one standalone 4 KiB L3 page so kTablePages stays 130 and runtime
+// cursor moves/shape updates never rewrite SMMU PTEs or issue TLBIALL.
+constexpr uint32_t kCursorIovaBase = 0x08000000u;
+constexpr unsigned kCursorMaxDim = 256;
+constexpr unsigned kCursorSlotPages = (kCursorMaxDim * kCursorMaxDim * 4) / 4096;  // 64 pages (256 KiB)
+constexpr unsigned kCursorSlots = 2;
+constexpr unsigned kCursorSlotStridePages = 128;                                   // 512 KiB IOVA stride per slot
+constexpr uint32_t cursorSlotIova(unsigned slot) { return kCursorIovaBase + slot * kCursorSlotStridePages * 4096u; }
+static_assert(kCursorIovaBase + (1u << 21) <= kWindowBase, "cursor L2 entry stays below main surface windows");
+static_assert(kCursorSlots * kCursorSlotStridePages <= 512, "cursor slots fit one 4 KiB L3 table");
+
 struct Tables {
   uint64_t *cpu = nullptr;   // kTablePages * 512 descriptors as the CPU writes them (cacheable; cleaned before the SMMU walks)
   uint64_t pa = 0;           // physical address of page 0 (4 KiB aligned, the pages contiguous)
@@ -143,16 +155,69 @@ void unmapSlot(Tables &t, unsigned slot, Clean clean)
   clean(l3, size_t(kSlotPages) * 8);
 }
 
+template <class Clean>
+bool mapCursorArena(Tables &t, uint64_t *l3Cpu, uint64_t l3Pa, const uint64_t *slot0Pages, const uint64_t *slot1Pages,
+                    uint64_t guardPa, Clean clean, const char **why)
+{
+  if (!l3Cpu || (l3Pa & 0xfffu) || l3Pa < kXnuDramBase || l3Pa >= kXnuDramEnd) {
+    *why = "invalid cursor L3 table";
+    return false;
+  }
+  if ((guardPa & 0x3fffu) || guardPa < kXnuDramBase || guardPa >= kXnuDramEnd) {
+    *why = "the guard page";
+    return false;
+  }
+  const uint64_t *inputs[kCursorSlots] = {slot0Pages, slot1Pages};
+  for (unsigned s = 0; s < kCursorSlots; ++s) {
+    if (!inputs[s]) {
+      *why = "missing cursor slot pages";
+      return false;
+    }
+    for (unsigned i = 0; i < kCursorSlotPages; ++i)
+      if ((inputs[s][i] & 0xfffu) || inputs[s][i] < kXnuDramBase || inputs[s][i] >= kXnuDramEnd) {
+        *why = "a cursor page outside XNU's RAM or not 4 KiB aligned";
+        return false;
+      }
+  }
+  for (unsigned i = 0; i < 512; ++i) l3Cpu[i] = 0;
+  for (unsigned s = 0; s < kCursorSlots; ++s) {
+    const unsigned base = s * kCursorSlotStridePages;
+    for (unsigned i = 0; i < kCursorSlotPages; ++i)
+      l3Cpu[base + i] = pageDesc(t.stage, inputs[s][i], false);
+    for (unsigned g = 0; g < kGuardPages; ++g)
+      l3Cpu[base + kCursorSlotPages + g] = pageDesc(t.stage, guardPa + 4096ull * g, false);
+  }
+  clean(l3Cpu, 4096);
+  uint64_t *l2 = t.page(kL2Page);
+  l2[kCursorIovaBase >> 21] = tableDesc(l3Pa);
+  clean(&l2[kCursorIovaBase >> 21], sizeof(uint64_t));
+  return true;
+}
+
+template <class Clean>
+void unmapCursorArena(Tables &t, uint64_t *l3Cpu, Clean clean)
+{
+  if (!t.cpu) return;
+  uint64_t *l2 = t.page(kL2Page);
+  l2[kCursorIovaBase >> 21] = 0;
+  clean(&l2[kCursorIovaBase >> 21], sizeof(uint64_t));
+  if (l3Cpu) {
+    for (unsigned i = 0; i < 512; ++i) l3Cpu[i] = 0;
+    clean(l3Cpu, 4096);
+  }
+}
+
 // The translation our own tables give an IOVA (the survey's walk over the CPU's view): the self-check before a flip.
-inline Walk lookup(const Tables &t, uint32_t iova)
+inline Walk lookup(const Tables &t, uint32_t iova, const uint64_t *extraL3Cpu = nullptr, uint64_t extraL3Pa = 0)
 {
   SmmuBank b{};
   b.tcr = kTcrS1;
   b.ttbr0lo = uint32_t(t.pa);
   b.ttbr0hi = uint32_t(t.pa >> 32) & 0xffffu;
   return walk(b, iova, [&](uint64_t pa) -> uint64_t {
-    if (pa < t.pa || pa >= t.pa + kTableBytes) return 0;
-    return t.cpu[(pa - t.pa) / 8];
+    if (pa >= t.pa && pa < t.pa + kTableBytes) return t.cpu[(pa - t.pa) / 8];
+    if (extraL3Cpu && extraL3Pa && pa >= extraL3Pa && pa < extraL3Pa + 4096) return extraL3Cpu[(pa - extraL3Pa) / 8];
+    return 0;
   });
 }
 

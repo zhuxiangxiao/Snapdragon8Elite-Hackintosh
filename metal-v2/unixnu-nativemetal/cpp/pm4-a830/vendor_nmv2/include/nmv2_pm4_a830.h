@@ -290,6 +290,8 @@ typedef struct nmv2_pm4_cabi_draw_state {
     uint8_t rp_sample_count;    /* 0 or 1 = 1x, 2/4 = MSAA */
     uint8_t rp_use_gmem;        /* 0 = SYSMEM, 1 = GMEM */
     uint8_t fs_uses_uav_store;  /* 1 = FS performs UAV/image store (forces SINGLE_PRIM_MODE=1) */
+    uint8_t skip_pso_immutable; /* 1 = immutable VS/FS/VPC/PS/MRT regs already active (SDS or same PSO) */
+    uint8_t skip_sp_config;     /* 1 = same PSO as previous draw in pass/IB2 (skip SP_UPDATE_CNTL + CONST_CONFIG) */
 } nmv2_pm4_cabi_draw_state_t;
 
 nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream,
@@ -313,6 +315,14 @@ nmv2_status_t nmv2_pm4_pack_tex_desc_a830(const nmv2_surface_desc_t *surf,
 
 nmv2_status_t nmv2_pm4_pack_samp_desc_a830(const nmv2_sampler_desc_t *samp,
                                             uint32_t out_dw[NMV2_A830_SAMP_DESC_DWORDS]);
+
+nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
+                                                const nmv2_surface_desc_t *src,
+                                                const nmv2_rect_t *src_rect,
+                                                const nmv2_surface_desc_t *dst,
+                                                const nmv2_rect_t *dst_rect,
+                                                bool linear_filter,
+                                                bool emit_post_sync);
 
 nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces(nmv2_pm4_stream_t *stream,
                                              const nmv2_surface_desc_t *src,

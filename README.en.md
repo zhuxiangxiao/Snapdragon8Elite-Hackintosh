@@ -95,9 +95,9 @@ The historical translation-path peak was 14,387, but the main line stays native 
 | **Media** · Hardware video decoding | ✅ | Iris video core H.264 / HEVC hardware decoding (smooth Safari, QuickTime, Chrome playback) |
 | **Browser** · Safari / Chrome GPU acceleration | ✅ | Parameter-free WebGL 2 and WebGPU (Adreno 830 hardware adaptation) |
 | **Boot** · Multi-system switching (Android / macOS / Debian) | ✅ | UniXNU boot menu three-system switching (reserved Windows partition untouched) |
+| **Peripherals** · USB Host / OTG (10 Gbps + UASP) | ✅ | USB-C DRD role switching, external NVMe SSD verified at 10 Gbps SuperSpeed+ (**695 MB/s** seq write / **584 MB/s** seq read / 7.1k 4K random-read IOPS), UASP and `fskitd` mount verified on real hardware |
 | **Apps** · Third-party Metal app compatibility | 🔧 | Some apps (Maps, Torchlight II) still have black-screen windows being fixed |
 | **Media** · Hardware video encoding (Iris VPU) | 🔧 | 480p / 1080p H.264 hardware encoding self-tests pass; system-level integration in debugging |
-| **Input** · USB host / OTG | 🔧 | Controller starts; VBUS power and device enumeration in debugging |
 | **Display** · External display (USB-C DP) | 🔧 | In debugging |
 | **Input** · Auto-rotation | 🔧 | Accelerometer data flows; everyday auto-rotation in debugging |
 | **Power** · Sleep and wake | ⏳ | Cover and power-key policies in place; physical hardware verification pending |

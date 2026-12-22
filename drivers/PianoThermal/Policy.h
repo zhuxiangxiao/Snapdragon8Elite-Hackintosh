@@ -35,6 +35,7 @@ inline const char *stateName(State s)
 struct PolicyConfig {
   int32_t warmDeci = 850, warmHystDeci = 50;
   int32_t criticalMarginDeci = 100, criticalHystDeci = 50;
+  uint32_t warmHoldMs = 0;
   uint32_t criticalHoldMs = 1000;
   uint32_t unknownMs = 5000;
 };
@@ -98,6 +99,7 @@ class Policy {
       if (!noReading_) noReadingSinceMs_ = nowMs;
       if (noReading_ < 0xffffffffu) ++noReading_;
       if (noReading_ >= 2 && nowMs - noReadingSinceMs_ >= config_.unknownMs) unknown_ = true;
+      warmStreak_ = 0;
       criticalStreak_ = 0;
       e.after = state_;
       e.unknownAfter = unknown_;
@@ -178,6 +180,18 @@ class Policy {
           if (t >= thr[k] - hyst[k]) hold[k] = true;
         }
       }
+    // warm optionally needs warmHoldMs (and two updates) in a row at its threshold to prevent 10 ms normal<->warm chatter
+    if (config_.warmHoldMs > 0) {
+      if (enter[1]) {
+        if (!warmStreak_) warmSinceMs_ = nowMs;
+        if (warmStreak_ < 0xffffffffu) ++warmStreak_;
+        if ((warmStreak_ < 2 || nowMs - warmSinceMs_ < config_.warmHoldMs) && state_ < State::warm) {
+          enter[1] = false;
+        }
+      } else {
+        warmStreak_ = 0;
+      }
+    }
     // critical needs criticalHoldMs (and two updates) in a row at its threshold
     if (enter[3]) {
       if (!criticalStreak_) criticalSinceMs_ = nowMs;
@@ -220,6 +234,7 @@ class Policy {
   State peak() const { return peak_; }
   const PolicyConfig &config() const { return config_; }
   const GpuHealth &lastGpuHealth() const { return lastGpuHealth_; }
+  void resetWarmStreak() { warmStreak_ = 0; }
   void resetCriticalStreak() { criticalStreak_ = 0; }
   void resetGpuTracker()
   {
@@ -232,8 +247,8 @@ class Policy {
   PolicyConfig config_;
   State state_ = State::normal, peak_ = State::normal;
   bool unknown_ = false;
-  uint32_t noReading_ = 0, criticalStreak_ = 0;
-  uint64_t noReadingSinceMs_ = 0, criticalSinceMs_ = 0;
+  uint32_t noReading_ = 0, warmStreak_ = 0, criticalStreak_ = 0;
+  uint64_t noReadingSinceMs_ = 0, warmSinceMs_ = 0, criticalSinceMs_ = 0;
   GpuTracker gpuTracker_{};
   GpuHealth lastGpuHealth_{};
   bool gpuPassiveState_ = false;

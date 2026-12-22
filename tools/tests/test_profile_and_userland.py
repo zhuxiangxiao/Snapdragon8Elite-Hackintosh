@@ -57,9 +57,9 @@ class ProfileTests(unittest.TestCase):
         # above-sustained path (4320 MHz P-core overdrive, 75/85 C silicon boost gate disabled), so
         # perf=1 alone is a runtime no-op; with it, the stock step table governs (Perf.h kCluster0/1:
         # 15C -> 3532.8/4089.6 MHz ... 52C -> 1555.2/1689.6 MHz, sustained ceiling + hysteresis) and
-        # walt=1 keeps on-demand instant ramp. No boot boost lock. GPU: no explicit idle DDR override
-        # -- the computed default 5 = 6.67 GB/s covers the Linux 7.4 scanout reality of 3.28/4.26
-        # GB/s with 2x margin, piano-dpu-underrun=1 as the backstop. cpuidle: 3 = ret + cl5 + ss3;
+        # walt=1 keeps on-demand instant ramp. No boot boost lock. GPU: the explicit idle DDR
+        # override 8 = the dual-DSI 120 Hz minimum (matching the OnePlus erhai board floor),
+        # piano-dpu-underrun=1 as the backstop. cpuidle: 3 = ret + cl5 + ss3;
         # piano-llcc-island-live=1 pre-reserves the LLCC island slice (SCID 12) at early XNU boot so
         # piano_cpuidle_init() does not refuse level 3 and clamp piano_cpuidle_max to 2 for the whole
         # boot (piano-llcc-island=4 alone programs it seconds later, inside kext start). Period 60 s
@@ -72,12 +72,11 @@ class ProfileTests(unittest.TestCase):
                       'piano-wifi-en0=1', 'piano-wifi-en0-name=0', 'piano-wifi-awdl=1',
                       'native-gop-display-flip=1', 'native-gop-display-flip-lossless=1',
                       'piano-dpu-flip=4', 'piano-dpu-underrun=1', 'piano-gpu-idle=2',
-                      'piano-gpu-input-floor=525', 'piano-cpufreq-walt=1'):
+                      'piano-gpu-idle-ddr=8', 'piano-cpufreq-walt=1'):
             self.assertIn(token, values['args'])
         # Key-level absence (any future value or comment cannot slip past or false-fail).
         arg_keys = {a.split('=', 1)[0] for a in values['args']}
         self.assertNotIn('piano-cpufreq-boost', arg_keys)
-        self.assertNotIn('piano-gpu-idle-ddr', arg_keys)
         for gone in ('piano-cpufreq-perf=2', 'piano-cpuidle=1', 'piano-cpuidle-period=0'):
             self.assertNotIn(gone, values['args'])
         # The composed 8-CPU loader line stays inside the 1013-byte refusal budget; the split

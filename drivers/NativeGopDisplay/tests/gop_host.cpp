@@ -36,6 +36,8 @@
 #include <vector>
 #include "../CopyRows.h"
 #include "GopCompose.h"
+#include "GopScale.h"
+#include "GopFrameInfo.h"
 #include "GopFence.h"
 #include "GopRefresh.h"
 #include "GopShotDiagnostics.h"
@@ -2436,8 +2438,318 @@ static void testSwapChainDeferredRelbuf()
     CHECK(rm.scanoutSwapID == 0u && rm.events.size() == 5 && rm.events[4].swapID == 14u && rm.events[4].tsAbs == 500ULL);
 }
 
+// ------------------------------------------------------------------------------------------------------------------- frame info / swap sync
+static void testFrameInfo()
+{
+  char key[64];
+  unsigned count = 0, mask = 0xdead;
+  static const char *const kNames[5] = {"Presentation_time", "Presentation_delta", "Requested_presentation",
+                                        "Flags", "CA_mode"};
+  for (unsigned i = 0; i < gopframeinfo::kKeyCount; ++i) {
+    CHECK(gopframeinfo::supported(i, &count, &key, &mask));
+    CHECK(count == gopframeinfo::kKeyCount && mask == 0);
+    CHECK(std::strcmp(key, kNames[i]) == 0);
+    bool cleanTail = true;
+    const size_t n = std::strlen(kNames[i]);
+    for (size_t k = n; k < gopframeinfo::kKeySize; ++k)
+      if (key[k] != '\0') cleanTail = false;
+    CHECK(cleanTail);
+  }
+  CHECK(!gopframeinfo::supported(gopframeinfo::kKeyCount, &count, &key, &mask));
+  CHECK(!gopframeinfo::supported(~0u, &count, &key, &mask));
+}
+
+static void testSwapSyncTable()
+{
+  SwapSyncTable t;
+  SwapSync s;
+  s.valid = true;   // a dirty out param must never survive a miss
+  t.record(0, 7, false, 0);                       // swapID 0 is never recorded
+  CHECK(!t.take(0, &s));
+  t.record(17, 0, false, 0);                      // an empty record never clobbers the slot
+  CHECK(!t.take(17, &s));
+  t.record(17, 0, true, 42);                      // fenced-only record
+  CHECK(t.take(17, &s) && s.swapID == 17 && s.holdWatermark == 0 && s.fenced && s.fence == 42);
+  CHECK(!t.take(17, &s));                         // take cleared it
+  t.record(17, 99, false, 0);
+  t.record(33, 55, false, 0);                     // 33 % 16 == 17 % 16: the newer write wins the slot …
+  CHECK(!t.take(17, &s));                         // … and the stale ID never takes it back
+  CHECK(t.take(33, &s) && s.holdWatermark == 55);
+  t.record(5, 0, true, 9);
+  t.cancel(21);                                   // 21 % 16 == 5 but the IDs differ: untouched
+  CHECK(t.take(5, &s) && s.fenced && s.fence == 9);
+  t.record(6, 1, false, 0);
+  t.cancel(6);
+  CHECK(!t.take(6, &s));
+  t.record(7, 2, false, 0);
+  t.reset();
+  CHECK(!t.take(7, &s));
+
+  HoldFenceCover c;
+  Job j;
+  j.fenced = true;
+  j.fence = 10;
+  CHECK(c.needsFence(j, true));                   // nothing waited yet: the job's fence stands
+  CHECK(!c.needsFence(j, false));                  // hold not retired (timeout / unanswered): never chases
+  j.fenced = false;
+  CHECK(!c.needsFence(j, true));
+  j.fenced = true;
+  c.noteWaited(1, 99);                            // ring 1 is not tracked
+  CHECK(!c.hasRing0);
+  c.noteWaited(0, 50);
+  CHECK(c.hasRing0 && c.waitedRing0 == 50);
+  j.fence = 50;
+  CHECK(!c.needsFence(j, true));                  // equal: already covered
+  j.fence = 49;
+  CHECK(!c.needsFence(j, true));                  // older: already covered
+  j.fence = 51;
+  CHECK(c.needsFence(j, true));                   // newer: wait
+  HoldFenceCover wrap;
+  wrap.noteWaited(0, 0xfffffffeu);
+  j.fence = 0xffffffffu;
+  CHECK(wrap.needsFence(j, true));                // newer across the 32-bit wrap
+  j.fence = 0u;
+  CHECK(wrap.needsFence(j, true));                // wrapped past 0xffffffff
+  j.fence = 0xfffffffeu;
+  CHECK(!wrap.needsFence(j, true));
+  // Monotonic ring-0 tracking + syncJobFence preservation across merged jobs and non-ring-0 holds:
+  HoldFenceCover m;
+  m.noteWaited(0, 500);
+  m.noteWaited(0, 495);                           // out-of-order older seqno never moves waitedRing0 backwards
+  CHECK(m.waitedRing0 == 500);
+  Job mergedNewer;
+  mergedNewer.holdWatermark = 1;
+  mergedNewer.fenced = true;
+  mergedNewer.fence = 505;
+  CHECK(m.needsFence(mergedNewer, true));         // 505 > 500: must still wait 505 before syncJobFence
+  HoldFenceCover::syncJobFence(mergedNewer, true, 500);
+  CHECK(mergedNewer.fenced && mergedNewer.fence == 505); // timeout on 500 never downgrades job.fence 505
+  Job mergedOlder;
+  mergedOlder.holdWatermark = 1;
+  mergedOlder.fenced = true;
+  mergedOlder.fence = 498;
+  CHECK(!m.needsFence(mergedOlder, true));        // 498 <= 500: already covered
+  HoldFenceCover::syncJobFence(mergedOlder, true, 500);
+  CHECK(mergedOlder.fenced && mergedOlder.fence == 500); // advances job.fence to 500 for fNeedFence
+  Job pureHoldRing1;
+  pureHoldRing1.holdWatermark = 1;
+  pureHoldRing1.fenced = false;
+  HoldFenceCover r1;
+  r1.noteWaited(1, 77);
+  CHECK(!r1.needsFence(pureHoldRing1, true));     // unfenced job stays unfenced during needsFence check
+  HoldFenceCover::syncJobFence(pureHoldRing1, true, 77);
+  CHECK(pureHoldRing1.fenced && pureHoldRing1.fence == 77);
+}
+
+static void testHwCursorAndMultiSwapCoalesce()
+{
+  int a, b, k1, k2;
+  const void *A = &a, *B = &b, *K1 = &k1, *K2 = &k2;
+  const Rect whole = panelRect(3200, 2136), curA{120, 200, 64, 64}, curB{164, 212, 64, 64};
+
+  // 1. D-P0-1 + Guardrail B: hwCursorOk=true keeps zero-copy tryFlip active with a visible cursor
+  //    and routes cursor-only updates via onlyHwCursor (zero full-panel CPU composition), while
+  //    hwCursorOk=false (piano-dpu-hwcursor=0) preserves 100% legacy software cursor fallback.
+  PanelState p;
+  Job fj;
+  fj.kind = Job::kFull;
+  fj.base = A;
+  fj.overlay = K1;
+  fj.flip = true;
+
+  Plan legacyPlan = planJob(p, fj, curA, whole, false, /*hwCursorOk=*/false);
+  CHECK(!legacyPlan.tryFlip && legacyPlan.cursorForced && legacyPlan.full && legacyPlan.bootBack);
+
+  Plan hwPlan = planJob(p, fj, curA, whole, false, /*hwCursorOk=*/true);
+  CHECK(hwPlan.tryFlip && hwPlan.tryHwCursor && !hwPlan.cursorForced && hwPlan.full && hwPlan.bootBack);
+  commitJob(p, hwPlan, /*flipped=*/true, curA);
+  CHECK(p.flipped && !p.current && p.cursor.empty());
+
+  Job cj;
+  cj.kind = Job::kCursor;
+  cj.base = A;
+  cj.overlay = K1;
+  cj.flip = true;
+  Plan movePlan = planJob(p, cj, curB, whole, false, /*hwCursorOk=*/true);
+  CHECK(movePlan.onlyHwCursor && !movePlan.cursorForced && movePlan.bootBack && movePlan.full);
+  commitJob(p, movePlan, /*flipped=*/true, curB);
+  CHECK(p.flipped && !p.current && p.cursor.empty());
+
+  // Runtime refusal (e.g., 2-pipe 4K60 DP DMA4 yield or machdep.piano_dpu_hwcursor=0):
+  // runJob leaves flipped=false and composes movePlan.rect[0]=whole + bootBack cleanly.
+  commitJob(p, movePlan, /*flipped=*/false, curB);
+  CHECK(!p.flipped && p.current && (p.cursor == curB));
+
+  // Scaled HiDPI (gopscale::plan) parity with hwCursorOk=true/false.
+  PanelState sp;
+  const gopcompose::BaseGeometry scaledGeo{makeRect(0, 0, 3840, 2564), whole};
+  Plan scaledLegacy = gopscale::plan(sp, fj, scaledGeo, curA, whole, true, true, false, false, false);
+  CHECK(!scaledLegacy.tryFlip && scaledLegacy.cursorForced);
+  Plan scaledHw = gopscale::plan(sp, fj, scaledGeo, curA, whole, true, true, false, false, true);
+  CHECK(scaledHw.tryFlip && scaledHw.tryHwCursor && !scaledHw.cursorForced);
+  commitJob(sp, scaledHw, true, curA);
+  Plan scaledMove = gopscale::plan(sp, cj, scaledGeo, curB, whole, true, true, false, false, true);
+  CHECK(scaledMove.onlyHwCursor && !scaledMove.cursorForced);
+
+  // 2. Guarded non-blocking DMA4 cursor completion + main-frame-only multi-swap coalescing.
+  Slot slot;
+  Busy idleForCursor;
+  Pipeline pipe;
+  pipe.damage = true;
+
+  // Five 120Hz+ cursor moves arriving while copyLoop is idle and no main swap is queued complete
+  // immediately (waitSerial == 0) and merge into one Job carrying the latest coordinates.
+  for (int step = 0; step < 5; ++step) {
+    SwapLayers sl;
+    sl.mask = 2u;
+    sl.surface[1] = K1;
+    sl.x1 = 300 + step * 7;
+    sl.y1 = 400 + step * 3;
+    LayerChange ch;
+    Job j = pipe.swapJob(sl, false, 0, true, &ch);
+    Admission ad = admitSwap(slot, idleForCursor, j, ch, kDeferAlways, /*coalesceSuperseded=*/false, /*asyncHwCursor=*/true);
+    CHECK(ad.hadJob && ad.waitSerial == 0 && !slot.coalescing);
+    if (step == 0) CHECK(ad.offer == Offer::Taken);
+    else CHECK(ad.offer == Offer::Merged);
+  }
+  CHECK(slot.busy && slot.job.kind == Job::kCursor && slot.job.x1 == 328 && slot.job.y1 == 412);
+
+  // When copyLoop is busy on an in-flight frame (e.g. waiting on a slow GPU fence) or when
+  // hwcursor is disabled at runtime (asyncHwCursor=false), cursor swaps must serialize cleanly
+  // instead of overtaking and advancing swap completion out of order.
+  {
+    Slot busyCursorSlot;
+    Busy busyMain;
+    busyMain.serial = 10;
+    busyMain.base = A;
+    SwapLayers sl;
+    sl.mask = 2u;
+    sl.surface[1] = K1;
+    sl.x1 = 350;
+    sl.y1 = 420;
+    LayerChange ch;
+    Job j = pipe.swapJob(sl, false, 0, true, &ch);
+    Admission adBusy = admitSwap(busyCursorSlot, busyMain, j, ch, kDeferAlways, false, /*asyncHwCursor=*/true);
+    CHECK(adBusy.hadJob && adBusy.waitSerial == j.serial && !busyCursorSlot.coalescing);
+
+    Slot offCursorSlot;
+    Admission adOff = admitSwap(offCursorSlot, idleForCursor, j, ch, kDeferAlways, false, /*asyncHwCursor=*/false);
+    CHECK(adOff.hadJob && adOff.waitSerial == j.serial && !offCursorSlot.coalescing);
+  }
+
+  // Superseded main-frame burst: Main B1 (dirty [0,0,100,100]) -> Main B2 (dirty [100,0,100,100]).
+  // Main B1 coalesces and holds slot.coalescing=true; a cursor-only swap must never coalesce or
+  // fast-complete ahead of a pending kFull job in slot; Main B2 clears coalescing and unites dirty rects.
+  Busy idleBusy;
+  Slot burstSlot;
+  Job taken;
+  {
+    const uint32_t d1Words[4] = {0, 0, 100, 100};
+    SwapLayers sMain1;
+    sMain1.mask = 1u;
+    sMain1.surface[0] = A;
+    sMain1.dirty = dirtyRegion(true, d1Words, 3200, 2136);
+    LayerChange ch1;
+    Job j1 = pipe.swapJob(sMain1, true, 41, true, &ch1);
+    Admission ad1 = admitSwap(burstSlot, idleBusy, j1, ch1, kDeferAlways, /*coalesceSuperseded=*/true, true);
+    CHECK(ad1.coalesced && ad1.waitSerial == 0 && burstSlot.coalescing);
+    CHECK(!takeJob(burstSlot, idleBusy, &taken));   // blocked while coalescing hold is active!
+
+    SwapLayers sCur;
+    sCur.mask = 2u;
+    sCur.surface[1] = K2;
+    sCur.x1 = 900;
+    sCur.y1 = 600;
+    LayerChange chCur;
+    Job jCur = pipe.swapJob(sCur, false, 0, true, &chCur);
+    Admission adCur = admitSwap(burstSlot, idleBusy, jCur, chCur, kDeferAlways, /*coalesceSuperseded=*/true, true);
+    CHECK(!adCur.coalesced && adCur.waitSerial == jCur.serial && !burstSlot.coalescing);
+
+    const uint32_t d2Words[4] = {100, 0, 100, 100};
+    SwapLayers sMain2;
+    sMain2.mask = 1u;
+    sMain2.surface[0] = B;
+    sMain2.dirty = dirtyRegion(true, d2Words, 3200, 2136);
+    LayerChange ch2;
+    Job j2 = pipe.swapJob(sMain2, true, 42, true, &ch2);
+    Admission ad2 = admitSwap(burstSlot, idleBusy, j2, ch2, kDeferAlways, /*coalesceSuperseded=*/false, true);
+    CHECK(!ad2.coalesced && ad2.waitSerial == j2.serial && !burstSlot.coalescing);
+    CHECK(takeJob(burstSlot, idleBusy, &taken));
+    CHECK(taken.kind == Job::kFull && taken.base == B && taken.overlay == K2 && taken.x1 == 900 && taken.y1 == 600);
+    CHECK(!taken.frameAll && (taken.frameDamage == makeRect(0, 0, 200, 100)) && taken.fence == 42);
+  }
+
+  // Surface-read hazard guard: if copyLoop is actively reading the released surface, admitSwap never completes early.
+  {
+    Busy readingA;
+    readingA.serial = 77;
+    readingA.base = A;
+    Slot hazardSlot;
+    LayerChange releasesA;
+    releasesA.base = true;
+    releasesA.released[0] = A;
+    Job jB;
+    jB.kind = Job::kFull;
+    jB.base = B;
+    jB.serial = 78;
+    Admission ad = admitSwap(hazardSlot, readingA, jB, releasesA, kDeferAlways, /*coalesceSuperseded=*/true, true);
+    CHECK(!ad.coalesced && ad.waitSerial >= 77 && !hazardSlot.coalescing);
+  }
+
+  // Live DPU scanout hazard guard: even when copyLoop is idle (Busy.serial == 0), a superseded swap
+  // that releases the currently scanned flippedSurface must never coalesce-complete early.
+  {
+    Busy idleBusy;
+    Slot scanoutSlot;
+    LayerChange releasesA;
+    releasesA.base = true;
+    releasesA.released[0] = A;
+    Job jB;
+    jB.kind = Job::kFull;
+    jB.base = B;
+    jB.serial = 79;
+    Admission adBlocked =
+        admitSwap(scanoutSlot, idleBusy, jB, releasesA, kDeferAlways, /*coalesceSuperseded=*/true, true, /*flippedSurface=*/A);
+    CHECK(!adBlocked.coalesced && adBlocked.waitSerial == 79 && !scanoutSlot.coalescing);
+
+    Slot safeSlot;
+    Admission adSafe =
+        admitSwap(safeSlot, idleBusy, jB, releasesA, kDeferAlways, /*coalesceSuperseded=*/true, true, /*flippedSurface=*/B);
+    CHECK(adSafe.coalesced && adSafe.waitSerial == 0 && safeSlot.coalescing);
+  }
+
+  // 3. Layer capability contract: DMA4 hardware cursor exposes MaxNumLayers=2 with Pipe 1 strictly
+  //    bounded to 256x256 (blocking fullscreen video/window detach), while rollback/external stays at 1.
+  {
+    const LayerCaps hw = layerCaps(/*external=*/false, /*flipMode=*/true, /*hwCursor=*/true,
+                                   /*cursorEnabled=*/true, 3840u, 2688u, 256u);
+    CHECK(hw.hwCursorPlane && hw.maxNumLayers == 2u);
+    CHECK(hw.pipeWidth[0] == 3840u && hw.pipeHeight[0] == 2688u);
+    CHECK(hw.pipeWidth[1] == 256u && hw.pipeHeight[1] == 256u);
+    CHECK(hw.pipeWidth[2] == 0u && hw.pipeHeight[2] == 0u && hw.pipeWidth[3] == 0u && hw.pipeHeight[3] == 0u);
+    CHECK(hw.maxSrcTotal == 3840ull * 2688ull + 256ull * 256ull);
+
+    const LayerCaps off = layerCaps(false, true, false, true, 3840u, 2688u, 256u);
+    CHECK(!off.hwCursorPlane && off.maxNumLayers == 1u);
+    CHECK(off.pipeWidth[0] == 3840u && off.pipeWidth[1] == 0u && off.pipeHeight[1] == 2688u);
+    CHECK(off.maxSrcTotal == 3840ull * 2688ull);
+
+    const LayerCaps ext = layerCaps(true, true, true, true, 3840u, 2688u, 256u);
+    CHECK(!ext.hwCursorPlane && ext.maxNumLayers == 1u && ext.maxSrcTotal == 0ull);
+
+    // Runtime Layer 1 defense-in-depth: cursors accepted, fullscreen video/non-BGRA rejected.
+    CHECK(allowLayer1Overlay(64u, 64u, kFormatBGRA, true, 256u));
+    CHECK(allowLayer1Overlay(256u, 256u, kFormatBGRA, true, 256u));
+    CHECK(allowLayer1Overlay(384u, 384u, kFormatBGRA, true, 256u));
+    CHECK(!allowLayer1Overlay(1920u, 1080u, kFormatBGRA, true, 256u));
+    CHECK(!allowLayer1Overlay(3200u, 2136u, kFormatBGRA, true, 256u));
+    CHECK(!allowLayer1Overlay(128u, 128u, kFormatRGhA, true, 256u));
+  }
+}
+
 int main()
 {
+    testHwCursorAndMultiSwapCoalesce();
     testM3ModeFallback();
     testSwapChainDeferredRelbuf();
     testVsyncPacing();
@@ -2456,6 +2768,8 @@ int main()
   testCompose();
   testLayers();
   testJobs();
+  testFrameInfo();
+  testSwapSyncTable();
   testPanel();
   testRefresh();
   testDamage();

@@ -242,7 +242,7 @@ void expectThermalVote(uint8_t level)
 void testSkinBands()
 {
   struct Band {int32_t enter, release; uint8_t level;};
-  const Band docked[] = {{35000, 33000, 13}, {45000, 43000, 12}, {47000, 45000, 11}, {49000, 47000, 10},
+  const Band docked[] = {{43000, 41000, 13}, {45000, 43000, 12}, {47000, 45000, 11}, {49000, 47000, 10},
                          {51000, 49000, 9}, {53000, 51000, 7}, {55000, 53000, 6}};
   const Band handheld[] = {{25000, 23000, 13}, {45000, 42000, 9}};
   for (uint8_t selector : {0, 1}) {
@@ -572,7 +572,7 @@ void testSustain()
   input.hpm = true;
   input.thermalProfiles = kThermalPerformance;
   applyEnergyMode(engine, input, kThermalPerformance, 0);
-  expectThermalVote(13);
+  expectThermalVote(14);
 
   // Interpolate the documented endpoints over 600 s of sustained demand. ADC conversions arrive every 5 s,
   // the skin API is read every 1 s, the guard runs every 100 ms, and DCVS services 10 ms windows in between.
@@ -587,11 +587,12 @@ void testSustain()
       sensors.heartbeat();
     }
     if (elapsedMs) Sensors::service(10);
-    // The linear proxy first reaches 45 C at the 500 s ADC round.
-    const uint8_t expected = elapsedMs < 500'000 ? 13 : 12;
+    // The linear proxy reaches 43 C (band 1 -> level 13) at the 235 s ADC round and 45 C (band 2 -> level 12) at 500 s.
+    const uint8_t expected = elapsedMs < 235'000 ? 14 : (elapsedMs < 500'000 ? 13 : 12);
+    const uint8_t expectedBand = elapsedMs < 235'000 ? 0 : (elapsedMs < 500'000 ? 1 : 2);
     expectThermalVote(expected);
     CHECK(guard.high() && guard.thermal().healthy && guard.thermal().skinValid && !guard.reason());
-    CHECK(guard.thermal().step == 14 && guard.thermal().downs == 0 && guard.thermal().band == (expected == 13 ? 1 : 2));
+    CHECK(guard.thermal().step == 14 && guard.thermal().downs == 0 && guard.thermal().band == expectedBand);
     if (elapsedMs == 0) CHECK(guard.thermal().skinMilli == 41200 && guard.thermal().raw == 706);
   }
   CHECK(gEnv.now - start == durationMs * ms && guard.thermal().skinMilli == 45800 && guard.thermal().raw == 841);

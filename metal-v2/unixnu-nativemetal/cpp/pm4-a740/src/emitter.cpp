@@ -8582,6 +8582,11 @@ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) {
     out_stats->a740_high_tile_demoted = nm::pm4::g_pm4_a740_high_tile_demoted.load(std::memory_order_relaxed);
 }
 
+void nm_pm4_a740_get_flex_stats(NmPm4FlexStats *out_stats) {
+    if (!out_stats) return;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+}
+
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) {
     return nm::pm4::g_pm4_msaa_gmem_emitted.load(std::memory_order_relaxed);
 }

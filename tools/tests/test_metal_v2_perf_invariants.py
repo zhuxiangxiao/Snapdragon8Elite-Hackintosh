@@ -72,8 +72,8 @@ class WindowServerTexturePool(unittest.TestCase):
         self.assertIn("nm_v2_is_xlarge_uma_macos", t)
         self.assertIn("12ULL * 1024ULL * 1024ULL * 1024ULL", t)
         self.assertIn("20ULL * 1024ULL * 1024ULL * 1024ULL", t)
-        # WindowServer keeps the verified 128 MiB pool / 8 s idle floor.
-        self.assertIn("nm_v2_is_window_server_proc() ? (8000ULL * 1000ULL * 1000ULL)", t)
+        # WindowServer keeps the verified 8 s idle floor (expanded xlarge UMA pool tier).
+        self.assertIn("if (nm_v2_is_window_server_proc()) return 8000ULL * 1000ULL * 1000ULL;", t)
 
     def test_gpu_private_switch_has_single_read_source(self):
         t = read(MM)

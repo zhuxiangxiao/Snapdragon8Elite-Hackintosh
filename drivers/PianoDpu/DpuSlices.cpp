@@ -1046,9 +1046,10 @@ void serve()
       const bool refreshOff = gA.modesEnabled() ? !gS.modeReady || gModeFailure != kIOReturnSuccess : gRefreshBroken;
       IOLockUnlock(gLock);
       note("slices: alive: refresh %u Hz%s (%u switches, %u failed, %llu swaps); pcc %u applies (%u failed, %u matrix calls, %u gamma "
-           "calls); panel %s (%u sleeps, %u calls); %llu loads %llu stores %u refused %u map failures",
+           "calls); panel %s (%u sleeps, %u calls); %llu loads %llu stores %u refused %u map failures %u irq-off",
            gHz, refreshOff ? " (off)" : "", gSwitches, gSwitchFailures, (unsigned long long)swaps, gPccApplies, gPccFailures, mc, gc,
-           gAsleep ? "asleep" : "awake", gSleeps, pc, (unsigned long long)gLoads, (unsigned long long)gStores, gRefused, gMapFailures);
+           gAsleep ? "asleep" : "awake", gSleeps, pc, (unsigned long long)gLoads, (unsigned long long)gStores, gRefused, gMapFailures,
+           gIrqOffMisses);
     }
   }
 }

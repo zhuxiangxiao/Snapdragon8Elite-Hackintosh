@@ -28,7 +28,7 @@ struct partition {
     uint64_t cached;  // block in block (UINT64_MAX: none)
     uint8_t block[4096];
 };
-static struct partition *gPart;
+static struct partition *gPart __attribute__((unused));
 static FatVolume *gVolume;
 
 // Bytes of the partition: whole blocks straight into to, the ends of a range through the one-block cache.

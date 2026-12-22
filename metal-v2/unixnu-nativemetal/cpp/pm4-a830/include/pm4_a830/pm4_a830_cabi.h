@@ -106,6 +106,21 @@ typedef struct NmPm4PassEmitStats {
     uint64_t a740_high_tile_demoted;
 } NmPm4PassEmitStats;
 
+typedef struct NmPm4FlexStats {
+    uint64_t gmem;
+    uint64_t sysmem;
+    uint64_t by_zero_draw;
+    uint64_t by_16x4;
+    uint64_t by_small_rt;
+    uint64_t by_load_low_draw;
+    uint64_t by_max_bins;
+    uint64_t by_replay_cap;
+    uint64_t by_ds_persist;
+    uint64_t by_plan_sysmem;
+    uint64_t by_ib_cap;
+    uint64_t by_plan_gmem;
+} NmPm4FlexStats;
+
 typedef struct NmPm4PassProfileEntry {
     uint32_t kind;
     uint32_t width;
@@ -170,6 +185,7 @@ NmEmitStatus nm_pm4_a830_compile_pso_draw_state_binning(
     uint32_t *out_words, uint32_t out_capacity_words, uint32_t *out_word_count);
 void nm_pm4_a830_get_fb_guard_stats(NmPm4FbGuardStats *out_stats);
 void nm_pm4_a830_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+void nm_pm4_a830_get_flex_stats(NmPm4FlexStats *out_stats);
 uint64_t nm_pm4_a830_get_msaa_gmem_emitted(void);
 void nm_pm4_a830_reset_pass_emit_stats(void);
 void nm_pm4_a830_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
@@ -224,6 +240,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
     uint32_t *out_words, uint32_t out_capacity_words, uint32_t *out_word_count);
 void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats);
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+void nm_pm4_a740_get_flex_stats(NmPm4FlexStats *out_stats);
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
 void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);

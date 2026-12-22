@@ -77,6 +77,18 @@ struct ModBuilder {
         return vid;
     }
 
+    uint32_t add_const_half_bits(uint32_t tid, uint16_t hbits) {
+        AirConstant c;
+        c.kind = ValueKind::ConstFloat;
+        c.type_id = tid;
+        c.int_val = hbits;
+        const uint32_t cidx = static_cast<uint32_t>(mod.constants.size());
+        mod.constants.push_back(std::move(c));
+        const uint32_t vid = static_cast<uint32_t>(mod.values.size());
+        mod.values.push_back(AirValueRef{ValueKind::ConstFloat, tid, cidx});
+        return vid;
+    }
+
     uint32_t add_const_null(uint32_t tid) {
         AirConstant c;
         c.kind = ValueKind::ConstNull;
@@ -1639,8 +1651,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
     }
 
     if (std::strcmp(nm_air_compiler_revision(),
-                    "air-to-nir-v25-a740a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v25-a740a750r3 compiler revision for cache invalidation, got '%s'\n",
+                    "air-to-nir-v37-a740noep-a750r3-up84-a830w3-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d") != 0) {
+        std::fprintf(stderr, "[FAIL] v10 const-buf expected v37 Wave 3.1 compiler revision for cache invalidation, got '%s'\n",
                      nm_air_compiler_revision());
         return false;
     }
@@ -4699,89 +4711,145 @@ static bool test_v21_tier2_argbuf_global_addr_no_tier1_hijack(struct ir3_compile
 }
 
 bool test_v22_fp16_and_fast_derivatives(struct ir3_compiler *ir3) {
-    // Fragment shader taking half4 input and calling air.dfdx.v4f16, air.fast_dfdy.v4f16,
-    // and air.fwidth.v4f16. Verifies FP16 inputs are widened to FP32 around ddx_fine/ddy_fine
-    // so ir3's TYPE_F32 DSX/DSY never misinterprets half registers, and ir3 compiles cleanly.
-    ModBuilder mb;
-    const uint32_t tf16 = mb.t_half();
-    const uint32_t tv4h = mb.t_vec(tf16, 4);
-    const uint32_t fn_t = mb.t_fn(tv4h, {tv4h});
-    const uint32_t fidx = mb.add_func("v22_fp16_deriv_fs", fn_t, false);
-    const uint32_t dfdx_fn = mb.add_func("air.dfdx.v4f16", mb.t_fn(tv4h, {tv4h}), true);
-    const uint32_t fast_dfdy_fn = mb.add_func("air.fast_dfdy.v4f16", mb.t_fn(tv4h, {tv4h}), true);
-    const uint32_t fwidth_fn = mb.add_func("air.fwidth.v4f16", mb.t_fn(tv4h, {tv4h}), true);
+    // 1. Multi-derivative pure-ALU fragment shader (dfdx + fast_dfdy + fwidth):
+    //    widens FP16 -> FP32 around coarse 2x2 ddx/ddy, then lowers >=2 pure-ALU derivatives
+    //    to SP-internal `shuffle_xor` (`shfl.xor`) while asserting NEED_FULL_QUAD + USES_SUBGROUPS.
+    {
+        ModBuilder mb;
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tv4h = mb.t_vec(tf16, 4);
+        const uint32_t fn_t = mb.t_fn(tv4h, {tv4h});
+        const uint32_t fidx = mb.add_func("v22_fp16_deriv_fs", fn_t, false);
+        const uint32_t dfdx_fn = mb.add_func("air.dfdx.v4f16", mb.t_fn(tv4h, {tv4h}), true);
+        const uint32_t fast_dfdy_fn = mb.add_func("air.fast_dfdy.v4f16", mb.t_fn(tv4h, {tv4h}), true);
+        const uint32_t fwidth_fn = mb.add_func("air.fwidth.v4f16", mb.t_fn(tv4h, {tv4h}), true);
 
-    mb.begin_func_body(fidx, 1);
-    const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
 
-    AirInst c0{}; c0.kind = InstKind::Call; c0.type_id = tv4h;
-    c0.callee_val_id = mb.mod.functions[dfdx_fn].value_id;
-    c0.operands = {args[0]};
-    const uint32_t dx = mb.emit(fidx, 0, c0);
+        AirInst c0{}; c0.kind = InstKind::Call; c0.type_id = tv4h;
+        c0.callee_val_id = mb.mod.functions[dfdx_fn].value_id;
+        c0.operands = {args[0]};
+        const uint32_t dx = mb.emit(fidx, 0, c0);
 
-    AirInst c1{}; c1.kind = InstKind::Call; c1.type_id = tv4h;
-    c1.callee_val_id = mb.mod.functions[fast_dfdy_fn].value_id;
-    c1.operands = {args[0]};
-    const uint32_t dy = mb.emit(fidx, 0, c1);
+        AirInst c1{}; c1.kind = InstKind::Call; c1.type_id = tv4h;
+        c1.callee_val_id = mb.mod.functions[fast_dfdy_fn].value_id;
+        c1.operands = {args[0]};
+        const uint32_t dy = mb.emit(fidx, 0, c1);
 
-    AirInst c2{}; c2.kind = InstKind::Call; c2.type_id = tv4h;
-    c2.callee_val_id = mb.mod.functions[fwidth_fn].value_id;
-    c2.operands = {args[0]};
-    const uint32_t fw = mb.emit(fidx, 0, c2);
+        AirInst c2{}; c2.kind = InstKind::Call; c2.type_id = tv4h;
+        c2.callee_val_id = mb.mod.functions[fwidth_fn].value_id;
+        c2.operands = {args[0]};
+        const uint32_t fw = mb.emit(fidx, 0, c2);
 
-    AirInst a0{}; a0.kind = InstKind::BinOp; a0.opcode = 0; a0.type_id = tv4h;
-    a0.operands = {dx, dy};
-    const uint32_t s0 = mb.emit(fidx, 0, a0);
+        AirInst a0{}; a0.kind = InstKind::BinOp; a0.opcode = 0; a0.type_id = tv4h;
+        a0.operands = {dx, dy};
+        const uint32_t s0 = mb.emit(fidx, 0, a0);
 
-    AirInst a1{}; a1.kind = InstKind::BinOp; a1.opcode = 0; a1.type_id = tv4h;
-    a1.operands = {s0, fw};
-    const uint32_t s1 = mb.emit(fidx, 0, a1);
+        AirInst a1{}; a1.kind = InstKind::BinOp; a1.opcode = 0; a1.type_id = tv4h;
+        a1.operands = {s0, fw};
+        const uint32_t s1 = mb.emit(fidx, 0, a1);
 
-    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4h; ret.operands = {s1};
-    mb.emit(fidx, 0, ret, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4h; ret.operands = {s1};
+        mb.emit(fidx, 0, ret, false);
 
-    AirEntryPointMeta ep;
-    ep.stage = AirStage::Fragment;
-    ep.func_val_id = mb.mod.functions[fidx].value_id;
-    ep.func_name = "v22_fp16_deriv_fs";
-    AirArgMeta in0{};
-    in0.arg_index = 0;
-    in0.kind = AirArgKind::FragmentInput;
-    in0.stage_io_tag = "generated(5colorDv4_Dh)";
-    in0.type_name = "half4";
-    ep.inputs = {in0};
-    AirOutputMeta out0{};
-    out0.struct_elem_index = 0;
-    out0.kind = AirOutputKind::RenderTarget;
-    out0.rt_index = 0;
-    out0.type_name = "half4";
-    ep.outputs = {out0};
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v22_fp16_deriv_fs";
+        AirArgMeta in0{};
+        in0.arg_index = 0;
+        in0.kind = AirArgKind::FragmentInput;
+        in0.stage_io_tag = "generated(5colorDv4_Dh)";
+        in0.type_name = "half4";
+        ep.inputs = {in0};
+        AirOutputMeta out0{};
+        out0.struct_elem_index = 0;
+        out0.kind = AirOutputKind::RenderTarget;
+        out0.rt_index = 0;
+        out0.type_name = "half4";
+        ep.outputs = {out0};
 
-    LoweringOptions opts;
-    opts.allow_fp16 = true;
-    opts.capture_nir = true;
-    opts.capture_disasm = true;
-    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
-    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
-        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives compile failed: st=%d err=%s\n",
-                     res.status, res.error_detail.c_str());
-        return false;
+        LoweringOptions opts;
+        opts.allow_fp16 = true;
+        opts.capture_nir = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] v22 fp16 multi-deriv compile failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        if (res.nir_text.find("32 ") == std::string::npos ||
+            res.nir_text.find("shuffle_xor") == std::string::npos ||
+            res.nir_text.find("ddx_fine") != std::string::npos ||
+            res.nir_text.find("ddy_fine") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v22 fp16 multi-deriv expected 32-bit shuffle_xor (no ddx_fine/ddy_fine):\n%s\n",
+                         res.nir_text.c_str());
+            return false;
+        }
+        if ((res.reflection.flags & NM_AIR_REFL_NEED_FULL_QUAD) == 0u ||
+            (res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) == 0u) {
+            std::fprintf(stderr, "[FAIL] v22 fp16 multi-deriv missing NEED_FULL_QUAD/USES_SUBGROUPS (flags=0x%x)\n",
+                         res.reflection.flags);
+            return false;
+        }
     }
-    if (res.nir_text.find("32 ") == std::string::npos ||
-        res.nir_text.find("ddx_fine") == std::string::npos ||
-        res.nir_text.find("ddy_fine") == std::string::npos) {
-        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives missing 32-bit ddx_fine/ddy_fine in NIR:\n%s\n",
-                     res.nir_text.c_str());
-        return false;
+
+    // 2. Single-derivative fragment shader (deriv_cnt == 1 < 2 -> keeps coarse 32-bit `ddx`, not `ddx_fine`):
+    {
+        ModBuilder mb;
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tv4h = mb.t_vec(tf16, 4);
+        const uint32_t fn_t = mb.t_fn(tv4h, {tv4h});
+        const uint32_t fidx = mb.add_func("v22_fp16_single_deriv_fs", fn_t, false);
+        const uint32_t dfdx_fn = mb.add_func("air.dfdx.v4f16", mb.t_fn(tv4h, {tv4h}), true);
+
+        mb.begin_func_body(fidx, 1);
+        AirInst c0{}; c0.kind = InstKind::Call; c0.type_id = tv4h;
+        c0.callee_val_id = mb.mod.functions[dfdx_fn].value_id;
+        c0.operands = {mb.mod.functions[fidx].arg_value_ids[0]};
+        const uint32_t dx = mb.emit(fidx, 0, c0);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4h; ret.operands = {dx};
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep;
+        ep.stage = AirStage::Fragment;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "v22_fp16_single_deriv_fs";
+        AirArgMeta in0{};
+        in0.arg_index = 0;
+        in0.kind = AirArgKind::FragmentInput;
+        in0.stage_io_tag = "generated(5colorDv4_Dh)";
+        in0.type_name = "half4";
+        ep.inputs = {in0};
+        AirOutputMeta out0{};
+        out0.struct_elem_index = 0;
+        out0.kind = AirOutputKind::RenderTarget;
+        out0.rt_index = 0;
+        out0.type_name = "half4";
+        ep.outputs = {out0};
+
+        LoweringOptions opts;
+        opts.allow_fp16 = true;
+        opts.capture_nir = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] v22 single-deriv compile failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        if (res.nir_text.find("32 ") == std::string::npos ||
+            res.nir_text.find("ddx") == std::string::npos ||
+            res.nir_text.find("ddx_fine") != std::string::npos ||
+            res.nir_text.find("16  = ddx") != std::string::npos) {
+            std::fprintf(stderr, "[FAIL] v22 single-deriv expected coarse 32-bit ddx (no ddx_fine):\n%s\n",
+                         res.nir_text.c_str());
+            return false;
+        }
     }
-    if (res.nir_text.find("16 ") != std::string::npos &&
-        (res.nir_text.find("16  = ddx") != std::string::npos ||
-         res.nir_text.find("16  = ddy") != std::string::npos)) {
-        std::fprintf(stderr, "[FAIL] v22 fp16 derivatives still emitted 16-bit ddx/ddy in NIR:\n%s\n",
-                     res.nir_text.c_str());
-        return false;
-    }
-    std::printf("[PASS] v22 fp16+fast fragment derivatives widen half->float around ddx_fine/ddy_fine and compile to ir3\n");
+
+    std::printf("[PASS] v22 fp16+fast fragment derivatives: coarse 32-bit ddx/ddy + >=2-deriv shuffle_xor + NEED_FULL_QUAD green\n");
     return true;
 }
 
@@ -5735,8 +5803,8 @@ bool test_v24_mtlb_v22_without_mdsz() {
 static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
     // 1. Verify v34 AIR cache revision string bump.
     const char *rev = nm_air_compiler_revision();
-    if (!rev || std::strncmp(rev, "air-to-nir-v34-", 15) != 0) {
-        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v34-* revision, got '%s'\n", rev ? rev : "<null>");
+    if (!rev || std::strncmp(rev, "air-to-nir-v37-", 15) != 0) {
+        std::fprintf(stderr, "[FAIL] pr71 expected air-to-nir-v37-* revision, got '%s'\n", rev ? rev : "<null>");
         return false;
     }
 
@@ -5833,8 +5901,263 @@ static bool test_pr71_v34_undef_phi_cycles(ir3_compiler *ir3) {
                      res.nir_text.c_str());
         return false;
     }
-    std::printf("[PASS] pr71 v34 + opt_undef_phi_cycles: revision='%s', collapsed undef loop phi cycle (ir3=%zuB)\n",
+    std::printf("[PASS] pr71 v37 + opt_undef_phi_cycles: revision='%s', collapsed undef loop phi cycle (ir3=%zuB)\n",
                 rev, res.ir3_bytes.size());
+    return true;
+}
+
+static bool test_w3d_fp16_ftz_div_and_subnormal_chains(ir3_compiler *ir3) {
+    // Reproduces WeatherUI droplets_fragment subnormal denominator chain on FTZ (gen < 8):
+    //   e0 = (r + 0.08h) * 0.0001h (0x068E), e1 = (r + 0.04h) * 0.0001h, q = (d - e0) / (e1 - e0)
+    // Verifies promote_fp16_subnormal_chains + widen_fp16_div_for_ftz widen the subnormal-seeded
+    // FP16 arithmetic & reciprocal/divide chain to 32-bit float and compile cleanly to IR3.
+    ModBuilder mb;
+    const uint32_t tf16 = mb.t_half();
+    const uint32_t tv4h = mb.t_vec(tf16, 4);
+    const uint32_t ti32 = mb.t_int(32);
+    const uint32_t fn_t = mb.t_fn(tv4h, {tv4h});
+    const uint32_t fidx = mb.add_func("w3d_droplets_subnormal_fs", fn_t, false);
+
+    const uint32_t c_0p08 = mb.add_const_half_bits(tf16, 0x2D1Fu); // ~0.08h
+    const uint32_t c_0p04 = mb.add_const_half_bits(tf16, 0x291Fu); // ~0.04h
+    const uint32_t c_1e_4 = mb.add_const_half_bits(tf16, 0x068Eu); // ~0.0001h (near-subnormal < 0x1000)
+    const uint32_t c_idx0 = mb.add_const_int(ti32, 0);
+    const uint32_t c_idx1 = mb.add_const_int(ti32, 1);
+    const uint32_t c_zero4 = mb.add_const_null(tv4h);
+
+    mb.begin_func_body(fidx, 1);
+    const uint32_t in_vec = mb.mod.functions[fidx].arg_value_ids[0];
+
+    AirInst ex0{}; ex0.kind = InstKind::ExtractElement; ex0.type_id = tf16; ex0.operands = {in_vec, c_idx0};
+    const uint32_t r_val = mb.emit(fidx, 0, ex0);
+    AirInst ex1{}; ex1.kind = InstKind::ExtractElement; ex1.type_id = tf16; ex1.operands = {in_vec, c_idx1};
+    const uint32_t d_val = mb.emit(fidx, 0, ex1);
+
+    AirInst add0{}; add0.kind = InstKind::BinOp; add0.opcode = 0; add0.type_id = tf16; add0.operands = {r_val, c_0p08};
+    const uint32_t r0 = mb.emit(fidx, 0, add0);
+    AirInst mul0{}; mul0.kind = InstKind::BinOp; mul0.opcode = 2; mul0.type_id = tf16; mul0.operands = {r0, c_1e_4};
+    const uint32_t e0 = mb.emit(fidx, 0, mul0);
+
+    AirInst add1{}; add1.kind = InstKind::BinOp; add1.opcode = 0; add1.type_id = tf16; add1.operands = {r_val, c_0p04};
+    const uint32_t r1 = mb.emit(fidx, 0, add1);
+    AirInst mul1{}; mul1.kind = InstKind::BinOp; mul1.opcode = 2; mul1.type_id = tf16; mul1.operands = {r1, c_1e_4};
+    const uint32_t e1 = mb.emit(fidx, 0, mul1);
+
+    AirInst sub_num{}; sub_num.kind = InstKind::BinOp; sub_num.opcode = 1; sub_num.type_id = tf16; sub_num.operands = {d_val, e0};
+    const uint32_t num = mb.emit(fidx, 0, sub_num);
+    AirInst sub_den{}; sub_den.kind = InstKind::BinOp; sub_den.opcode = 1; sub_den.type_id = tf16; sub_den.operands = {e1, e0};
+    const uint32_t den = mb.emit(fidx, 0, sub_den);
+    AirInst div_q{}; div_q.kind = InstKind::BinOp; div_q.opcode = 3; div_q.type_id = tf16; div_q.operands = {num, den};
+    const uint32_t q = mb.emit(fidx, 0, div_q);
+
+    AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tv4h; ins.operands = {c_zero4, q, c_idx0};
+    const uint32_t out_v = mb.emit(fidx, 0, ins);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4h; ret.operands = {out_v};
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep;
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "w3d_droplets_subnormal_fs";
+    AirArgMeta in0{};
+    in0.arg_index = 0;
+    in0.kind = AirArgKind::FragmentInput;
+    in0.stage_io_tag = "generated(5colorDv4_Dh)";
+    in0.type_name = "half4";
+    ep.inputs = {in0};
+    AirOutputMeta out0{};
+    out0.struct_elem_index = 0;
+    out0.kind = AirOutputKind::RenderTarget;
+    out0.rt_index = 0;
+    out0.type_name = "half4";
+    ep.outputs = {out0};
+
+    LoweringOptions opts;
+    opts.allow_fp16 = true;
+    opts.capture_nir = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] w3d droplets subnormal FS compile failed: st=%d err=%s\n",
+                     res.status, res.error_detail.c_str());
+        return false;
+    }
+    if (res.nir_text.find("frcp") == std::string::npos ||
+        res.nir_text.find("16  = frcp") != std::string::npos) {
+        std::fprintf(stderr, "[FAIL] w3d droplets subnormal FS expected 32-bit frcp (no 16-bit frcp):\n%s\n",
+                     res.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] w3d FP16 FTZ div + subnormal constant chain promotion (WeatherUI droplets pattern) green\n");
+    return true;
+}
+
+static bool test_w3d_tex_mip_table_reflection(ir3_compiler *ir3) {
+    // Verifies non-zero LOD air.write_texture_2d stays on direct slot when enable_tex_mip_table=false
+    // (Wave 3.1 untouched .mm safety) and redirects to slots 232..247 + emits NM_AIR_BIND_TEX_MIP_TABLE
+    // when enable_tex_mip_table=true (Wave 3.2 .mm contract).
+    auto build_and_compile = [&](bool enable_mip_tbl, LoweringResult &out_res) -> bool {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv2i = mb.t_vec(ti32, 2);
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t tp_tex = mb.t_ptr(mb.t_opaque("struct._texture_2d_t"), 1);
+        const uint32_t wr_t = mb.t_fn(tv, {tp_tex, tv2i, tv4f, ti32});
+        const uint32_t fn_t = mb.t_fn(tv, {tp_tex, ti32});
+        const uint32_t wr_fn = mb.add_func("air.write_texture_2d.v4f32", wr_t, true);
+        const uint32_t fidx = mb.add_func("w3d_mip_write_cs", fn_t, false);
+
+        const uint32_t c_coord = mb.add_const_null(tv2i);
+        const uint32_t c_color = mb.add_const_null(tv4f);
+
+        mb.begin_func_body(fidx, 1);
+        const auto &args = mb.mod.functions[fidx].arg_value_ids;
+        AirInst wcall{}; wcall.kind = InstKind::Call; wcall.type_id = tv;
+        wcall.callee_val_id = mb.mod.functions[wr_fn].value_id;
+        wcall.operands = {args[0], c_coord, c_color, args[1]}; // dynamic non-zero LOD
+        mb.emit(fidx, 0, wcall, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fidx, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fidx].value_id;
+        ep.func_name = "w3d_mip_write_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta t0{};
+        t0.arg_index = 0;
+        t0.kind = AirArgKind::Texture;
+        t0.location_index = 5;
+        t0.has_location_index = true;
+        t0.tex_dim = 2;
+        t0.access = 2;
+        ep.inputs = {
+            t0,
+            make_sys_arg(1, AirArgKind::ThreadIndexInThreadgroup),
+        };
+
+        LoweringOptions opts{};
+        opts.enable_tex_mip_table = enable_mip_tbl;
+        opts.capture_nir = true;
+        out_res = compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
+        return out_res.status == NM_AIR_OK && !out_res.ir3_bytes.empty();
+    };
+
+    LoweringResult r_off{}, r_on{};
+    if (!build_and_compile(false, r_off) || !build_and_compile(true, r_on)) {
+        std::fprintf(stderr, "[FAIL] w3d tex_mip_table compile failed: off=%d(%s) on=%d(%s)\n",
+                     r_off.status, r_off.error_detail.c_str(), r_on.status, r_on.error_detail.c_str());
+        return false;
+    }
+    for (const auto &b : r_off.meta.bindings) {
+        if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
+            std::fprintf(stderr, "[FAIL] w3d expected no NM_AIR_BIND_TEX_MIP_TABLE when flag is off\n");
+            return false;
+        }
+    }
+    bool found_mip_tbl = false;
+    for (const auto &b : r_on.meta.bindings) {
+        if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE && b.metal_index == 5u &&
+            b.desc_slot == 232u && b.buffer_size == 16u &&
+            std::strcmp(b.name, "__nm_tex_mip_table") == 0) {
+            found_mip_tbl = true;
+        }
+    }
+    if (!found_mip_tbl || r_on.nir_text.find("232") == std::string::npos) {
+        std::fprintf(stderr, "[FAIL] w3d missing NM_AIR_BIND_TEX_MIP_TABLE(slot=232,len=16) when enabled:\n%s\n",
+                     r_on.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] w3d NM_AIR_BIND_TEX_MIP_TABLE reflection (off=direct Wave 3.1 safe, on=232..247) green\n");
+    return true;
+}
+
+static bool test_w3d_a830_shfl_deriv() {
+    // End-to-end Adreno 830 (0x44050001, Gen8) verification of Liquid Glass 2x2 quad shuffle_xor
+    // derivatives + NM_AIR_REFL_NEED_FULL_QUAD + single-wave64 invariant.
+    struct fd_dev_id dev_id{};
+    dev_id.chip_id = NM_AIR_CHIP_ADRENO_830;
+    const struct fd_dev_info *raw_info = fd_dev_info_raw(&dev_id);
+    if (!raw_info) {
+        std::fprintf(stderr, "[FAIL] w3d Adreno 830 fd_dev_info_raw(0x44050001) unavailable\n");
+        return false;
+    }
+    struct fd_dev_info info = *raw_info;
+    info.props.supports_double_threadsize = false;
+    info.props.has_fs_tex_prefetch = false;
+    info.props.has_early_preamble = false;
+    info.props.has_alias_rt = false;
+    info.props.load_shader_consts_via_preamble = false;
+    struct ir3_compiler_options copts{};
+    copts.disable_cache = true;
+    copts.push_ubo_with_preamble = true;
+    copts.bindless_fb_read_descriptor = -1;
+    copts.bindless_fb_read_slot = -1;
+    copts.storage_16bit = info.props.storage_16bit;
+    copts.storage_8bit = false;
+    copts.uche_trap_base = 0x0001fffffffff000ull;
+    struct ir3_compiler *ir3_830 = ir3_compiler_create(nullptr, &dev_id, &info, &copts);
+    if (!ir3_830) {
+        std::fprintf(stderr, "[FAIL] w3d Adreno 830 ir3_compiler_create failed\n");
+        return false;
+    }
+    ir3_830->has_predication = false;
+
+    ModBuilder mb;
+    const uint32_t tf32 = mb.t_float();
+    const uint32_t tv4f = mb.t_vec(tf32, 4);
+    const uint32_t fn_t = mb.t_fn(tv4f, {tv4f});
+    const uint32_t fidx = mb.add_func("w3d_a830_liquid_glass_sdf_fs", fn_t, false);
+    const uint32_t fwidth_fn = mb.add_func("air.fwidth.v4f32", mb.t_fn(tv4f, {tv4f}), true);
+
+    mb.begin_func_body(fidx, 1);
+    AirInst fw{}; fw.kind = InstKind::Call; fw.type_id = tv4f;
+    fw.callee_val_id = mb.mod.functions[fwidth_fn].value_id;
+    fw.operands = {mb.mod.functions[fidx].arg_value_ids[0]};
+    const uint32_t v_fw = mb.emit(fidx, 0, fw);
+    AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {v_fw};
+    mb.emit(fidx, 0, ret, false);
+
+    AirEntryPointMeta ep{};
+    ep.stage = AirStage::Fragment;
+    ep.func_val_id = mb.mod.functions[fidx].value_id;
+    ep.func_name = "w3d_a830_liquid_glass_sdf_fs";
+    AirArgMeta in0{};
+    in0.arg_index = 0;
+    in0.kind = AirArgKind::FragmentInput;
+    in0.stage_io_tag = "user(sdf)";
+    in0.type_name = "float4";
+    ep.inputs = {in0};
+    AirOutputMeta out0{};
+    out0.struct_elem_index = 0;
+    out0.kind = AirOutputKind::RenderTarget;
+    out0.rt_index = 0;
+    out0.type_name = "float4";
+    ep.outputs = {out0};
+
+    LoweringOptions opts{};
+    opts.capture_nir = true;
+    opts.capture_disasm = true;
+    LoweringResult res = compile_air_entry_to_ir3(ir3_830, NM_AIR_CHIP_ADRENO_830, mb.mod, ep, opts);
+    ir3_compiler_destroy(ir3_830);
+
+    if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+        std::fprintf(stderr, "[FAIL] w3d A830 Liquid Glass SDF FS compile failed: st=%d err=%s\n",
+                     res.status, res.error_detail.c_str());
+        return false;
+    }
+    if (res.nir_text.find("shuffle_xor") == std::string::npos ||
+        (res.reflection.flags & NM_AIR_REFL_NEED_FULL_QUAD) == 0u ||
+        (res.reflection.flags & NM_AIR_REFL_USES_SUBGROUPS) == 0u ||
+        (res.reflection.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) != 0u ||
+        res.reflection.prefetch_end_of_quad != 0u) {
+        std::fprintf(stderr, "[FAIL] w3d A830 SDF FS unexpected reflection/NIR (flags=0x%x eoq=%u):\n%s\n",
+                     res.reflection.flags, res.reflection.prefetch_end_of_quad, res.nir_text.c_str());
+        return false;
+    }
+    std::printf("[PASS] w3d Adreno 830 (0x44050001) fwidth -> shuffle_xor + NEED_FULL_QUAD + wave64 green (ir3=%zuB)\n",
+                res.ir3_bytes.size());
     return true;
 }
 
@@ -6170,6 +6493,9 @@ int main() {
     if (!test_v24_bitcode_inlineasm_and_old_mdnode()) ++failures;
     if (!test_v24_mtlb_v22_without_mdsz()) ++failures;
     if (!test_pr71_v34_undef_phi_cycles(ir3)) ++failures;
+    if (!test_w3d_fp16_ftz_div_and_subnormal_chains(ir3)) ++failures;
+    if (!test_w3d_tex_mip_table_reflection(ir3)) ++failures;
+    if (!test_w3d_a830_shfl_deriv()) ++failures;
 
     glsl_type_singleton_decref();
     ir3_compiler_destroy(ir3);

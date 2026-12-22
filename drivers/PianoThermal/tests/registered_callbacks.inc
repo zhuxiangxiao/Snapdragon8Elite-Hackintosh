@@ -3,7 +3,13 @@
 namespace registered_callbacks {
 
 enum perfcontrol_event { CONTEXT_SWITCH, QUANTUM_EXPIRY, THREAD_GROUP_UPDATE, PERFCONTROL_ATTR_UPDATE };
-enum { PERFCONTROL_CLASS_IDLE = 1, PERFCONTROL_CLASS_NONUI = 6, SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5 };
+enum {
+    PERFCONTROL_CLASS_IDLE = 1,
+    PERFCONTROL_CLASS_UTILITY = 4,
+    PERFCONTROL_CLASS_BACKGROUND = 5,
+    PERFCONTROL_CLASS_NONUI = 6,
+    SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5
+};
 struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; };
 struct perfcontrol_cpu_counters {};
 struct sched_perfcontrol_callbacks {
@@ -115,7 +121,8 @@ struct Sm8750Thermal : IOService {
         schedState.domainMask[0] = 1;
         schedState.curKhz[0] = kPerfOpps[0];
         schedState.maxKhz[0] = kPerfOpps[15];
-        schedState.sched[0].rateLimitAbs = schedutil::rateLimitUs(domain);
+        schedState.sched[0].upRateLimitAbs = schedutil::rateLimitUs(domain);
+        schedState.sched[0].downRateLimitAbs = schedutil::rateLimitUs(domain);
         schedState.sched[0].maxLevel = 15;
         tracker.halfLife = 32000;
         tracker.base = mach_absolute_time();

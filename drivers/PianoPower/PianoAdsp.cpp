@@ -144,7 +144,7 @@ QcomSmem gSmem;
 QcomSmemPartition gPart;
 bool gHavePart;
 QcomSmp2p gP2p;
-int gStopEntry = -1;
+[[maybe_unused]] int gStopEntry = -1;
 QcomQmp gQmp;
 QcomGlink gGlink;
 bool gGlinkStarted;
@@ -278,9 +278,11 @@ uint32_t replyPollSlice(uint64_t now) {
             n += gReplyHistogram[median];
             if (n > gReplyCount / 2) break; // upper median, exact integer-ms histogram
         }
-        say("[aud-adsp1:pending-reply-1ms] replies %u total %llu median-ms %u max-ms %u pending %u expired %u overflow %u slice-ms %u bound-ms %u idle-ms %u",
-            gReplyCount, (unsigned long long)gReplyTotal, median, gReplyMax, pending, gReplyExpired, gReplyOverflow,
-            kReplySliceMs, kReplyFastMs, kSteadySliceMs);
+        if (gKnobs.trace || gReplyCount || pending || gReplyExpired || gReplyOverflow) {
+            say("[aud-adsp1:pending-reply-1ms] replies %u total %llu median-ms %u max-ms %u pending %u expired %u overflow %u slice-ms %u bound-ms %u idle-ms %u",
+                gReplyCount, (unsigned long long)gReplyTotal, median, gReplyMax, pending, gReplyExpired, gReplyOverflow,
+                kReplySliceMs, kReplyFastMs, kSteadySliceMs);
+        }
         bzero(gReplyHistogram, sizeof gReplyHistogram);
         gReplyCount = gReplyMax = gReplyExpired = gReplyOverflow = 0;
         gReplyReportAt = now;
@@ -1408,9 +1410,9 @@ extern "C" void piano_adsp_start(void) {
     PE_parse_boot_argn("piano-power-map", &gKnobs.map, sizeof gKnobs.map);
     PE_parse_boot_argn("piano-power-load-first", &gKnobs.loadFirst, sizeof gKnobs.loadFirst);
     PE_parse_boot_argn("piano-glink-intent-grant", &gIntentGrant, sizeof gIntentGrant);
-    uint32_t sensors = 0;
-    PE_parse_boot_argn("piano-sensors", &sensors, sizeof sensors);
-    __atomic_store_n(&gTraceEnabled, sensors == 4, __ATOMIC_RELEASE);
+    uint32_t sensTrace = 0;
+    PE_parse_boot_argn("piano-sensors-trace", &sensTrace, sizeof sensTrace);
+    __atomic_store_n(&gTraceEnabled, sensTrace != 0, __ATOMIC_RELEASE);
     if (gTraceEnabled) registerObserve();
     if (gTraceEnabled) say("[sens-trace1] ev=armed cap=64-per-port-per-boundary doorbells=64-per-direction trigger=first-514");
     if (gKnobs.delay > 600) gKnobs.delay = 600;

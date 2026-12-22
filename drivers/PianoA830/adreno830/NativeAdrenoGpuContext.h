@@ -25,7 +25,8 @@ enum : uint64_t {
     GpuScratchIova=0x302000, GpuNullGuardBytes=0x100000, GpuGmemIova=0x4000000, GpuGmemBytes=0xC00000,
     GpuApertureBytes=0x100000000, GpuApertureBytes2G=0x80000000, GpuApertureBytes16G=0x400000000, GpuClientBase=0x20000000,
     GpuApertureBytes64G=0x1000000000,  /* UniXNU-piano (2026-11-22, GPU-SLOTS): pagani-gpu-va=64, a 36-bit input */
-    GpuApertureBytes256G=0x4000000000  /* UniXNU-piano (2026-11-25, gpu/slots2): pagani-gpu-va=256, a 38-bit input, paged mode only */
+    GpuApertureBytes256G=0x4000000000, /* UniXNU-piano (2026-11-25, gpu/slots2): pagani-gpu-va=256, a 38-bit input, paged mode only */
+    GpuApertureBytes512G=0x8000000000  /* pagani-gpu-va=512: a 39-bit input, single L1 root page, paged mode only */
 };
 enum : size_t {GpuSqeBytes=0x1C000, GpuAqeBytes=0x7000, GpuRingBytes=0x8000, GpuPageBytes=0x1000};
 enum NativeAdrenoGpuBufferIndex : unsigned {
@@ -80,9 +81,10 @@ public:
     NativeAdrenoSmmuContext &smmu() {return smmu_;}
     uint64_t apertureBytes() const {return aperture_;}
     /* The input size the context was prepared with: 34 bits for the 16 GiB aperture, else 32 (the publish shell's input_bits).
-     * UniXNU-piano: 36 for the 64 GiB one, 38 for the 256 GiB one (gpu/slots2). */
+     * UniXNU-piano: 36 for the 64 GiB one, 38 for the 256 GiB one (gpu/slots2), 39 for the 512 GiB one. */
     unsigned inputBits() const
-    {return aperture_>GpuApertureBytes64G?38u:aperture_>GpuApertureBytes16G?36u:aperture_>GpuApertureBytes?34u:32u;}
+    {return aperture_>GpuApertureBytes256G?39u:aperture_>GpuApertureBytes64G?38u:aperture_>GpuApertureBytes16G?36u:
+        aperture_>GpuApertureBytes?34u:32u;}
     uint64_t guardTable() const {return guard_.spanCount()?guard_.spans()[0].physical:0;}
     unsigned outputBits() const {return output_bits_;}
     uint32_t poolMib() const {return pool_mib_;}   /* the pool reserved (0: none) */

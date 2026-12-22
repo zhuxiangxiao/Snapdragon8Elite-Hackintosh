@@ -248,6 +248,7 @@ pub mod attachment_flags {
     pub const HAS_STENCIL_ACTIONS: u32 = 1 << 4;
     pub const HAS_RESOLVE_TARGET: u32 = 1 << 5;
     pub const HAS_SEPARATE_STENCIL: u32 = 1 << 6;
+    pub const MEMORYLESS: u32 = 1 << 7;
 }
 
 /// Inline flag bits for `CommandOpcode::SetDepthBias` (`inline_args[2]`).

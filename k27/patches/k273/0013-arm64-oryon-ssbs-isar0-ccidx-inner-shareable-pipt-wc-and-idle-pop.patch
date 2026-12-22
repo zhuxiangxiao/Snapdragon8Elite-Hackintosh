@@ -1,0 +1,519 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 6487e07..d430bca 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -750,6 +750,10 @@ arm_init_cpu(
+ 
+ 	os_atomic_andnot(&cpu_data_ptr->cpu_flags, SleepState, relaxed);
+ 
++#if defined(__arm64__)
++	arm64_icache_check_cpu_ctr();
++#endif
++
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
+ 
+@@ -887,7 +891,7 @@ arm_init_idle_cpu(
+ #if __arm64__
+ 	wfe_timeout_init();
+ 	pmap_clear_user_ttb();
+-	flush_mmu_tlb();
++	flush_core_tlb();
+ #endif
+ 
+ #ifdef  APPLETYPHOON
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index b5b3ba9..931b7aa 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -45,7 +45,28 @@
+ #include <vm/vm_map.h>
+ #include <vm/pmap.h>
+ 
++#include <arm/atomic.h>
+ #include <arm/misc_protos.h>
++#if defined(__arm64__)
++#include <arm64/proc_reg.h>
++#include <os/atomic_private.h>
++
++/* 0 = unprobed, 1 = all probed CPUs PIPT with IminLine >= (1<<MMU_I_CLINE), -1 = non-PIPT sticky. */
++int32_t arm64_icache_pipt_state = 0;
++
++void
++arm64_icache_check_cpu_ctr(void)
++{
++	uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++	uint32_t iminline = 4u << (ctr & 0xFu);
++	if ((ctr & CTR_EL0_L1Ip_MASK) == CTR_EL0_L1Ip_PIPT && iminline >= (1u << MMU_I_CLINE)) {
++		(void)os_atomic_cmpxchg(&arm64_icache_pipt_state, 0, 1, release);
++	} else {
++		os_atomic_store(&arm64_icache_pipt_state, -1, release);
++		InvalidatePoU_Icache();
++	}
++}
++#endif
+ 
+ /*
+  * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
+@@ -148,8 +169,45 @@ dcache_incoherent_io_flush64(
+ 	unsigned int remaining,
+ 	unsigned int *res)
+ {
++	pmap_paddr_t paddr = CAST_DOWN(pmap_paddr_t, pa);
+ 	cpu_data_t *cpu_data_ptr = getCpuDatap();
+ 
++	if (size == 0) {
++		return;
++	}
++
++	if (isphysmem(paddr)) {
++		unsigned int wimg_bits = pmap_cache_attributes((ppnum_t) (paddr >> PAGE_SHIFT));
++		if ((wimg_bits == VM_WIMG_IO) || (wimg_bits == VM_WIMG_WCOMB) || (wimg_bits == VM_WIMG_RT)) {
++			vm_size_t first_chunk = PAGE_SIZE - (paddr & PAGE_MASK);
++			if (size <= first_chunk) {
++				__builtin_arm_dsb(DSB_SY); /* Drain Oryon WC merge buffer to PoC for non-coherent PianoA830/PianoDpu */
++				return;
++			}
++			bool all_noncacheable = true;
++			pmap_paddr_t scan = paddr + first_chunk;
++			unsigned int rem = size - (unsigned int)first_chunk;
++			while (rem > 0) {
++				if (!isphysmem(scan)) {
++					all_noncacheable = false;
++					break;
++				}
++				unsigned int w = pmap_cache_attributes((ppnum_t) (scan >> PAGE_SHIFT));
++				if ((w != VM_WIMG_IO) && (w != VM_WIMG_WCOMB) && (w != VM_WIMG_RT)) {
++					all_noncacheable = false;
++					break;
++				}
++				unsigned int step = (rem > PAGE_SIZE) ? PAGE_SIZE : rem;
++				scan += step;
++				rem -= step;
++			}
++			if (all_noncacheable) {
++				__builtin_arm_dsb(DSB_SY); /* Drain Oryon WC merge buffer to PoC for non-coherent PianoA830/PianoDpu */
++				return;
++			}
++		}
++	}
++
+ 	if ((cache_info()->c_bulksize_op != 0) && (remaining >= (cache_info()->c_bulksize_op))) {
+ 		FlushPoC_Dcache();
+ 		if (cpu_data_ptr->cpu_cache_dispatch != NULL) {
+@@ -158,7 +216,6 @@ dcache_incoherent_io_flush64(
+ 		*res = BWOpDone;
+ 	} else {
+ 		vm_offset_t     vaddr;
+-		pmap_paddr_t    paddr = CAST_DOWN(pmap_paddr_t, pa);
+ 		vm_size_t       count;
+ 		unsigned int    wimg_bits, index;
+ 
+@@ -191,6 +248,7 @@ dcache_incoherent_io_flush64(
+ 		}
+ 	}
+ 
++	__builtin_arm_dsb(DSB_SY); /* Mandatory full-system PoC ordering for non-coherent PianoA830/PianoDpu */
+ 	return;
+ }
+ 
+@@ -207,6 +265,7 @@ dcache_incoherent_io_store64(
+ 	if (isphysmem(paddr)) {
+ 		unsigned int wimg_bits = pmap_cache_attributes((ppnum_t) (paddr >> PAGE_SHIFT));
+ 		if ((wimg_bits == VM_WIMG_IO) || (wimg_bits == VM_WIMG_WCOMB) || (wimg_bits == VM_WIMG_RT)) {
++			__builtin_arm_dsb(DSB_SY); /* Drain Oryon WC merge buffer to PoC for non-coherent PianoA830/PianoDpu */
+ 			return;
+ 		}
+ 	}
+@@ -250,6 +309,7 @@ dcache_incoherent_io_store64(
+ 		}
+ 	}
+ 
++	__builtin_arm_dsb(DSB_SY); /* Mandatory full-system PoC ordering for non-coherent PianoA830/PianoDpu */
+ 	return;
+ }
+ 
+diff --git a/osfmk/arm/caches_internal.h b/osfmk/arm/caches_internal.h
+index 96167cc..062c80a 100644
+--- a/osfmk/arm/caches_internal.h
++++ b/osfmk/arm/caches_internal.h
+@@ -83,6 +83,10 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ 
+ extern void InvalidatePoU_Icache(void);
+ extern void InvalidatePoU_IcacheRegion(vm_offset_t va, size_t length);
++#if defined(__arm64__)
++extern int32_t arm64_icache_pipt_state;
++extern void arm64_icache_check_cpu_ctr(void);
++#endif
+ 
+ extern void cache_sync_page(ppnum_t pp);
+ 
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 1f672e9..0ff13b4 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -454,6 +454,23 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
+ 	gARM_FEAT_AES = 1;
+ 	gARM_FEAT_SHA256 = 1;
+ 	bits |= kHasARMv8Crypto;
++#else
++	/* piano (BCM2837 machine config): read the crypto extensions from ID_AA64ISAR0_EL1 (Oryon: AES+PMULL, SHA1, SHA256). */
++	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN) {
++		gARM_FEAT_AES = 1;
++	}
++	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN) {
++		gARM_FEAT_PMULL = 1;
++	}
++	if ((isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN) {
++		gARM_FEAT_SHA1 = 1;
++	}
++	if ((isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN) {
++		gARM_FEAT_SHA256 = 1;
++	}
++	if (gARM_FEAT_AES && gARM_FEAT_PMULL && gARM_FEAT_SHA1 && gARM_FEAT_SHA256) {
++		bits |= kHasARMv8Crypto;
++	}
+ #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
+ 
+ 	*commpage_bits |= bits;
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+index 2b838e7..6d98612 100644
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -411,11 +411,34 @@ arm_mvfp_info(void)
+ }
+ 
+ 
++static void
++decode_ccsidr(uint64_t raw, bool ccidx, uint32_t *linesz, uint32_t *assoc, uint32_t *numsets)
++{
++	if (ccidx) {
++		*linesz = 16U << (raw & 0x7ULL);
++		*assoc = (uint32_t)((raw >> 3) & 0x1fffffULL) + 1U;
++		*numsets = (uint32_t)((raw >> 32) & 0xffffffULL) + 1U;
++	} else {
++		arm_cache_ccsidr_info_t info;
++		info.value = (uint32_t)raw;
++		*linesz = 4U * (1U << (info.bits.LineSize + 2U));
++		*assoc = info.bits.Assoc + 1U;
++		*numsets = info.bits.NumSets + 1U;
++	}
++}
++
+ void
+ do_cacheid(void)
+ {
+ 	arm_cache_clidr_info_t arm_cache_clidr_info;
+ 	arm_cache_ccsidr_info_t arm_cache_ccsidr_info;
++	uint64_t raw_ccsidr;
++	uint32_t linesz = 0, assoc = 0, numsets = 0;
++#if defined(__arm64__)
++	const bool has_ccidx = (((__builtin_arm_rsr64("ID_AA64MMFR2_EL1") >> 20) & 0xfULL) != 0);
++#else
++	const bool has_ccidx = false;
++#endif
+ 
+ 	/*
+ 	 * We only need to parse cache geometry parameters once per cluster type.
+@@ -444,35 +467,41 @@ do_cacheid(void)
+ 	/* Select L1 data/unified cache */
+ 
+ 	machine_write_csselr(CSSELR_L1, CSSELR_DATA_UNIFIED);
+-	arm_cache_ccsidr_info.value = machine_read_ccsidr();
++	raw_ccsidr = machine_read_ccsidr64();
++	arm_cache_ccsidr_info.value = (uint32_t)raw_ccsidr;
+ 
+ 	cpuid_cache_info_p->c_unified = (arm_cache_clidr_info.bits.Ctype1 == 0x4) ? 1 : 0;
+ 
+-	switch (arm_cache_ccsidr_info.bits.c_type) {
+-	case 0x1:
+-		cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
+-		break;
+-	case 0x2:
+-		cpuid_cache_info_p->c_type = CACHE_READ_ALLOCATION;
+-		break;
+-	case 0x4:
++	if (has_ccidx) {
+ 		cpuid_cache_info_p->c_type = CACHE_WRITE_BACK;
+-		break;
+-	case 0x8:
+-		cpuid_cache_info_p->c_type = CACHE_WRITE_THROUGH;
+-		break;
+-	default:
+-		cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
++	} else {
++		switch (arm_cache_ccsidr_info.bits.c_type) {
++		case 0x1:
++			cpuid_cache_info_p->c_type = CACHE_WRITE_ALLOCATION;
++			break;
++		case 0x2:
++			cpuid_cache_info_p->c_type = CACHE_READ_ALLOCATION;
++			break;
++		case 0x4:
++			cpuid_cache_info_p->c_type = CACHE_WRITE_BACK;
++			break;
++		case 0x8:
++			cpuid_cache_info_p->c_type = CACHE_WRITE_THROUGH;
++			break;
++		default:
++			cpuid_cache_info_p->c_type = CACHE_UNKNOWN;
++		}
+ 	}
+ 
+-	cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-	cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++	decode_ccsidr(raw_ccsidr, has_ccidx, &linesz, &assoc, &numsets);
++	cpuid_cache_info_p->c_linesz = linesz;
++	cpuid_cache_info_p->c_assoc = assoc;
+ 
+ 	/* I cache size */
+-	cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_isize = numsets * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 
+ 	/* D cache size */
+-	cpuid_cache_info_p->c_dsize = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++	cpuid_cache_info_p->c_dsize = numsets * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 
+ 
+ 	if ((arm_cache_clidr_info.bits.Ctype3 == 0x4) ||
+@@ -485,11 +514,13 @@ do_cacheid(void)
+ 			/* Select L2 data cache */
+ 			machine_write_csselr(CSSELR_L2, CSSELR_DATA_UNIFIED);
+ 		}
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
++		raw_ccsidr = machine_read_ccsidr64();
++		arm_cache_ccsidr_info.value = (uint32_t)raw_ccsidr;
+ 
+-		cpuid_cache_info_p->c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		cpuid_cache_info_p->c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
+-		cpuid_cache_info_p->c_l2size = (arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
++		decode_ccsidr(raw_ccsidr, has_ccidx, &linesz, &assoc, &numsets);
++		cpuid_cache_info_p->c_linesz = linesz;
++		cpuid_cache_info_p->c_assoc = assoc;
++		cpuid_cache_info_p->c_l2size = numsets * cpuid_cache_info_p->c_linesz * cpuid_cache_info_p->c_assoc;
+ 		cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
+ 		cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
+ 
+@@ -507,7 +538,7 @@ do_cacheid(void)
+ 		 * TODO: Are there any special considerations for our unusual
+ 		 * cache geometries (3MB)?
+ 		 */
+-		vm_cache_geometry_colors = ((arm_cache_ccsidr_info.bits.NumSets + 1) * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
++		vm_cache_geometry_colors = (numsets * cpuid_cache_info_p->c_linesz) / PAGE_SIZE;
+ 		kprintf(" vm_cache_geometry_colors: %d\n", vm_cache_geometry_colors);
+ 	} else {
+ 		cpuid_cache_info_p->c_l2size = 0;
+@@ -518,11 +549,12 @@ do_cacheid(void)
+ 
+ 	if (cpuid_cache_info_p->c_unified == 0) {
+ 		machine_write_csselr(CSSELR_L1, CSSELR_INSTR);
+-		arm_cache_ccsidr_info.value = machine_read_ccsidr();
+-		uint32_t c_linesz = 4 * (1 << (arm_cache_ccsidr_info.bits.LineSize + 2));
+-		uint32_t c_assoc = (arm_cache_ccsidr_info.bits.Assoc + 1);
++		raw_ccsidr = machine_read_ccsidr64();
++		arm_cache_ccsidr_info.value = (uint32_t)raw_ccsidr;
++		uint32_t c_linesz = 0, c_assoc = 0, c_sets = 0;
++		decode_ccsidr(raw_ccsidr, has_ccidx, &c_linesz, &c_assoc, &c_sets);
+ 		/* I cache size */
+-		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
++		cpuid_cache_info_p->c_isize = c_sets * c_linesz * c_assoc;
+ 	}
+ 
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
+diff --git a/osfmk/arm/cpuid_internal.h b/osfmk/arm/cpuid_internal.h
+index 741a738..171e5a9 100644
+--- a/osfmk/arm/cpuid_internal.h
++++ b/osfmk/arm/cpuid_internal.h
+@@ -41,6 +41,7 @@ arm_mvfp_info_t *machine_arm_mvfp_info(void);
+ uint32_t machine_read_midr(void);
+ uint32_t machine_read_clidr(void);
+ uint32_t machine_read_ccsidr(void);
++uint64_t machine_read_ccsidr64(void);
+ 
+ // CSSELR_EL1.Level bits position 0b1110.
+ typedef enum {
+diff --git a/osfmk/arm/machine_cpuid.c b/osfmk/arm/machine_cpuid.c
+index 128d5f6..7e0a43b 100644
+--- a/osfmk/arm/machine_cpuid.c
++++ b/osfmk/arm/machine_cpuid.c
+@@ -61,6 +61,15 @@ machine_read_ccsidr(void)
+ 	return (uint32_t)ccsidr;
+ }
+ 
++uint64_t
++machine_read_ccsidr64(void)
++{
++	uint64_t ccsidr;
++	__asm__ volatile ("mrs	%0, CCSIDR_EL1"  : "=r" (ccsidr));
++
++	return ccsidr;
++}
++
+ void
+ machine_write_csselr(csselr_cache_level level, csselr_cache_type type)
+ {
+diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
+index a17a07d..92b1700 100644
+--- a/osfmk/arm/rtclock.c
++++ b/osfmk/arm/rtclock.c
+@@ -436,6 +436,10 @@ SetIdlePop(void)
+ 		return FALSE;
+ 	}
+ 
++	if (cdp->cpu_idle_latency == 0x0ULL) {
++		return TRUE;
++	}
++
+ 	time = cdp->rtcPop - cdp->cpu_idle_latency;
+ 
+ 	delay_time = deadline_to_decrementer(time, current_time);
+@@ -455,6 +459,9 @@ ClearIdlePop(
+ 	cpu_data_t * cdp;
+ 
+ 	cdp = getCpuDatap();
++	if (wfi && cdp->cpu_idle_pop == 0x0ULL) {
++		return;
++	}
+ 	cdp->cpu_idle_pop = 0x0ULL;
+ 
+ 	/*
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index 58a91a8..251ea21 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -44,9 +44,9 @@
+ LEXT(InvalidatePoU_Icache)
+ LEXT(invalidate_mmu_icache)
+ 	ARM64_PROLOG
+-	dsb		sy
++	dsb		ish
+ 	ic		ialluis								// Invalidate icache
+-	dsb		sy
++	dsb		ish
+ 	isb		sy
+ 	ret
+ 
+@@ -61,8 +61,14 @@ LEXT(invalidate_mmu_icache)
+ LEXT(InvalidatePoU_IcacheRegion)
+ 	ARM64_STACK_PROLOG
+ 	PUSH_FRAME
++	cbz		x1, L_ipui_done
+ 	bl		EXT(CleanPoU_DcacheRegion)
+-#if __ARM_IC_NOALIAS_ICACHE__
++#if !__ARM_IC_NOALIAS_ICACHE__
++	adrp	x9, EXT(arm64_icache_pipt_state)@page
++	ldr		w9, [x9, EXT(arm64_icache_pipt_state)@pageoff]
++	cmp		w9, #1
++	b.ne	L_ipui_ialluis
++#endif
+ 	mov		x9, #((1<<MMU_I_CLINE)-1) 
+ 	and		x2, x0, x9
+ 	bic		x0, x0, x9							// Cached aligned
+@@ -74,11 +80,16 @@ L_ipui_loop:
+ 	add		x0, x0, #1<<MMU_I_CLINE				// Get next cache aligned addr
+ 	subs	x1, x1, #1							// Decrementer cache line counter
+ 	b.pl	L_ipui_loop							// Loop in counter not null
+-	dsb		sy
++	dsb		ish
++	isb		sy
++#if !__ARM_IC_NOALIAS_ICACHE__
++	b		L_ipui_done
++L_ipui_ialluis:
++	ic		ialluis
++	dsb		ish
+ 	isb		sy
+-#else
+-	bl		EXT(InvalidatePoU_Icache)
+ #endif
++L_ipui_done:
+ 	POP_FRAME
+ 	ARM64_STACK_EPILOG EXT(InvalidatePoU_IcacheRegion)
+ 
+@@ -256,21 +267,24 @@ LEXT(CleanPoU_DcacheRegion)
+ 	ARM64_PROLOG
+ #if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	/* "Fully Coherent." */
++	dsb		sy
+ #else /* !defined(APPLE_ARM64_ARCH_FAMILY) */
++	cbz		x1, L_cpudr_done
+ 	mov		x9, #((1<<MMU_CLINE)-1)
+ 	and		x2, x0, x9
+ 	bic		x3, x0, x9							// Cached aligned
+ 	add		x4, x1, x2
+ 	sub		x4, x4, #1
+ 	lsr		x4, x4, #MMU_CLINE					// Set cache line counter
+-	dmb		sy
++	dmb		ish
+ L_cpudr_loop:
+ 	dc		cvau, x3							// Clean dcache line to PoU 
+ 	add		x3, x3, #(1<<MMU_CLINE)				// Get next cache aligned addr
+ 	subs	x4, x4, #1							// Decrementer cache line counter
+ 	b.pl	L_cpudr_loop						// Loop in counter not null
++L_cpudr_done:
++	dsb		ish
+ #endif /* defined(APPLE_ARM64_ARCH_FAMILY) */
+-	dsb		sy
+ 	ret
+ 
+ .macro CLEANPOC_DCACHEREGION
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 8492d15..7e279b8 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -515,7 +515,9 @@
+ 
+ #define SPSR_INTERRUPTS_ENABLED(x) (!(x & DAIF_FIQF))
+ 
+-#if HAS_ARM_FEAT_SSBS2
++/* piano (BCM2837 machine config on Oryon): FEAT_SSBS2 is implemented. Run user and kernel code with PSTATE.SSBS=1, as Linux
++ * does by default; SSBS=0 (the non-SSBS2 default below) costs Oryon 1.7-2.5x on store-to-load heavy code (2026-12-12). */
++#if HAS_ARM_FEAT_SSBS2 || defined(BCM2837)
+ #define PSR64_SSBS_U32_DEFAULT  PSR64_SSBS_32
+ #define PSR64_SSBS_U64_DEFAULT  PSR64_SSBS_64
+ #define PSR64_SSBS_KRN_DEFAULT  PSR64_SSBS_64
+@@ -741,8 +743,12 @@
+ #define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS
+ #else
+ #define SCTLR_EIS_DEFAULT         (SCTLR_EIS)
++#if defined(BCM2837)
++#define SCTLR_DSSBS_DEFAULT       SCTLR_DSSBS   /* piano: exceptions enter with SSBS=1 (see PSR64_SSBS_*_DEFAULT) */
++#else
+ #define SCTLR_DSSBS_DEFAULT       (0)
+ #endif
++#endif
+ 
+ #if ERET_IS_NOT_CONTEXT_SYNCHRONIZING
+ #define SCTLR_EOS_DEFAULT         (0)
+@@ -1167,18 +1173,18 @@
+ #define T0SZ_HW 17ULL
+ #endif
+ #define TCR_EL1_BASE \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_HW << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+ 
+ #if __ARM64_PMAP_SUBPAGE_L1__ && CONFIG_SPTM
+ #define TCR_EL1_BASE_BOOT \
+-	(TCR_IPS_VALUE | TCR_SH0_OUTER | TCR_ORGN0_WRITEBACK |         \
++	(TCR_IPS_VALUE | TCR_SH0_INNER | TCR_ORGN0_WRITEBACK |         \
+ 	 TCR_IRGN0_WRITEBACK | (T0SZ_EARLY_BOOT << TCR_T0SZ_SHIFT) |          \
+-	 TCR_SH1_OUTER | TCR_ORGN1_WRITEBACK | \
++	 TCR_SH1_INNER | TCR_ORGN1_WRITEBACK | \
+ 	 TCR_IRGN1_WRITEBACK | (TCR_TG1_GRANULE_SIZE) |                 \
+ 	 TCR_TBI0_TOPBYTE_IGNORED | (TCR_TBID0_ENABLE) | TCR_E0PD_VALUE | \
+ 	 TCR_EL1_DTBI | TCR_EL1_ASID | TCR_EL1_EXTRA)
+@@ -1858,7 +1864,8 @@
+ #define SH_NONE         0x0 /* Non shareable  */
+ #define SH_NONE         0x0 /* Device shareable */
+ #define SH_DEVICE       0x2 /* Normal memory Inner non shareable - Outer non shareable */
+-#define SH_OUTER_MEMORY 0x2 /* Normal memory Inner shareable - Outer shareable */
++/* SM8750 r9.6 (0034): map normal memory and walks Inner Shareable (was 0x2, Outer shareable). */
++#define SH_OUTER_MEMORY 0x3 /* Inner shareable (was 0x2, Outer shareable) */
+ #define SH_INNER_MEMORY 0x3 /* Normal memory Inner shareable - Outer non shareable */
+ 
+ #if HAS_MTE

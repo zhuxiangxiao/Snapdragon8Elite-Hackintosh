@@ -373,6 +373,10 @@ void cxHost()
     EXPECT(rig->cx.get(status)==0 && rig->cx.get(mask)==A8XX_CX_MISC_INT_GPU_CC_IRQ && !(adreno830_status.irq_off&A830IrqOffCxHost));
     rig->cx.set(status,A8XX_CX_MISC_INT_GPU_CC_IRQ);
     EXPECT(gGic.deliver(kCxIntid)==1 && rig->irq.stats().cx_freq_limits==1 && rig->cx.get(status)==0);
+    /* slumber S9 masks CX_MISC_INT_0_MASK to 0 and CX collapse leaves stale status: restore() clears and reprograms bit31 */
+    EXPECT(rig->irq.quiesce(false)==kIOReturnSuccess);
+    rig->cx.set(mask,0u);rig->cx.set(status,0x00300000u);
+    EXPECT(rig->irq.restore()==kIOReturnSuccess && rig->cx.get(status)==0 && rig->cx.get(mask)==A8XX_CX_MISC_INT_GPU_CC_IRQ);
     /* a stuck status trips the guard after 64 entries: CX_MISC mask 0, SPI disabled */
     rig->cx.clear_offset=~0u;   /* clears no longer work */
     rig->cx.set(status,A8XX_CX_MISC_INT_GPU_CC_IRQ);

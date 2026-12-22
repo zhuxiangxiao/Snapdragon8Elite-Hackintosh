@@ -54,6 +54,9 @@ public:
     static constexpr uint64_t DailyWindowNs=1000000000000000000ull;   /* about 31.7 years: no expiry within a boot */
     void daily() {daily_=true;windowNs_=DailyWindowNs;if(recovery_)recovery_->qualificationDaily();}
     bool isDaily() const {return daily_;}
+    void setNextIdleRelax(bool relax) {__atomic_store_n(&nextIdleRelax_,relax,__ATOMIC_RELEASE);}
+    bool nextIdleRelax() const {return __atomic_load_n(&nextIdleRelax_,__ATOMIC_ACQUIRE);}
+    uint64_t currentLeaseNs() const {return __atomic_load_n(&leaseNs_,__ATOMIC_ACQUIRE);}
     A830R3bThermal &thermal() {return thermal_;}
     uint64_t thermalSnapshot() const {return thermal_.published();}
     bool ready() const {return __atomic_load_n(&ready_,__ATOMIC_ACQUIRE);}
@@ -131,12 +134,13 @@ public:
     }
     void checkLease(uint64_t now,A830ExitContext source=A830ExitContext::Guard) {
         const uint64_t at=__atomic_load_n(&heartbeatAt_,__ATOMIC_ACQUIRE);
+        const uint64_t r3bLease=currentLeaseNs();
         if(r3b_ && high() && openedAt() && now>=openedAt() && now-openedAt()>=windowNs_)
             fault(A830QualExpired,now,source);
-        else if(__atomic_load_n(&high_,__ATOMIC_ACQUIRE) && (r3b_?(now>=at && now-at>A830R3bThermal::Lease):(now>=at && now-at>=2500000000ull)))
+        else if(__atomic_load_n(&high_,__ATOMIC_ACQUIRE) && (r3b_?(now>=at && now-at>r3bLease):(now>=at && now-at>=2500000000ull)))
             fault(A830QualSensor,now,source);
         else if(power_->qualificationLatched() && !reason())fault(A830QualVote,now,source);
-        if(r3b_ && openedAt() && (now>=at && now-at>A830R3bThermal::Lease))power_->setQualificationCeiling(1,2);
+        if(r3b_ && openedAt() && (now>=at && now-at>r3bLease))power_->setQualificationCeiling(1,2);
     }
     void sample(uint64_t now,const Sm8750TsensSample &gpu,A830ExitContext source=A830ExitContext::Dcvs) {
         if(r3b_) {
@@ -191,8 +195,11 @@ private:
             __atomic_store_n(&openedAt_,now,__ATOMIC_RELEASE);__atomic_store_n(&high_,true,__ATOMIC_RELEASE);
             a830ExitTrace.add(A830ExitStage::Permit,0,now+windowNs_,0,0,0,now);
         }
+        const uint64_t nextLease=(daily_ && nextIdleRelax())?A830R3bThermal::IdleLease:A830R3bThermal::Lease;
+        __atomic_store_n(&leaseNs_,nextLease,__ATOMIC_RELEASE);
+        thermal_.leaseNs=nextLease;
         const uint64_t end=openedAt()+windowNs_;
-        power_->setQualificationLease(now+A830R3bThermal::Lease<end?now+A830R3bThermal::Lease:end);
+        power_->setQualificationLease(now+nextLease<end?now+nextLease:end);
         uint8_t cap=hardBoard?1:uint8_t(thermal_.published());
         if(!high() && cap>3)cap=3;
         if(cap>top_)cap=top_;
@@ -211,6 +218,8 @@ private:
     uint64_t firstFailure_=0,legacyProtectionAt_=0;
     uint64_t openedAt_=0,lastSamples_[2]={};
     uint64_t heartbeatAt_=0;
+    uint64_t leaseNs_=A830R3bThermal::Lease;
+    bool nextIdleRelax_=false;
     uint64_t windowNs_=602000000000ull;
 };
 #endif
