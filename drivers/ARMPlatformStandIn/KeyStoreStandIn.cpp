@@ -27,6 +27,8 @@
 #include <sys/random.h>
 #include <sys/sysctl.h>
 
+#include "SoftAksKem.h"
+
 SYSCTL_DECL(_machdep);
 
 extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
@@ -64,6 +66,10 @@ constexpr bool isEcP256KeyType(int64_t kt)
 {
     return kt == kRefKeyTypeEcP256 || kt == kRefKeyTypePkaP256;
 }
+constexpr bool isKemKeyType(int64_t kt)
+{
+    return softaks::kem::isKemKeyType(kt);
+}
 constexpr size_t kP256KeyBytes = 32, kP256MaxDerSigBytes = 72;
 #if defined(__GNUC__) || defined(__clang__)
 #define PIANO_AKS_NOINLINE __attribute__((noinline))
@@ -91,6 +97,7 @@ constexpr ClientRule kClientPolicy[] = {
     {"com.apple.keystore.access-keychain-keys", nullptr, false, kCapState | kCapKeys},
     {"com.apple.keystore.domain.select", "com.apple.keystore.config.set.user_uuid", true, kCapState | kCapBags},
     {"com.apple.BluetoothServices", nullptr, true, kCapState},
+    {"com.apple.keystore.info", nullptr, false, kCapState},
     {"com.apple.keystore.filevault", nullptr, true, kCapState | kCapFileVault},
     {"com.apple.keystore.device", nullptr, false, kCapState | kCapDevice},
     {"com.apple.keystore.domain.select", nullptr, true, kCapDomainSelect},
@@ -2205,10 +2212,53 @@ void buildDataAad(const char domain[3], const uint8_t kid[16], uint8_t aad[19])
     memcpy(aad + 3, kid, 16);
 }
 
+PIANO_AKS_NOINLINE bool kemDerivePub(int64_t kt, const uint8_t itemKey[32], ScopedDataBuf &pubOut)
+{
+    const size_t pubLen = softaks::kem::kemPubBytes(kt);
+    if (pubLen == 0)
+        return false;
+    ScopedDataBuf wsBuf;
+    if (!wsBuf.alloc(sizeof(softaks::kem::Workspace)) || !pubOut.alloc(pubLen))
+        return false;
+    auto *ws = reinterpret_cast<softaks::kem::Workspace *>(wsBuf.ptr);
+    size_t gotLen = 0;
+    return softaks::kem::derivePublicKey(kt, itemKey, *ws, pubOut.ptr, pubLen, gotLen) && gotLen == pubLen;
+}
+
+PIANO_AKS_NOINLINE bool kemEncapsulate(int64_t kt, const uint8_t *pubPtr, size_t pubLen,
+                                       ScopedDataBuf &ctOut, uint8_t ssOut[32])
+{
+    const size_t ctLen = softaks::kem::kemCtBytes(kt);
+    if (ctLen == 0)
+        return false;
+    ScopedDataBuf wsBuf;
+    if (!wsBuf.alloc(sizeof(softaks::kem::Workspace)) || !ctOut.alloc(ctLen))
+        return false;
+    uint8_t rand32[32];
+    read_random(rand32, sizeof(rand32));
+    auto *ws = reinterpret_cast<softaks::kem::Workspace *>(wsBuf.ptr);
+    size_t gotCtLen = 0;
+    const bool ok = softaks::kem::encapsulate(kt, pubPtr, pubLen, rand32, *ws, ctOut.ptr, ctLen, gotCtLen, ssOut) &&
+                    gotCtLen == ctLen;
+    wipe(rand32, sizeof(rand32));
+    return ok;
+}
+
+PIANO_AKS_NOINLINE bool kemDecapsulate(int64_t kt, const uint8_t itemKey[32],
+                                       const uint8_t *ctPtr, size_t ctLen, uint8_t ssOut[32])
+{
+    ScopedDataBuf wsBuf;
+    if (!wsBuf.alloc(sizeof(softaks::kem::Workspace)))
+        return false;
+    auto *ws = reinterpret_cast<softaks::kem::Workspace *>(wsBuf.ptr);
+    return softaks::kem::decapsulate(kt, itemKey, ctPtr, ctLen, *ws, ssOut);
+}
+
 bool buildRefKeyBlob(const uint8_t devKey[SHA256_DIGEST_LENGTH], int64_t bc, int64_t kt,
                      const uint8_t kid[16], const uint8_t itemKey[32],
                      const uint8_t *edTlv, size_t edTlvLen,
-                     ScopedDataBuf &out, size_t &outLen, const uint8_t *pub32 = nullptr)
+                     ScopedDataBuf &out, size_t &outLen, const uint8_t *pubBytes = nullptr,
+                     size_t pubLen = 0)
 {
     uint8_t aad[34];
     uint8_t wrapped[32 + kRefKeyOverhead];
@@ -2225,8 +2275,8 @@ bool buildRefKeyBlob(const uint8_t devKey[SHA256_DIGEST_LENGTH], int64_t bc, int
                        derEntrySize(2, derTlvSize(bcLen)) +
                        derEntrySize(3, derTlvSize(16)) +
                        derEntrySize(1, derTlvSize(sizeof(wrapped)));
-    if (pub32)
-        rkContent += derEntrySize(3, derTlvSize(kP256KeyBytes));
+    if (pubBytes && pubLen > 0)
+        rkContent += derEntrySize(3, derTlvSize(pubLen));
     const size_t rkTlvSize = derTlvSize(rkContent);
     size_t outerContent = derEntrySize(2, rkTlvSize);
     if (edTlv && edTlvLen > 0)
@@ -2247,8 +2297,8 @@ bool buildRefKeyBlob(const uint8_t devKey[SHA256_DIGEST_LENGTH], int64_t bc, int
     db.putDictOctet("kid", kid, 16);
     db.putDictOctet("d", wrapped, sizeof(wrapped));
     wipe(wrapped, sizeof(wrapped));
-    if (pub32)
-        db.putDictOctet("pub", pub32, kP256KeyBytes);
+    if (pubBytes && pubLen > 0)
+        db.putDictOctet("pub", pubBytes, pubLen);
     if (edTlv && edTlvLen > 0)
         db.putDictRawTlv("ed", edTlv, edTlvLen);
     if (!db.ok || db.pos != totalSize)
@@ -2262,11 +2312,13 @@ bool parseAndUnsealRefKeyBlob(const uint8_t devKey[SHA256_DIGEST_LENGTH],
                               const uint8_t *blob, size_t blobLen,
                               int64_t &bc, int64_t &kt, uint8_t kid[16],
                               uint8_t itemKey[32], DerTlv &edOut, bool &hasEd,
-                              uint8_t *pubOut = nullptr, bool *hasPubOut = nullptr)
+                              ScopedDataBuf *pubOut = nullptr, bool *hasPubOut = nullptr)
 {
     hasEd = false;
     if (hasPubOut)
         *hasPubOut = false;
+    if (pubOut)
+        pubOut->reset();
     DerTlv rkTlv;
     if (!findDerDictValue(blob, blobLen, "rk", rkTlv) || rkTlv.tag != 0x31)
         return false;
@@ -2288,13 +2340,20 @@ bool parseAndUnsealRefKeyBlob(const uint8_t devKey[SHA256_DIGEST_LENGTH],
         dTlv.valLen != 32 + kRefKeyOverhead)
         return false;
 
-    uint8_t decodedPub[kP256KeyBytes];
     DerTlv pubTlv;
     const bool hasPub = findDerDictValue(rkBytes, rkBytesLen, "pub", pubTlv);
     if (hasPub) {
-        if (pubTlv.tag != 0x04 || pubTlv.valLen != kP256KeyBytes)
+        if (pubTlv.tag != 0x04)
             return false;
-        memcpy(decodedPub, pubTlv.val, kP256KeyBytes);
+        if (isEcP256KeyType(kt)) {
+            if (pubTlv.valLen != kP256KeyBytes)
+                return false;
+        } else if (isKemKeyType(kt)) {
+            if (pubTlv.valLen != softaks::kem::kemPubBytes(kt))
+                return false;
+        } else if (pubTlv.valLen == 0 || pubTlv.valLen > softaks::kem::kMaxPubBytes) {
+            return false;
+        }
     }
 
     memcpy(kid, kidTlv.val, 16);
@@ -2311,15 +2370,33 @@ bool parseAndUnsealRefKeyBlob(const uint8_t devKey[SHA256_DIGEST_LENGTH],
         }
         uint8_t expectedPub[kP256KeyBytes];
         const bool pubValid = p256DeriveCompactPub(itemKey, expectedPub) &&
-                              timingsafe_bcmp(expectedPub, decodedPub, kP256KeyBytes) == 0;
+                              timingsafe_bcmp(expectedPub, pubTlv.val, kP256KeyBytes) == 0;
         wipe(expectedPub, sizeof(expectedPub));
         if (!pubValid) {
             wipe(itemKey, 32);
             return false;
         }
+    } else if (isKemKeyType(kt)) {
+        if (!hasPub) {
+            wipe(itemKey, 32);
+            return false;
+        }
+        ScopedDataBuf expectedPub;
+        const bool pubValid = kemDerivePub(kt, itemKey, expectedPub) &&
+                              expectedPub.size == pubTlv.valLen &&
+                              timingsafe_bcmp(expectedPub.ptr, pubTlv.val, pubTlv.valLen) == 0;
+        if (!pubValid) {
+            wipe(itemKey, 32);
+            return false;
+        }
     }
-    if (pubOut && hasPub)
-        memcpy(pubOut, decodedPub, kP256KeyBytes);
+    if (pubOut && hasPub) {
+        if (!pubOut->alloc(pubTlv.valLen)) {
+            wipe(itemKey, 32);
+            return false;
+        }
+        memcpy(pubOut->ptr, pubTlv.val, pubTlv.valLen);
+    }
     if (hasPubOut)
         *hasPubOut = hasPub;
     return true;
@@ -2354,7 +2431,7 @@ bool parseCreateOptions(const uint8_t *req, size_t reqLen, int64_t &bc, int64_t 
 
 IOReturn parseReqRk(const uint8_t *req, size_t reqLen, const uint8_t devKey[SHA256_DIGEST_LENGTH],
                     int64_t &bc, int64_t &kt, uint8_t kid[16], uint8_t itemKey[32],
-                    DerTlv &edOut, bool &hasEd, uint8_t *pubOut = nullptr, bool *hasPubOut = nullptr)
+                    DerTlv &edOut, bool &hasEd, ScopedDataBuf *pubOut = nullptr, bool *hasPubOut = nullptr)
 {
     DerTlv rkTlv;
     if (!findDerDictValue(req, reqLen, "rk", rkTlv) || rkTlv.tag != 0x31)
@@ -2391,11 +2468,11 @@ IOReturn writeOctetOrRaw(IOExternalMethodArguments *args, const uint8_t *bytes, 
 IOReturn writeRefKeyBlob(IOExternalMethodArguments *args, const uint8_t devKey[SHA256_DIGEST_LENGTH],
                          int64_t bc, int64_t kt, const uint8_t kid[16], const uint8_t itemKey[32],
                          const uint8_t *edPtr, size_t edLen, size_t &outLenOut,
-                         const uint8_t *pub32 = nullptr)
+                         const uint8_t *pubBytes = nullptr, size_t pubLen = 0)
 {
     ScopedDataBuf blob;
     size_t blobLen = 0;
-    if (!buildRefKeyBlob(devKey, bc, kt, kid, itemKey, edPtr, edLen, blob, blobLen, pub32))
+    if (!buildRefKeyBlob(devKey, bc, kt, kid, itemKey, edPtr, edLen, blob, blobLen, pubBytes, pubLen))
         return kIOReturnNoMemory;
     const IOReturn rc = writeOutput(args, blob.ptr, blobLen);
     if (rc == kIOReturnSuccess)
@@ -2476,20 +2553,28 @@ IOReturn handleRefKeyOpImpl(IOExternalMethodArguments *args, char opOut[16], siz
             return kIOReturnBadArgument;
         KeyBytes itemKey;
         uint8_t kid[16];
-        uint8_t pub32[kP256KeyBytes];
-        bool hasPub = false;
         if (isEcP256KeyType(kt)) {
+            uint8_t pub32[kP256KeyBytes];
             generateRefKeySecret(itemKey.data, kid);
             if (!p256GenerateKeyPair(itemKey.data, pub32))
                 return kAksError;
-            hasPub = true;
+            const IOReturn wrc = writeRefKeyBlob(args, devKey.data, bc, kt, kid, itemKey.data, edPtr, edLen,
+                                                 outLenOut, pub32, sizeof(pub32));
+            wipe(pub32, sizeof(pub32));
+            return wrc;
+        } else if (isKemKeyType(kt)) {
+            generateRefKeySecret(itemKey.data, kid);
+            ScopedDataBuf kemPub;
+            if (!kemDerivePub(kt, itemKey.data, kemPub))
+                return kAksError;
+            return writeRefKeyBlob(args, devKey.data, bc, kt, kid, itemKey.data, edPtr, edLen, outLenOut,
+                                   kemPub.ptr, kemPub.size);
         } else if (kt == kRefKeyTypeSym) {
             generateRefKeySecret(itemKey.data, kid);
+            return writeRefKeyBlob(args, devKey.data, bc, kt, kid, itemKey.data, edPtr, edLen, outLenOut);
         } else {
             return kAksUnsupported;
         }
-        return writeRefKeyBlob(args, devKey.data, bc, kt, kid, itemKey.data, edPtr, edLen, outLenOut,
-                               hasPub ? pub32 : nullptr);
     }
 
     const bool isEncrypt = (strcmp(opOut, "oe") == 0);
@@ -2593,13 +2678,11 @@ IOReturn handleRefKeyOpImpl(IOExternalMethodArguments *args, char opOut[16], siz
 
     if (strcmp(opOut, "osgn") == 0) {
         int64_t bc = 0, kt = 1;
-        uint8_t kid[16], pub32[kP256KeyBytes];
-        bool hasPub = false;
+        uint8_t kid[16];
         KeyBytes itemKey;
         DerTlv edOut;
         bool hasEd = false;
-        rc = parseReqRk(reqBuf.ptr, reqBuf.size, devKey.data, bc, kt, kid, itemKey.data, edOut, hasEd,
-                        pub32, &hasPub);
+        rc = parseReqRk(reqBuf.ptr, reqBuf.size, devKey.data, bc, kt, kid, itemKey.data, edOut, hasEd);
         if (rc != kIOReturnSuccess)
             return rc;
         if (!isEcP256KeyType(kt))
@@ -2618,13 +2701,11 @@ IOReturn handleRefKeyOpImpl(IOExternalMethodArguments *args, char opOut[16], siz
 
     if (strcmp(opOut, "ock") == 0) {
         int64_t bc = 0, kt = 1;
-        uint8_t kid[16], pub32[kP256KeyBytes];
-        bool hasPub = false;
+        uint8_t kid[16];
         KeyBytes itemKey;
         DerTlv edOut;
         bool hasEd = false;
-        rc = parseReqRk(reqBuf.ptr, reqBuf.size, devKey.data, bc, kt, kid, itemKey.data, edOut, hasEd,
-                        pub32, &hasPub);
+        rc = parseReqRk(reqBuf.ptr, reqBuf.size, devKey.data, bc, kt, kid, itemKey.data, edOut, hasEd);
         if (rc != kIOReturnSuccess)
             return rc;
         if (!isEcP256KeyType(kt))
@@ -2644,18 +2725,132 @@ IOReturn handleRefKeyOpImpl(IOExternalMethodArguments *args, char opOut[16], siz
         return rc;
     }
 
+    if (strcmp(opOut, "okd") == 0) {
+        int64_t bc = 0, kt = 1;
+        uint8_t kid[16];
+        KeyBytes itemKey;
+        DerTlv edOut;
+        bool hasEd = false;
+        rc = parseReqRk(reqBuf.ptr, reqBuf.size, devKey.data, bc, kt, kid, itemKey.data, edOut, hasEd);
+        if (rc != kIOReturnSuccess)
+            return rc;
+        if (!isKemKeyType(kt))
+            return kAksUnsupported;
+        DerTlv dataTlv;
+        if (!findDerDictValue(reqBuf.ptr, reqBuf.size, "d", dataTlv) || dataTlv.tag != 0x04)
+            return kIOReturnBadArgument;
+        if (dataTlv.valLen != softaks::kem::kemCtBytes(kt))
+            return kIOReturnBadArgument;
+        uint8_t ss[softaks::kem::kSharedSecretBytes];
+        if (!kemDecapsulate(kt, itemKey.data, dataTlv.val, dataTlv.valLen, ss)) {
+            wipe(ss, sizeof(ss));
+            return kAksError;
+        }
+        rc = writeOctetOrRaw(args, ss, sizeof(ss), rawOutput, outLenOut);
+        wipe(ss, sizeof(ss));
+        return rc;
+    }
+
+    if (strcmp(opOut, "oke") == 0) {
+        int64_t kt = 0;
+        const uint8_t *pubPtr = nullptr;
+        size_t pubLen = 0;
+        ScopedDataBuf unsealedPub;
+        DerTlv rkTlv;
+        if (findDerDictValue(reqBuf.ptr, reqBuf.size, "rk", rkTlv)) {
+            if (rkTlv.tag != 0x31)
+                return kIOReturnBadArgument;
+            const uint8_t *rkDict = rkTlv.hdr;
+            size_t rkDictLen = static_cast<size_t>(rkTlv.next - rkTlv.hdr);
+            DerTlv innerRk;
+            if (findDerDictValue(rkDict, rkDictLen, "rk", innerRk)) {
+                if (innerRk.tag != 0x31)
+                    return kIOReturnBadArgument;
+                rkDict = innerRk.hdr;
+                rkDictLen = static_cast<size_t>(innerRk.next - innerRk.hdr);
+            }
+            DerTlv dTlv;
+            if (findDerDictValue(rkDict, rkDictLen, "d", dTlv)) {
+                int64_t bc = 0;
+                uint8_t kid[16];
+                KeyBytes itemKey;
+                DerTlv edOut;
+                bool hasEd = false, hasPub = false;
+                rc = parseReqRk(reqBuf.ptr, reqBuf.size, devKey.data, bc, kt, kid, itemKey.data, edOut, hasEd,
+                                &unsealedPub, &hasPub);
+                if (rc != kIOReturnSuccess)
+                    return rc;
+                if (!isKemKeyType(kt))
+                    return kAksUnsupported;
+                if (!hasPub)
+                    return kIOReturnBadArgument;
+                pubPtr = unsealedPub.ptr;
+                pubLen = unsealedPub.size;
+            } else {
+                DerTlv ktTlv, pubTlv;
+                if (!findDerDictValue(rkDict, rkDictLen, "kt", ktTlv) || !decodeDerInt64(ktTlv, kt))
+                    return kIOReturnBadArgument;
+                if (!isKemKeyType(kt))
+                    return kAksUnsupported;
+                if (!findDerDictValue(rkDict, rkDictLen, "pub", pubTlv) || pubTlv.tag != 0x04 ||
+                    pubTlv.valLen != softaks::kem::kemPubBytes(kt)) {
+                    return kIOReturnBadArgument;
+                }
+                pubPtr = pubTlv.val;
+                pubLen = pubTlv.valLen;
+            }
+        } else {
+            DerTlv ktTlv, pubTlv;
+            if (!findDerDictValue(reqBuf.ptr, reqBuf.size, "kt", ktTlv) || !decodeDerInt64(ktTlv, kt))
+                return kIOReturnBadArgument;
+            if (!isKemKeyType(kt))
+                return kAksUnsupported;
+            if (!findDerDictValue(reqBuf.ptr, reqBuf.size, "pub", pubTlv) || pubTlv.tag != 0x04 ||
+                pubTlv.valLen != softaks::kem::kemPubBytes(kt)) {
+                return kIOReturnBadArgument;
+            }
+            pubPtr = pubTlv.val;
+            pubLen = pubTlv.valLen;
+        }
+        ScopedDataBuf ctBuf;
+        uint8_t ss[softaks::kem::kSharedSecretBytes];
+        if (!kemEncapsulate(kt, pubPtr, pubLen, ctBuf, ss)) {
+            wipe(ss, sizeof(ss));
+            return kAksError;
+        }
+        const size_t setContent = derEntrySize(1, derTlvSize(ctBuf.size)) +
+                                  derEntrySize(3, derTlvSize(sizeof(ss)));
+        const size_t totalLen = derTlvSize(setContent);
+        DerBuf outDer;
+        if (!outDer.init(totalLen)) {
+            wipe(ss, sizeof(ss));
+            return kIOReturnNoMemory;
+        }
+        outDer.putTlvHeader(0x31, setContent);
+        outDer.putDictOctet("d", ctBuf.ptr, ctBuf.size);
+        outDer.putDictOctet("ock", ss, sizeof(ss));
+        wipe(ss, sizeof(ss));
+        if (!outDer.ok || outDer.pos != totalLen)
+            return kIOReturnError;
+        rc = writeOutput(args, outDer.buf.ptr, totalLen);
+        if (rc == kIOReturnSuccess)
+            outLenOut = totalLen;
+        return rc;
+    }
+
     if (strcmp(opOut, "oa") == 0)
         return kAksUnsupported;
 
     if (strcmp(opOut, "oskc") == 0) {
         int64_t oldBc = 0, kt = 1;
-        uint8_t kid[16], pub32[kP256KeyBytes];
+        uint8_t kid[16];
+        ScopedDataBuf pubBuf;
         bool hasPub = false;
         KeyBytes itemKey;
         DerTlv edOut;
         bool hasEd = false;
         rc = parseReqRk(reqBuf.ptr, reqBuf.size, devKey.data, oldBc, kt, kid, itemKey.data, edOut, hasEd,
-                        pub32, &hasPub);
+                        &pubBuf, &hasPub);
         if (rc != kIOReturnSuccess)
             return rc;
         DerTlv bcTlv;
@@ -2670,18 +2865,19 @@ IOReturn handleRefKeyOpImpl(IOExternalMethodArguments *args, char opOut[16], siz
             edLen = static_cast<size_t>(topEd.next - topEd.hdr);
         }
         return writeRefKeyBlob(args, devKey.data, newBc, kt, kid, itemKey.data, edPtr, edLen, outLenOut,
-                               hasPub ? pub32 : nullptr);
+                               hasPub ? pubBuf.ptr : nullptr, hasPub ? pubBuf.size : 0);
     }
 
     if (strcmp(opOut, "orwk") == 0) {
         int64_t bc = 0, kt = 1;
-        uint8_t kid[16], pub32[kP256KeyBytes];
+        uint8_t kid[16];
+        ScopedDataBuf pubBuf;
         bool hasPub = false;
         KeyBytes itemKey;
         DerTlv edOut;
         bool hasEd = false;
         rc = parseReqRk(reqBuf.ptr, reqBuf.size, devKey.data, bc, kt, kid, itemKey.data, edOut, hasEd,
-                        pub32, &hasPub);
+                        &pubBuf, &hasPub);
         if (rc != kIOReturnSuccess)
             return rc;
         DerTlv dbhTlv;
@@ -2693,7 +2889,7 @@ IOReturn handleRefKeyOpImpl(IOExternalMethodArguments *args, char opOut[16], siz
         const uint8_t *edPtr = hasEd ? edOut.hdr : nullptr;
         const size_t edLen = hasEd ? static_cast<size_t>(edOut.next - edOut.hdr) : 0;
         return writeRefKeyBlob(args, devKey.data, bc, kt, kid, itemKey.data, edPtr, edLen, outLenOut,
-                               hasPub ? pub32 : nullptr);
+                               hasPub ? pubBuf.ptr : nullptr, hasPub ? pubBuf.size : 0);
     }
 
     if (strcmp(opOut, "ovk") == 0) {
@@ -2800,6 +2996,12 @@ bool isSeTokenProcess(const char *who)
             (who[15] == '\0' || strcmp(who + 15, "en") == 0));
 }
 
+bool isIdentityServicesProcess(const char *who)
+{
+    return who && strncmp(who, "identityservices", 16) == 0 &&
+           (who[16] == '\0' || strcmp(who + 16, "d") == 0);
+}
+
 bool isEcosystemServiceProcess(const char *who)
 {
     if (!who || !who[0] || isAuthOrKeybagProcess(who))
@@ -2809,7 +3011,7 @@ bool isEcosystemServiceProcess(const char *who)
            strcmp(who, "apsd") == 0 ||
            strcmp(who, "cloudd") == 0 ||
            strcmp(who, "bird") == 0 ||
-           (strncmp(who, "identityservices", 16) == 0 && (who[16] == '\0' || strcmp(who + 16, "d") == 0)) ||
+           isIdentityServicesProcess(who) ||
            strcmp(who, "imagent") == 0 ||
            strcmp(who, "sharingd") == 0 ||
            strcmp(who, "rapportd") == 0 ||
@@ -2831,6 +3033,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     uint32_t fUid = 0;
     bool fReadOnlyState = false;
     bool fAllowUidState = false;
+    bool fOwnUidStateOnly = false;
     uint8_t fAuthRole = 0;
     volatile uint32_t *fGracePeriod = nullptr;
 
@@ -2839,6 +3042,11 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     bool canQueryAllUidState(uint8_t role) const
     {
         return (fReadOnlyState && role == 0 && fAllowUidState) || (role == 0 && hasCap(kCapRefKey));
+    }
+
+    bool canQueryUidTarget(uint32_t uid) const
+    {
+        return fAllowUidState && (!fOwnUidStateOnly || uid == fUid);
     }
 
     IOReturn resolveUser(uint64_t raw, bool forCrypto, uint32_t &uidOut, int32_t &canonOut, bool &unlockedOut) const
@@ -2990,6 +3198,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                     uid = static_cast<uint32_t>(-static_cast<int64_t>(h));
                 else
                     return kAksError;
+                if (uid >= kMinUserUid && fAllowUidState && !canQueryUidTarget(uid))
+                    return kAksNotFound;
             } else if (!fReadOnlyState) {
                 int32_t canon = 0;
                 bool unlocked = false;
@@ -3531,7 +3741,7 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                                                ? fUid
                                                : (req >= static_cast<int32_t>(kMinUserUid) ? static_cast<uint32_t>(req) : 0u);
                 bool unlocked = false;
-                if (!targetUid || !fStore || !fStore->queryUser(targetUid, false, unlocked))
+                if (!targetUid || !canQueryUidTarget(targetUid) || !fStore || !fStore->queryUser(targetUid, false, unlocked))
                     return kAksNotFound;
                 args->scalarOutput[0] = static_cast<uint64_t>(-static_cast<int64_t>(targetUid));
                 args->scalarOutputCount = 1;
@@ -3561,6 +3771,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                                          ? fUid
                                          : (h <= -static_cast<int32_t>(kMinUserUid) ? static_cast<uint32_t>(-static_cast<int64_t>(h)) : 0u);
                 if (uid >= kMinUserUid) {
+                    if (!canQueryUidTarget(uid))
+                        return kAksNotFound;
                     bool unlocked = false;
                     if (!fStore || !fStore->queryUser(uid, false, unlocked))
                         return kAksError;
@@ -3591,6 +3803,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
                                          ? fUid
                                          : (h <= -static_cast<int32_t>(kMinUserUid) ? static_cast<uint32_t>(-static_cast<int64_t>(h)) : 0u);
                 if (uid >= kMinUserUid) {
+                    if (!canQueryUidTarget(uid))
+                        return kAksNotFound;
                     bool unlocked = false;
                     if (!fStore || !fStore->queryUser(uid, false, unlocked))
                         return kAksError;
@@ -3613,6 +3827,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return kIOReturnSuccess;
         case kSelFvSetProtection:
             return handleFvSetProtection(args);
+        case kSelRefKeyOp:
+            return hasCap(kCapRefKey) ? handleRefKeyOp(args, true) : kAksUnsupported;
         default:
             return kAksUnsupported;
         }
@@ -3853,13 +4069,15 @@ class AppleKeyStoreUserClient final : public IOUserClient {
 
 public:
     void configure(UserBagStore *store, uint32_t caps, uint32_t uid, bool readOnlyState, uint8_t authRole,
-                   bool allowUidState = false, volatile uint32_t *gracePeriod = nullptr)
+                   bool allowUidState = false, volatile uint32_t *gracePeriod = nullptr,
+                   bool ownUidStateOnly = false)
     {
         fStore = store;
         fCaps = caps;
         fUid = uid;
         fReadOnlyState = readOnlyState;
         fAllowUidState = allowUidState;
+        fOwnUidStateOnly = ownUidStateOnly;
         fAuthRole = authRole;
         fGracePeriod = gracePeriod;
     }
@@ -3928,6 +4146,7 @@ class AppleKeyStore final : public IOService {
         uint32_t caps = 0;
         bool readOnlyState = false;
         bool allowUidState = false;
+        bool ownUidStateOnly = false;
         bool userSecd = false;
         bool ecoReadOnly = false;
         bool seTokenClient = false;
@@ -3963,17 +4182,24 @@ class AppleKeyStore final : public IOService {
                 return refuseOpen(kIOReturnNotReady, who, isAdmin, canAccessKeys);
             }
         } else if (fUiReadOnly && isEcosystemServiceProcess(who)) {
-            caps = kCapState;
+            caps = kCapState | ((canAccessKeys && isIdentityServicesProcess(who)) ? kCapRefKey : 0u);
             readOnlyState = true;
             allowUidState = true;
             ecoReadOnly = true;
         } else if (isAdmin) {
             for (const ClientRule &rule : kClientPolicy) {
+                if (strcmp(rule.entitlement, "com.apple.keystore.info") == 0 &&
+                    (strcmp(who, "opendirectoryd") == 0 || strcmp(who, "authd") == 0))
+                    continue;
                 if (!hasEntitlement(task, rule.entitlement))
                     continue;
                 if (rule.requiredAlso && !hasEntitlement(task, rule.requiredAlso))
                     continue;
                 caps |= rule.caps;
+            }
+            if (caps == kCapState && hasEntitlement(task, "com.apple.keystore.info")) {
+                readOnlyState = true;
+                allowUidState = true;
             }
             // fix14: sysadminctl's Secure Token and screen-lock paths run as root but carry no com.apple.keystore.* entitlement, so
             // they used to fall through to the refusal below. Grant them read-only state plus configuration writes, gated on three
@@ -3983,6 +4209,14 @@ class AppleKeyStore final : public IOService {
             if (!caps && kauth_getuid() == 0 && strcmp(who, "sysadminctl") == 0 &&
                 hasEntitlement(task, "com.apple.private.admin.writeconfig")) {
                 caps = kCapState | kCapConfig;
+            }
+            if (!caps && kauth_getuid() == 0 &&
+                (strcmp(who, "coreduetd") == 0 || strcmp(who, "contextstored") == 0) &&
+                hasEntitlement(task, "com.apple.rootless.storage.coreduet_knowledge_store")) {
+                caps = kCapState;
+                readOnlyState = true;
+                allowUidState = true;
+                ecoReadOnly = true;
             }
             if (!caps)
                 return refuseOpen(kIOReturnNotReady, who, isAdmin, canAccessKeys);
@@ -3998,6 +4232,15 @@ class AppleKeyStore final : public IOService {
                 caps = kCapState | (canAccessKeys ? kCapKeys : 0u);
                 readOnlyState = !canAccessKeys;
                 allowUidState = readOnlyState;
+            } else if (!canAccessKeys && hasEntitlement(task, "com.apple.keystore.info") &&
+                       !hasEntitlement(task, "com.apple.BluetoothServices") &&
+                       !(hasEntitlement(task, "com.apple.keystore.domain.select") &&
+                         hasEntitlement(task, "com.apple.keystore.config.set.user_uuid"))) {
+                caps = kCapState;
+                readOnlyState = true;
+                allowUidState = true;
+                ownUidStateOnly = true;
+                authRole = 0;
             } else if (fUiReadOnly && !canAccessKeys &&
                        !hasEntitlement(task, "com.apple.BluetoothServices") &&
                        !(hasEntitlement(task, "com.apple.keystore.domain.select") &&
@@ -4014,7 +4257,7 @@ class AppleKeyStore final : public IOService {
         if (!client)
             return refuseOpen(kIOReturnNoMemory, who, isAdmin, canAccessKeys);
         client->configure(&fStore, caps, static_cast<uint32_t>(kauth_getuid()), readOnlyState, authRole, allowUidState,
-                          &fGracePeriodSec);
+                          &fGracePeriodSec, ownUidStateOnly);
         if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
             client->release();
             return refuseOpen(kIOReturnError, who, isAdmin, canAccessKeys);
