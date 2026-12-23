@@ -145,7 +145,7 @@ struct CursorYieldCoordinator {
         }
         return;
       }
-      if (cursorPlaneCleared || !hwCursorActive || prev == static_cast<uint32_t>(CursorHwState::Uninitialized)) {
+      if (cursorPlaneCleared || !hwCursorActive) {
         markYielded(true);
       } else {
         __atomic_store_n(&cursorState, static_cast<uint32_t>(CursorHwState::ParkingPendingLatch), __ATOMIC_RELEASE);

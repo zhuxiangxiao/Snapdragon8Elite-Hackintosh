@@ -1913,6 +1913,22 @@
       "status": "committed"
     },
     {
+      "path": "drivers/PianoDpu/DpuCursorYield.h",
+      "old_sha256": null,
+      "source": "fix/keystore-info-qtee-devauth",
+      "class": "A",
+      "status": "committed",
+      "new_sha256": "ac1624e0b3003250261af3ce5295486c59f92627c622a77a0d8b184b21315bec"
+    },
+    {
+      "path": "drivers/PianoDpu/tests/dpu_cursor_yield_host.cpp",
+      "old_sha256": null,
+      "source": "fix/keystore-info-qtee-devauth",
+      "class": "A",
+      "status": "committed",
+      "new_sha256": "62c03666fe90bf5915ee84708bfa26bab1b149ada5cf687a7516961ac30a0c6d"
+    },
+    {
       "path": "drivers/PianoKeyboard/PianoDevAuth.cpp",
       "old_sha256": null,
       "new_sha256": "456231f0b26f4f4e51fe264f586315d1c4412ea98f16b589698fedc46db6109f",
@@ -2207,6 +2223,14 @@
       "source": "public-main",
       "class": "A",
       "status": "committed"
+    },
+    {
+      "path": "drivers/PianoVideo/tests/run-bringup-host.sh",
+      "old_sha256": null,
+      "source": "fix/keystore-info-qtee-devauth",
+      "class": "A",
+      "status": "committed",
+      "new_sha256": "f05b8d4fbbf3a2df3f295bcdad464a98fb38c1feb4fe94a24e363078432ff9d9"
     },
     {
       "path": "drivers/PianoVideo/tests/vt_serializer_host.mm",

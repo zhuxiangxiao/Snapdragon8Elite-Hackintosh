@@ -22,8 +22,8 @@ run_video_test() {
   case $test in
     bringup_host)
       "${CC:-cc}" -std=c11 "${checks[@]}" -c drivers/PianoVideo/QcomMdt.c -o "$build_dir/QcomMdt.o"
-      "${CXX:-c++}" -std=c++20 "${checks[@]}" "${host_cflags[@]}" -I drivers/PianoVideo -I drivers/PianoVideo/vt -I drivers/include \
-        drivers/PianoVideo/tests/bringup_host.cpp "$build_dir/QcomMdt.o" "${host_libs[@]}" -o "$build_dir/bringup_host"
+      "${CXX:-c++}" -std=c++20 "${checks[@]}" ${host_cflags[@]+"${host_cflags[@]}"} -I drivers/PianoVideo -I drivers/PianoVideo/vt -I drivers/include \
+        drivers/PianoVideo/tests/bringup_host.cpp "$build_dir/QcomMdt.o" ${host_libs[@]+"${host_libs[@]}"} -o "$build_dir/bringup_host"
       VIDEO_HOST_FW='' "$build_dir/bringup_host"
       ;;
     vt_enc_host_session)
@@ -32,10 +32,10 @@ run_video_test() {
       for h in IOKit/IOLib.h IOKit/IOService.h IOKit/IOUserClient.h IOKit/IOMemoryDescriptor.h kern/task.h kern/thread.h kern/clock.h pexpert/pexpert.h; do
         echo '#include "EncHostFixture.h"' > "$stubs/$h"
       done
-      "${CXX:-c++}" -std=c++20 "${checks[@]}" "${host_cflags[@]}" -I "$stubs" -I drivers/PianoVideo/tests \
+      "${CXX:-c++}" -std=c++20 "${checks[@]}" ${host_cflags[@]+"${host_cflags[@]}"} -I "$stubs" -I drivers/PianoVideo/tests \
         -I drivers/PianoVideo -I drivers/PianoVideo/vt -I drivers/include \
         drivers/PianoVideo/tests/vt_enc_host_session.cpp drivers/PianoVideo/vt/PianoVideoVTEncHost.cpp \
-        -lpthread "${host_libs[@]}" -o "$build_dir/vt_enc_host_session"
+        -lpthread ${host_libs[@]+"${host_libs[@]}"} -o "$build_dir/vt_enc_host_session"
       "$build_dir/vt_enc_host_session"
       ;;
     fixture_host)
@@ -46,19 +46,19 @@ run_video_test() {
       ;;
     vt_serializer_host)
       "${CXX:-c++}" -std=c++20 "${checks[@]}" -Wno-deprecated-declarations \
-        drivers/PianoVideo/tests/vt_serializer_host.mm -framework CoreFoundation -framework CoreMedia \
+        drivers/PianoVideo/tests/vt_serializer_host.mm -framework Foundation -framework CoreFoundation -framework CoreMedia \
         -framework CoreVideo -framework VideoToolbox -o "$build_dir/vt_serializer_host"
       "$build_dir/vt_serializer_host"
       ;;
     vt_enc_serializer_host)
       "${CXX:-c++}" -std=c++20 "${checks[@]}" -Wno-deprecated-declarations \
-        drivers/PianoVideo/tests/vt_enc_serializer_host.mm -framework CoreFoundation -framework CoreMedia \
+        drivers/PianoVideo/tests/vt_enc_serializer_host.mm -framework Foundation -framework CoreFoundation -framework CoreMedia \
         -framework CoreVideo -framework VideoToolbox -o "$build_dir/vt_enc_serializer_host"
       "$build_dir/vt_enc_serializer_host"
       ;;
     *)
-      "${CXX:-c++}" -std=c++20 "${checks[@]}" "${host_cflags[@]}" -I drivers/PianoVideo -I drivers/PianoVideo/vt -I drivers/include \
-        "drivers/PianoVideo/tests/$test.cpp" "${host_libs[@]}" -o "$build_dir/$test"
+      "${CXX:-c++}" -std=c++20 "${checks[@]}" ${host_cflags[@]+"${host_cflags[@]}"} -I drivers/PianoVideo -I drivers/PianoVideo/vt -I drivers/include \
+        "drivers/PianoVideo/tests/$test.cpp" ${host_libs[@]+"${host_libs[@]}"} -o "$build_dir/$test"
       "$build_dir/$test"
       if [ "$test" = hevc_host ]; then
         # The owned v9 HEVC fixtures are not committed (OSS hygiene) and ffprobe is a host tool: run the
