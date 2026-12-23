@@ -1967,6 +1967,18 @@ extern "C" int native_ufs_part_read (uint32_t lun, uint64_t lba, uint32_t blocks
   return 1;
 }
 
+extern "C" int native_ufs_rpmb_info (uint32_t *sectors512, uint32_t *relWrCount)
+{
+  const IOReturn status = hostRpmbInfo (sectors512, relWrCount);
+  return status == kIOReturnSuccess ? 0 : static_cast<int> (status);
+}
+
+extern "C" int native_ufs_rpmb_transfer (int toDevice, void *buf, uint32_t frames)
+{
+  const IOReturn status = hostRpmbTransfer (toDevice != 0, buf, frames);
+  return status == kIOReturnSuccess ? 0 : static_cast<int> (status);
+}
+
 // The fault registers of the endpoint's stream: global fault status and syndrome, then the context bank's FSR, FAR (low, high) and FSYNR0.
 extern "C" int native_ufs_extra_fault (uint32_t *out)
 {

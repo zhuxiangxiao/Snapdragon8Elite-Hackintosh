@@ -40,6 +40,10 @@ struct Model {
   uint64_t queryRefused = 0;
   bool flagSticky = false;
   std::vector<std::string> queries;            // "r3:02", "r5:0e", "s6:0e" ... in order
+  uint16_t ufsSpec = 0x0310;
+  uint8_t rpmbRelWr = 32, rpmbRegion0 = 16;    // UFS 3.1 RPMB descriptor defaults (4096 * 512B sectors)
+  unsigned rpmbAttentionOnce = 0;
+  std::function<void (bool toDevice, uint32_t frames, uint8_t *slotData)> onRpmb;
 };
 static Model m;
 
@@ -125,6 +129,7 @@ static void doorbell (uint32_t value)
   std::fill (rsp, rsp + 512, 0);
   const bool scsi = cmd[0] == 1, nop = cmd[0] == 0;
   const bool sync = scsi && cmd[16] == 0x35, write = scsi && cmd[16] == 0x2a, read = scsi && cmd[16] == 0x28;
+  const bool rpmbOut = scsi && cmd[2] == 0xc4 && cmd[16] == 0xb5;
   if (nop) {
     ++m.nops;
     m.events.push_back ("nop");
@@ -140,7 +145,7 @@ static void doorbell (uint32_t value)
     m.events.push_back ("write");
     const uint32_t n = uint32_t (cmd[23]) << 8 | cmd[24];
     m.written.assign (m.device.data () + ufsSlotDataOffset (slot), m.device.data () + ufsSlotDataOffset (slot) + n * 4096);
-  } else {
+  } else if (!rpmbOut) {
     memset (m.device.data () + ufsSlotDataOffset (slot), 0x7b + slot, kDataMax);   // a write leaves its buffer
   }
   if (m.onBlockCommand && (read || write || sync))
@@ -157,10 +162,48 @@ static void doorbell (uint32_t value)
     m.queries.push_back ((cmd[5] == 0x81 ? "s" : "r") + std::to_string (op) + ":" + hex (cmd[13]));
     assert ((op == 6 || op == 7) ? cmd[5] == 0x81 : cmd[5] == 0x01);   // write opcodes only as a standard write request
     if (m.queryRefused >> idn & 1) rsp[6] = 0xf5;
+    else if (op == 1) {
+      uint8_t desc[34] = {};
+      unsigned len = 0;
+      if (idn == 0x00) {
+        len = 34; desc[0] = 34; desc[1] = 0x00;
+        desc[16] = uint8_t (m.ufsSpec >> 8); desc[17] = uint8_t (m.ufsSpec);
+      } else if (idn == 0x07) {
+        len = 24; desc[0] = 24; desc[1] = 0x07;
+        desc[23] = m.rpmbRelWr;
+      } else if (idn == 0x02 && cmd[14] == 0xc4) {
+        len = 20; desc[0] = 20; desc[1] = 0x02;
+        if (m.ufsSpec < 0x300) {
+          const uint64_t blks256 = uint64_t (m.rpmbRegion0) * 512ULL;
+          putBe32 (desc + 11, uint32_t (blks256 >> 32));
+          putBe32 (desc + 15, uint32_t (blks256));
+        } else {
+          desc[19] = m.rpmbRegion0;
+        }
+      } else {
+        rsp[6] = 0xf5;
+      }
+      if (len) {
+        rsp[10] = uint8_t (len >> 8);
+        rsp[11] = uint8_t (len);
+        memcpy (rsp + 32, desc, len);
+      }
+    }
     else if (op == 3) putBe32 (rsp + 20, m.attrs[idn]);
     else if (op == 5) putBe32 (rsp + 20, m.flags[idn]);
     else if (op == 6) { if (!m.flagSticky) m.flags[idn] = 1; putBe32 (rsp + 20, m.flags[idn]); }
     else if (op == 7) { m.flags[idn] = 0; putBe32 (rsp + 20, 0); }
+  }
+  if (scsi && cmd[2] == 0xc4 && m.rpmbAttentionOnce && m.fault == Fault::None) {
+    --m.rpmbAttentionOnce;
+    rsp[7] = 2; rsp[11] = 20; rsp[33] = 18; rsp[34] = 0x70;
+    rsp[36] = 6; rsp[46] = 0x29; rsp[47] = 0;
+  } else if (scsi && cmd[2] == 0xc4 && (cmd[16] == 0xb5 || cmd[16] == 0xa2) && m.fault == Fault::None) {
+    const uint32_t xfer = loadBe32 (cmd + 22);
+    const bool toDev = cmd[16] == 0xb5;
+    if (toDev) m.written.assign (m.device.data () + ufsSlotDataOffset (slot), m.device.data () + ufsSlotDataOffset (slot) + xfer);
+    if (m.onRpmb) m.onRpmb (toDev, xfer / 512, m.device.data () + ufsSlotDataOffset (slot));
+    if (!toDev) putBe32 (rsp + 12, 0);
   }
   if (m.fault == Fault::Type) rsp[0] = 0x3f;
   if (m.fault == Fault::Tag) ++rsp[3];

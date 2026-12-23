@@ -185,6 +185,61 @@ int main ()
   }
   // native-ufs-suspend=0 and native-ufs-ahit absent (today's): nothing here ever held the queue, entered Hibern8 or set AHIT.
   assert (!gHostHeld && gHoldWaits == 0 && m.enterCommands == 0 && reg (0x18) == 0 && gPower.suspends == 0);
+  // RPMB well-known LU 0xC4 (non-quarantining): UFS 3.x + UFS 2.x descriptors, SPO/SPI frames, unit-attention retry, and fault isolation.
+  {
+    reset ();
+    gRpmbState = 0;
+    assert (hostRead4k (0, 7, 1, out.data ()) == kIOReturnSuccess);
+    const uint32_t rootCmdBefore = gRootDiagnostic.command;
+    const uint32_t rootLunBefore = gRootDiagnostic.lun;
+    const uint32_t rootOpBefore = gRootDiagnostic.opcode;
+    const uint32_t rootResBefore = gRootDiagnostic.result;
+    uint32_t sectors = 0, rel = 0;
+    m.rpmbAttentionOnce = 1;
+    assert (hostRpmbInfo (&sectors, &rel) == kIOReturnSuccess && sectors == 4096 && rel == 32 && gRpmbState == 0);
+    m.ufsSpec = 0x0210; m.rpmbRelWr = 16; m.rpmbRegion0 = 8;
+    assert (hostRpmbInfo (&sectors, &rel) == kIOReturnSuccess && sectors == 2048 && rel == 16 && gRpmbState == 0);
+    std::array<uint8_t, 512> tx {}, rx {};
+    tx[0] = 0xaa; tx[511] = 0x55;
+    m.onRpmb = [] (bool toDev, uint32_t frames, uint8_t *slotData) {
+      assert (frames == 1);
+      if (!toDev) { memset (slotData, 0, 512); slotData[0] = 0x5a; slotData[511] = 0xa5; }
+    };
+    assert (hostRpmbTransfer (true, tx.data (), 1) == kIOReturnSuccess && m.written.size () == 512 && m.written[0] == 0xaa && m.written[511] == 0x55);
+    m.rpmbAttentionOnce = 1;
+    assert (hostRpmbTransfer (false, rx.data (), 1) == kIOReturnSuccess && rx[0] == 0x5a && rx[511] == 0xa5 && gRpmbState == 0);
+    assert (gRootDiagnostic.command == rootCmdBefore && gRootDiagnostic.lun == rootLunBefore &&
+            gRootDiagnostic.opcode == rootOpBefore && gRootDiagnostic.result == rootResBefore);
+    assert (gRpmbDiagnostic.command > 0 && gRpmbDiagnostic.lun == kRpmbLun && gRpmbDiagnostic.result == kIOReturnSuccess);
+    // Descriptor / protocol / check-condition faults never poison the root host or overwrite gRootDiagnostic.
+    reset ();
+    gRpmbState = 0;
+    assert (hostRead4k (0, 3, 1, out.data ()) == kIOReturnSuccess);
+    const uint32_t snapCmd = gRootDiagnostic.command;
+    m.queryRefused = 1ULL << 0x02;
+    assert (hostRpmbInfo (&sectors, &rel) != kIOReturnSuccess && !gHost.poisoned && gHost.ready && gRpmbState == 0);
+    assert (gRootDiagnostic.command == snapCmd && gRootDiagnostic.result == kIOReturnSuccess && gRootDiagnostic.lun == 0);
+    assert (gRpmbDiagnostic.result == kIOReturnError);
+    assert (hostRead4k (0, 1, 1, out.data ()) == kIOReturnSuccess);
+    reset ();
+    assert (hostRead4k (0, 5, 1, out.data ()) == kIOReturnSuccess);
+    const uint32_t snapCmd2 = gRootDiagnostic.command;
+    m.fault = Fault::CheckCondition;
+    gRpmbState = 0;
+    assert (hostRpmbTransfer (false, rx.data (), 1) == kIOReturnNotReady && !gHost.poisoned && gHost.ready && gRpmbState == 0);
+    assert (gRootDiagnostic.command == snapCmd2 && gRootDiagnostic.sense == 0 && gRootDiagnostic.result == kIOReturnSuccess);
+    assert (gRpmbDiagnostic.result == kIOReturnNotReady && gRpmbDiagnostic.sense == 0x062900);
+    // A timed-out RPMB command keeps only its stuck slot out via gRpmbState == 2, without poisoning gHost or gRootDiagnostic.
+    m.fault = Fault::Timeout;
+    gRpmbState = 0;
+    assert (hostRpmbTransfer (false, rx.data (), 1) == kIOReturnTimeout && !gHost.poisoned && gHost.ready && gRpmbState == 2);
+    assert (gRootDiagnostic.command == snapCmd2 && gRootDiagnostic.result == kIOReturnSuccess);
+    assert (gRpmbDiagnostic.result == kIOReturnTimeout);
+    assert (hostRpmbInfo (&sectors, &rel) == kIOReturnNotReady);
+    m.fault = Fault::None;
+    assert (hostRead4k (0, 1, 1, out.data ()) == kIOReturnSuccess);
+    gRpmbState = 0;
+  }
   puts ("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
   puts ("PASS: command/queue path; malformed responses, bounds, short reads, sense, quarantine, queue refusal, MCQ guard, the SM8750 "
         "link (auto-hibernate off, Hibern8 exit and its faults, aggregation off): unchanged with the hold and Hibern8 enter compiled in");
