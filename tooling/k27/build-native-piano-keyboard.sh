@@ -36,16 +36,28 @@ else
     "__asm__(\".section __DATA,__const\\n.p2align 3\\n.globl _piano_keyboard_firmware\\n_piano_keyboard_firmware:\\n.incbin \\\"$O/firmware/MCU_Upgrade.bin\\\"\\n.p2align 3\\n.globl _piano_keyboard_firmware_size\\n_piano_keyboard_firmware_size:\\n.quad $FW_BYTES\\n\");" > "$GEN"
 fi
 "$D/drivers/common/tests/run.sh"   # PianoIrq.h: the TLMM interrupt encoding and the guards the serving loop uses
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I "$P" -c "$P/QcomTeeMsg.c" -o "$O/host-tests/QcomTeeMsg.o"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I "$P" -c "$P/PianoRpmb.c" -o "$O/host-tests/PianoRpmb.o"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I "$P" -c "$P/PianoQteeFs.c" -o "$O/host-tests/PianoQteeFs.o"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -I "$P" -c "$P/PianoDevAuthSession.c" -o "$O/host-tests/PianoDevAuthSession.o"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror -c "$D/drivers/PianoPower/QcomMdt.c" -o "$O/host-tests/QcomMdt.o"
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I "$P" -I "$D/drivers/PianoPower" "$P/tests/devauth_host.cpp" \
+  "$O/host-tests/QcomTeeMsg.o" "$O/host-tests/PianoRpmb.o" "$O/host-tests/PianoQteeFs.o" \
+  "$O/host-tests/PianoDevAuthSession.o" "$O/host-tests/QcomMdt.o" \
+  -o "$O/host-tests/devauth_host"
+"$O/host-tests/devauth_host" || { echo "Error: PianoKeyboard devauth host tests failed" >&2; exit 1; }
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/keyboard_host.cpp" -o "$O/host-tests/keyboard_host"
 "$O/host-tests/keyboard_host" ${PIANO_KEYBOARD_NO_FIRMWARE:+--no-firmware} "$O/firmware/MCU_Upgrade.bin" \
   || { echo "Error: PianoKeyboard host tests failed" >&2; exit 1; }
-python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cpp" "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" \
-  -I "$P" -I "$HID" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 \
-  --obj "${K27_OBJ:-k27-native-obj}" >&2
+python3 "$D/tooling/k27/build-native-kext.py" PianoKeyboard "$P/PianoKeyboard.cpp" "$P/PianoDevAuth.cpp" \
+  "$D/tooling/k27/NativeKextGlue.cpp" "$GEN" "$P/PianoDevAuthVfs.c" "$P/QcomTeeMsg.c" "$P/PianoRpmb.c" \
+  "$P/PianoQteeFs.c" "$P/PianoDevAuthSession.c" "$D/drivers/PianoPower/FatVolume.c" "$D/drivers/PianoPower/QcomMdt.c" \
+  -I "$P" -I "$D/drivers/PianoPower" -I "$D/drivers/PianoSensors" -I "$HID" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" \
+  -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 --obj "${K27_OBJ:-k27-native-obj}" >&2
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
-# IOHIDDevice's symbols come from IOHIDFamily, the DRV-2 owner word from PianoA830 (both libraries of the descriptor; PianoA830 is
-# in the kext list, which links before PIANO_EXTRA_KEXTS), resolved by the KC link.
+# IOHIDDevice's symbols come from IOHIDFamily, DRV-2 / SCM owner words from PianoA830, and GPT/RPMB reads from NativeUfs.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
-  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _sm8750_rpmh_drv2_owner | cut -c1-160 >&2
+  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _sm8750_rpmh_drv2_owner \
+  --library-prefix _sm8750_scm_owner --library-prefix _native_ufs_ | cut -c1-160 >&2
 sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoKeyboard.json" > "$D/out/k27/kext/PianoKeyboard.json"
 echo "$D/out/k27/kext/PianoKeyboard.json"

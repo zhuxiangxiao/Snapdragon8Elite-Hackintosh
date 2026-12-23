@@ -94,18 +94,31 @@ inline bool shouldContinueBurst(bool frameHadReports, bool irqHigh, bool irqEdge
 
 class AdaptiveHalfBit {
  public:
+  static constexpr uint32_t kRecoverFrames = 500u;
+
   void configure(uint32_t initialUs, uint32_t fallbackUs = kHalfBitFallbackUs) {
     initial_ = initialUs ? initialUs : 1u;
     fallback_ = fallbackUs < initial_ ? initial_ : fallbackUs;
     current_ = initial_;
     fellBack_ = false;
     triggers_ = 0u;
+    healthyStreak_ = 0u;
   }
   bool onRetry() {
     ++triggers_;
+    healthyStreak_ = 0u;
     if (current_ < fallback_) {
       current_ = fallback_;
       fellBack_ = true;
+      return true;
+    }
+    return false;
+  }
+  bool onHealthy() {
+    if (current_ <= initial_) return false;
+    if (++healthyStreak_ >= kRecoverFrames) {
+      current_ = initial_;
+      healthyStreak_ = 0u;
       return true;
     }
     return false;
@@ -114,6 +127,7 @@ class AdaptiveHalfBit {
   uint32_t initialUs() const { return initial_; }
   bool fellBack() const { return fellBack_; }
   uint32_t triggers() const { return triggers_; }
+  uint32_t healthyStreak() const { return healthyStreak_; }
 
  private:
   uint32_t initial_ = kHalfBitDefaultUs;
@@ -121,6 +135,7 @@ class AdaptiveHalfBit {
   uint32_t current_ = kHalfBitDefaultUs;
   bool fellBack_ = false;
   uint32_t triggers_ = 0u;
+  uint32_t healthyStreak_ = 0u;
 };
 
 constexpr uint8_t kStageMake = 3u, kStageTouch = 4u, kStageBreak = 5u, kStageOut = 7u;
@@ -480,22 +495,32 @@ class TpPacer {
 enum TrackState : uint8_t { kTrackFree = 0, kTrackDown, kTrackBreaking, kTrackBroken };
 
 struct Mt2Track {
-  uint8_t state = kTrackFree, mtId = 0, finger = 0, palm = 0, fresh = 0, seen = 0;
+  uint8_t state = kTrackFree, mtId = 0, finger = 0, palm = 0, fresh = 0, seen = 0, enteredActive = 0;
   uint8_t ptpId = 0;
   int32_t x = 0, y = 0;
+  int32_t startX = 0, startY = 0;
+  int32_t vx = 0, vy = 0;
   int16_t x13 = 0, y13 = 0;
+  uint32_t maxTravelUm = 0;
 };
 
 struct Mt2Stats {
   uint32_t frames = 0, tickFrames = 0, emptyFrames = 0, touches = 0, palms = 0, lifts = 0, vanished = 0;
   uint32_t jumps = 0, dropped = 0, duplicateIds = 0, resets = 0, maxContacts = 0, timestampBumps = 0, oorDropped = 0;
+  uint32_t restingSuppressed = 0;
 };
 
 class Mt2Encoder {
  public:
-  void configure(bool invertX, bool invertY, uint32_t scalePct = kScaleMinPct) {
+  static constexpr uint32_t kSlotSwapJumpUm = 8000u;           // 8.0 mm minimum step for WN8030 silent slot-compaction hijack detection
+  static constexpr uint32_t kMaxGapJumpUm = 45000u;            // 45.0 mm max travel across 16-80 ms I2C poll/keepalive gaps
+  static constexpr uint32_t kRestUnlatchUm = 4000u;            // 4.0 mm deliberate thumb motion unlatches resting-thumb suppression
+  static constexpr uint32_t kTwoFingerClickMaxSepUm = 45000u;  // 45.0 mm max separation for a 2-finger secondary click
+
+  void configure(bool invertX, bool invertY, uint32_t scalePct = kScaleMinPct, bool restingThumb = true) {
     invertX_ = invertX;
     invertY_ = invertY;
+    restingThumb_ = restingThumb;
     geom_ = makeGeometry(scalePct);
   }
   const Mt2Geometry &geometry() const { return geom_; }
@@ -523,54 +548,198 @@ class Mt2Encoder {
     return ms ? ms : 1u;
   }
 
+  // Counts active non-palm click fingers in `f` using Mt2Encoder's exact axis inversion, OOR bounds,
+  // 256-bit duplicate-ID filter, born-confident track state (surviving 0x07 -> 0x03 flattening),
+  // per-thumb latched resting suppression, and 45 mm wide-separation rule.
+  uint32_t countClickFingers(const TpFrame &f) const {
+    struct Cand {
+      uint8_t id = 0;
+      int32_t cx = 0, cy = 0;
+      const Mt2Track *live = nullptr;
+    };
+    Cand cands[TpFrame::kMaxSlots] = {};
+    unsigned candCount = 0u;
+    uint64_t seenRawIds[4] = {};
+    uint64_t reservedRestMask = 0u;
+    bool aboveRest = false;
+
+    for (unsigned i = 0; i < f.count && i < TpFrame::kMaxSlots; ++i) {
+      const TpContact &raw = f.c[i];
+      if (!markIdBit(seenRawIds, raw.id)) continue;
+      if (!raw.tip || !inBounds(raw)) continue;
+      const int32_t cx = transformX(raw.x);
+      const int32_t cy = transformY(raw.y);
+      if (cy >= int32_t(kRestY)) {
+        for (unsigned k = 0; k < TpFrame::kMaxSlots; ++k) {
+          if (rest_[k].active && rest_[k].ptpId == raw.id &&
+              travelUm(rest_[k].x, rest_[k].y, cx, cy) <= kJumpUm) {
+            reservedRestMask |= (1ull << k);
+          }
+        }
+      }
+      const Mt2Track *live = findLiveConst(raw.id);
+      const bool nonPalm = live ? (live->palm == 0u) : raw.confident;
+      if (!nonPalm) continue;
+      if (cy < int32_t(kRestY)) aboveRest = true;
+      cands[candCount++] = Cand{raw.id, cx, cy, live};
+    }
+
+    bool restUsed[TpFrame::kMaxSlots] = {};
+    uint32_t confident = 0u;
+    int32_t fx[2] = {}, fy[2] = {};
+
+    for (unsigned i = 0; i < candCount; ++i) {
+      const Cand &c = cands[i];
+      if (restingThumb_ && c.cy >= int32_t(kRestY)) {
+        const int rsIdx = findRestSlotIndex(c.id, c.cx, c.cy, restUsed, reservedRestMask);
+        const RestSlot *rs = rsIdx >= 0 ? &rest_[rsIdx] : nullptr;
+        const bool claimedByRest = restClaimsContact(rs, c.live, c.id, c.cx, c.cy);
+        if (aboveRest) {
+          if (claimedByRest || !c.live || (!c.live->enteredActive && c.live->maxTravelUm <= kRestUnlatchUm)) {
+            if (claimedByRest && rsIdx >= 0) restUsed[rsIdx] = true;
+            continue;
+          }
+        } else if (claimedByRest) {
+          restUsed[rsIdx] = true;
+          if (travelUm(rs->anchorX, rs->anchorY, c.cx, c.cy) <= kRestUnlatchUm)
+            continue;
+        }
+      }
+      if (confident < 2u) {
+        fx[confident] = c.cx;
+        fy[confident] = c.cy;
+      }
+      ++confident;
+    }
+
+    if (restingThumb_ && confident == 2u) {
+      if (distSqUm(fx[0], fy[0], fx[1], fy[1]) >
+          uint64_t(kTwoFingerClickMaxSepUm) * uint64_t(kTwoFingerClickMaxSepUm))
+        return 1u;
+    }
+    return confident;
+  }
+
   uint32_t encodeFrame(const TpFrame &f, uint64_t nowUs, uint8_t out[kMaxReportBytes]) {
+    const uint64_t hostDtUs = (haveTime_ && nowUs > lastHostUs_) ? (nowUs - lastHostUs_) : kDefaultIntervalUs;
     const uint32_t ts = stamp(nowUs);
     button_ = f.buttons != 0u ? 1u : 0u;
     ++stats_.frames;
     for (unsigned i = 0; i < kMaxTracks; ++i) t_[i].seen = 0u;
+    for (unsigned k = 0; k < TpFrame::kMaxSlots; ++k) rest_[k].matched = false;
+
+    uint64_t preSeenIds[4] = {};
+    uint64_t presentTipIds[4] = {};
+    uint64_t reservedRestMask = 0u;
+    bool aboveRest = false;
     for (unsigned i = 0; i < f.count && i < TpFrame::kMaxSlots; ++i) {
       const TpContact &raw = f.c[i];
-      if (raw.x < 0 || raw.x > int32_t(kTouchXMax) || raw.y < 0 || raw.y > int32_t(kTouchYMax)) {
-        ++stats_.oorDropped;
-        if (!raw.tip) {
-          if (Mt2Track *tr = findLive(raw.id)) tr->seen = 2u;  // lift cleanly at last valid coords
+      if (!markIdBit(preSeenIds, raw.id)) continue;
+      if (!raw.tip || !inBounds(raw)) continue;
+      (void)markIdBit(presentTipIds, raw.id);
+      const int32_t cx = transformX(raw.x);
+      const int32_t cy = transformY(raw.y);
+      if (cy >= int32_t(kRestY)) {
+        for (unsigned k = 0; k < TpFrame::kMaxSlots; ++k) {
+          if (rest_[k].active && rest_[k].ptpId == raw.id &&
+              travelUm(rest_[k].x, rest_[k].y, cx, cy) <= kJumpUm) {
+            reservedRestMask |= (1ull << k);
+          }
         }
-        continue;
+      } else {
+        const Mt2Track *live = findLiveConst(raw.id);
+        if (raw.confident || (live && !live->palm)) aboveRest = true;
       }
-      const int32_t cx = clampCoord(invertX_ ? int32_t(kTouchXMax) - raw.x : raw.x, int32_t(kTouchXMax));
-      const int32_t cy = clampCoord(invertY_ ? int32_t(kTouchYMax) - raw.y : raw.y, int32_t(kTouchYMax));
-      Mt2Track *tr = findLive(raw.id);
-      if (tr && tr->seen) {
+    }
+    const uint32_t maxJump = effectiveJumpUm(hostDtUs);
+
+    uint64_t seenRawIds[4] = {};
+    for (unsigned i = 0; i < f.count && i < TpFrame::kMaxSlots; ++i) {
+      const TpContact &raw = f.c[i];
+      if (!markIdBit(seenRawIds, raw.id)) {
         ++stats_.duplicateIds;
         continue;
       }
-      if (!raw.tip) {
-        if (tr) {
-          tr->seen = 2u;  // lifting: BREAK then OUT on next tick
-          tr->x = cx;
-          tr->y = cy;
-          tr->x13 = toX13(cx, geom_.wq);
-          tr->y13 = toY13(cy, geom_.hq);
+      if (!inBounds(raw)) {
+        ++stats_.oorDropped;
+        // Explicit OOR contract: OOR tip=true is dropped without moving/creating a track (breaking any
+        // prior track via vanished/seen==0); OOR tip=false marks seen=2 so lift freezes at last valid coords.
+        if (!raw.tip) {
+          if (Mt2Track *tr = findLive(raw.id)) tr->seen = 2u;
         }
         continue;
       }
+      const int32_t cx = transformX(raw.x);
+      const int32_t cy = transformY(raw.y);
+      if (!raw.tip) {
+        if (Mt2Track *tr = findLive(raw.id)) {
+          // Freeze at last valid tip=1 coordinates so stale/collapsed lift slots cannot snap cursor back.
+          tr->seen = 2u;
+        }
+        continue;
+      }
+      if (restingThumb_ && cy >= int32_t(kRestY)) {
+        bool usedMask[TpFrame::kMaxSlots] = {};
+        for (unsigned k = 0; k < TpFrame::kMaxSlots; ++k) usedMask[k] = rest_[k].matched;
+        const int rsIdx = findRestSlotIndex(raw.id, cx, cy, usedMask, reservedRestMask);
+        RestSlot *rs = rsIdx >= 0 ? &rest_[rsIdx] : nullptr;
+        Mt2Track *cand = findLive(raw.id);
+        const bool claimedByRest = restClaimsContact(rs, cand, raw.id, cx, cy);
+        if (aboveRest) {
+          if (claimedByRest || !cand || (!cand->enteredActive && cand->maxTravelUm <= kRestUnlatchUm)) {
+            RestSlot *dst = claimedByRest ? rs : allocRestSlot();
+            if (dst) {
+              dst->active = true;
+              dst->matched = true;
+              dst->ptpId = raw.id;
+              dst->x = cx;
+              dst->y = cy;
+              // Continuously refresh liftoff anchor while upper finger is active so slow thumb creep
+              // during a long drag never exceeds kRestUnlatchUm immediately on upper-finger liftoff.
+              dst->anchorX = cx;
+              dst->anchorY = cy;
+            }
+            if (cand) {
+              cand->state = kTrackBreaking;
+              cand->seen = 3u;
+            }
+            ++stats_.restingSuppressed;
+            continue;
+          }
+        } else if (claimedByRest) {
+          if (travelUm(rs->anchorX, rs->anchorY, cx, cy) <= kRestUnlatchUm) {
+            rs->matched = true;
+            rs->ptpId = raw.id;
+            rs->x = cx;
+            rs->y = cy;
+            ++stats_.restingSuppressed;
+            continue;
+          }
+          *rs = RestSlot{};
+        }
+      }
+      Mt2Track *tr = findLive(raw.id);
       if (tr) {
-        if (travelUm(tr->x, tr->y, cx, cy) > kJumpUm) {
+        const uint32_t stepUm = travelUm(tr->x, tr->y, cx, cy);
+        if (stepUm > maxJump || isSlotHijack(tr, cx, cy, stepUm, maxJump, presentTipIds)) {
           ++stats_.jumps;
-          tr->state = kTrackBreaking;  // detach old ID; allocate new touch below
+          tr->state = kTrackBreaking;  // detach old ID at prior position; allocate new touch below
           tr->seen = 3u;
           tr = nullptr;
         } else {
           tr->seen = 1u;
+          tr->vx = cx - tr->x;
+          tr->vy = cy - tr->y;
           tr->x = cx;
           tr->y = cy;
           tr->x13 = toX13(cx, geom_.wq);
           tr->y13 = toY13(cy, geom_.hq);
-          if (!raw.confident && !tr->palm) {
-            tr->palm = 1u;
-            tr->finger = kFingerPalm;
-            ++stats_.palms;
-          }
+          if (cy < int32_t(kRestY)) tr->enteredActive = 1u;
+          const uint32_t dispUm = travelUm(tr->startX, tr->startY, cx, cy);
+          if (dispUm > tr->maxTravelUm) tr->maxTravelUm = dispUm;
+          // Note: NEVER mutate a born-confident finger (!tr->palm) into kFingerPalm mid-stroke when WN8030
+          // drops raw.confident (0x07 -> 0x03) as the finger flattens pushing forward; mutating an active
+          // finger to kFingerPalm triggers MultitouchHID's retroactive palm-rollback cursor snap-back.
           continue;
         }
       }
@@ -593,13 +762,22 @@ class Mt2Encoder {
       slot->state = kTrackDown;
       slot->fresh = 1u;
       slot->seen = 1u;
+      slot->enteredActive = cy < int32_t(kRestY) ? 1u : 0u;
       slot->ptpId = raw.id;
       slot->x = cx;
       slot->y = cy;
+      slot->startX = cx;
+      slot->startY = cy;
+      slot->vx = 0;
+      slot->vy = 0;
       slot->x13 = toX13(cx, geom_.wq);
       slot->y13 = toY13(cy, geom_.hq);
+      slot->maxTravelUm = 0u;
       ++stats_.touches;
       if (slot->palm) ++stats_.palms;
+    }
+    for (unsigned k = 0; k < TpFrame::kMaxSlots; ++k) {
+      if (rest_[k].active && !rest_[k].matched) rest_[k] = RestSlot{};
     }
     return emit(out, ts, true);
   }
@@ -615,6 +793,7 @@ class Mt2Encoder {
     ++stats_.tickFrames;
     if (!lifting) {
       idlePending_ = false;
+      clearRestSlots();
       ++stats_.emptyFrames;
       writeHeader(out, ts, button_ != 0u);
       return kHeaderBytes + kFrameHeaderBytes;
@@ -624,6 +803,7 @@ class Mt2Encoder {
 
   uint32_t empty(uint64_t nowUs, uint8_t out[kMaxReportBytes]) {
     if (busy()) return 0u;
+    clearRestSlots();
     const uint32_t ts = stamp(nowUs);
     ++stats_.emptyFrames;
     writeHeader(out, ts, false);
@@ -633,6 +813,7 @@ class Mt2Encoder {
   // Synthesizes a clean break frame releasing any active button/tracks (safe across reset/detach/sleep).
   uint32_t resetRelease(uint64_t nowUs, uint8_t out[kMaxReportBytes]) {
     ++stats_.resets;
+    clearRestSlots();
     bool any = button_ != 0u;
     button_ = 0u;
     for (unsigned i = 0; i < kMaxTracks; ++i) {
@@ -661,7 +842,43 @@ class Mt2Encoder {
   }
 
  private:
+  struct RestSlot {
+    bool active = false;
+    bool matched = false;
+    uint8_t ptpId = 0;
+    int32_t x = 0, y = 0;
+    int32_t anchorX = 0, anchorY = 0;
+  };
+
   static int32_t clampCoord(int32_t v, int32_t hi) { return v < 0 ? 0 : (v > hi ? hi : v); }
+
+  static bool inBounds(const TpContact &raw) {
+    return raw.x >= 0 && raw.x <= int32_t(kTouchXMax) &&
+           raw.y >= 0 && raw.y <= int32_t(kTouchYMax);
+  }
+
+  int32_t transformX(int32_t x) const {
+    return clampCoord(invertX_ ? int32_t(kTouchXMax) - x : x, int32_t(kTouchXMax));
+  }
+  int32_t transformY(int32_t y) const {
+    return clampCoord(invertY_ ? int32_t(kTouchYMax) - y : y, int32_t(kTouchYMax));
+  }
+
+  static bool hasIdBit(const uint64_t set[4], uint8_t id) {
+    return (set[id >> 6] & (1ull << (id & 63u))) != 0ull;
+  }
+  static bool markIdBit(uint64_t set[4], uint8_t id) {
+    const uint64_t bit = 1ull << (id & 63u);
+    if (set[id >> 6] & bit) return false;
+    set[id >> 6] |= bit;
+    return true;
+  }
+
+  static uint32_t effectiveJumpUm(uint64_t hostDtUs) {
+    if (hostDtUs <= 10000ull || hostDtUs > 80000ull) return kJumpUm;
+    const uint64_t scaled = uint64_t(kJumpUm) + (hostDtUs - 10000ull) * 5ull / 3ull;
+    return scaled > kMaxGapJumpUm ? kMaxGapJumpUm : uint32_t(scaled);
+  }
 
   static uint32_t travelUm(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
     const int64_t dx = int64_t(x1 > x0 ? x1 - x0 : x0 - x1);
@@ -672,13 +889,117 @@ class Mt2Encoder {
     return m > 0xffffffffu ? 0xffffffffu : uint32_t(m);
   }
 
-  // Strict monotonic 21-bit millisecond clock: advances >= 1 ms per report and across 2^21 wrap boundaries.
+  static uint64_t distSqUm(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+    const uint64_t dx = uint64_t(x1 > x0 ? x1 - x0 : x0 - x1);
+    const uint64_t dy = uint64_t(y1 > y0 ? y1 - y0 : y0 - y1);
+    const uint64_t ux = dx * (kWidthHmm * 10ull) / kTouchXMax;
+    const uint64_t uy = dy * (kHeightHmm * 10ull) / kTouchYMax;
+    return ux * ux + uy * uy;
+  }
+
+  // Detects genuine WN8030 silent slot compaction (when one finger lifts and firmware compacts a
+  // surviving finger's coordinates into `tr->ptpId` without keeping that finger's own ptpId active)
+  // while never clamping fast multi-finger scroll or Mission Control swipe liftoffs.
+  bool isSlotHijack(const Mt2Track *tr, int32_t cx, int32_t cy, uint32_t stepUm,
+                    uint32_t maxJump, const uint64_t presentTipIds[4]) const {
+    if (stepUm <= kSlotSwapJumpUm) return false;
+    const int32_t predTrX = clampCoord(tr->x + tr->vx, int32_t(kTouchXMax));
+    const int32_t predTrY = clampCoord(tr->y + tr->vy, int32_t(kTouchYMax));
+    if (travelUm(predTrX, predTrY, cx, cy) <= kSlotSwapJumpUm) return false;
+    const uint64_t dTrSq = distSqUm(tr->x, tr->y, cx, cy);
+    const uint64_t dTrPredSq = distSqUm(predTrX, predTrY, cx, cy);
+    const uint64_t bestTrSq = dTrSq < dTrPredSq ? dTrSq : dTrPredSq;
+    for (unsigned j = 0; j < kMaxTracks; ++j) {
+      const Mt2Track &other = t_[j];
+      if (&other == tr || other.state != kTrackDown || other.fresh) continue;
+      if (hasIdBit(presentTipIds, other.ptpId)) continue;
+      if (travelUm(other.x, other.y, cx, cy) > maxJump) continue;
+      const int32_t predOtherX = clampCoord(other.x + other.vx, int32_t(kTouchXMax));
+      const int32_t predOtherY = clampCoord(other.y + other.vy, int32_t(kTouchYMax));
+      const uint64_t dOtherSq = distSqUm(other.x, other.y, cx, cy);
+      const uint64_t dOtherPredSq = distSqUm(predOtherX, predOtherY, cx, cy);
+      const uint64_t bestOtherSq = dOtherSq < dOtherPredSq ? dOtherSq : dOtherPredSq;
+      if (bestOtherSq < bestTrSq) return true;
+    }
+    return false;
+  }
+
+  bool restClaimsContact(const RestSlot *rs, const Mt2Track *cand, uint8_t rawId,
+                         int32_t cx, int32_t cy) const {
+    if (!rs) return false;
+    if (!cand || rs->ptpId == rawId) return true;
+    if (!cand->enteredActive && cand->maxTravelUm <= kRestUnlatchUm) return true;
+    if (travelUm(cand->x, cand->y, cx, cy) <= kSlotSwapJumpUm) return false;
+    const int32_t predX = clampCoord(cand->x + cand->vx, int32_t(kTouchXMax));
+    const int32_t predY = clampCoord(cand->y + cand->vy, int32_t(kTouchYMax));
+    if (travelUm(predX, predY, cx, cy) <= kSlotSwapJumpUm) return false;
+    const uint64_t dCandSq = distSqUm(cand->x, cand->y, cx, cy);
+    const uint64_t dPredSq = distSqUm(predX, predY, cx, cy);
+    const uint64_t bestCandSq = dCandSq < dPredSq ? dCandSq : dPredSq;
+    return distSqUm(rs->x, rs->y, cx, cy) < bestCandSq;
+  }
+
+  int findRestSlotIndex(uint8_t ptpId, int32_t cx, int32_t cy,
+                        const bool used[TpFrame::kMaxSlots], uint64_t reservedRestMask) const {
+    for (unsigned k = 0; k < TpFrame::kMaxSlots; ++k) {
+      if (rest_[k].active && !used[k] && rest_[k].ptpId == ptpId &&
+          travelUm(rest_[k].x, rest_[k].y, cx, cy) <= kJumpUm)
+        return int(k);
+    }
+    int best = -1;
+    uint32_t bestUm = kRestUnlatchUm + 1u;
+    for (unsigned k = 0; k < TpFrame::kMaxSlots; ++k) {
+      const RestSlot &rs = rest_[k];
+      if (!rs.active || used[k] || (reservedRestMask & (1ull << k))) continue;
+      const uint32_t d = travelUm(rs.anchorX, rs.anchorY, cx, cy);
+      if (d <= kRestUnlatchUm && d < bestUm) {
+        best = int(k);
+        bestUm = d;
+      }
+    }
+    return best;
+  }
+
+  RestSlot *allocRestSlot() {
+    for (unsigned k = 0; k < TpFrame::kMaxSlots; ++k)
+      if (!rest_[k].active) return &rest_[k];
+    return nullptr;
+  }
+
+  void clearRestSlots() {
+    for (unsigned k = 0; k < TpFrame::kMaxSlots; ++k) rest_[k] = RestSlot{};
+  }
+
+  // Strict monotonic 21-bit millisecond clock: floors short-burst report delta to 6 ms to avoid velocity
+  // spikes while bounding cumulative synthetic lead (<= 18 ms) and recovering onto the wall-clock anchor.
   uint32_t stamp(uint64_t nowUs) {
-    if (haveTime_ && nowUs < lastHostUs_ + 1000ull) ++stats_.timestampBumps;
-    const uint64_t host = (haveTime_ && nowUs > lastHostUs_) ? (nowUs - lastHostUs_) : 1000ull;
-    const uint64_t clamped = host < 1000ull ? 1000ull : (host > 100000ull ? 100000ull : host);
-    uint64_t t = !haveTime_ ? 1000000ull : (devUs_ + clamped);
-    if (haveTime_ && t < devUs_ + 1000ull) t = devUs_ + 1000ull;
+    constexpr uint64_t kMinReportStepUs = 6000ull;
+    constexpr uint64_t kMaxSyntheticLeadUs = 18000ull;
+    constexpr uint64_t kIdleResetGapUs = 100000ull;
+    uint64_t t = 1000000ull;
+    bool reanchor = false;
+    if (!haveTime_) {
+      anchorHostUs_ = nowUs;
+      anchorDevUs_ = t;
+    } else {
+      if (nowUs < lastHostUs_ + 1000ull) ++stats_.timestampBumps;
+      const uint64_t host = (nowUs > lastHostUs_) ? (nowUs - lastHostUs_) : 0ull;
+      if (host > kIdleResetGapUs) {
+        t = devUs_ + kIdleResetGapUs;
+        reanchor = true;
+      } else {
+        const uint64_t realTarget = (nowUs > anchorHostUs_) ? (anchorDevUs_ + (nowUs - anchorHostUs_)) : devUs_;
+        if (realTarget >= devUs_ + kMinReportStepUs) {
+          t = realTarget;
+          reanchor = true;
+        } else if (devUs_ + kMinReportStepUs <= realTarget + kMaxSyntheticLeadUs) {
+          t = devUs_ + kMinReportStepUs;
+        } else {
+          const uint64_t capT = realTarget + kMaxSyntheticLeadUs;
+          t = capT > devUs_ + 1000ull ? capT : (devUs_ + 1000ull);
+        }
+      }
+    }
     uint64_t ms = t / 1000ull;
     if (haveTime_ && ms <= lastMs_) {
       ms = lastMs_ + 1ull;
@@ -692,6 +1013,10 @@ class Mt2Encoder {
       ts21 = uint32_t(ms) & 0x1fffffu;
       ++stats_.timestampBumps;
     }
+    if (reanchor) {
+      anchorHostUs_ = nowUs;
+      anchorDevUs_ = t;
+    }
     haveTime_ = true;
     devUs_ = t;
     lastMs_ = ms;
@@ -701,6 +1026,12 @@ class Mt2Encoder {
   }
 
   Mt2Track *findLive(uint8_t ptpId) {
+    for (unsigned i = 0; i < kMaxTracks; ++i)
+      if (t_[i].state == kTrackDown && t_[i].ptpId == ptpId) return &t_[i];
+    return nullptr;
+  }
+
+  const Mt2Track *findLiveConst(uint8_t ptpId) const {
     for (unsigned i = 0; i < kMaxTracks; ++i)
       if (t_[i].state == kTrackDown && t_[i].ptpId == ptpId) return &t_[i];
     return nullptr;
@@ -804,14 +1135,15 @@ class Mt2Encoder {
   }
 
   Mt2Track t_[kMaxTracks] = {};
+  RestSlot rest_[TpFrame::kMaxSlots] = {};
   uint8_t nextId_ = 1u, button_ = 0u;
-  bool invertX_ = false, invertY_ = false, haveTime_ = false, idlePending_ = false;
-  uint64_t devUs_ = 0, lastHostUs_ = 0, lastMs_ = 0;
+  bool invertX_ = false, invertY_ = false, restingThumb_ = true;
+  bool haveTime_ = false, idlePending_ = false;
+  uint64_t devUs_ = 0, lastHostUs_ = 0, lastMs_ = 0, anchorHostUs_ = 0, anchorDevUs_ = 0;
   uint32_t lastTs21_ = 0;
   Mt2Geometry geom_ = makeGeometry(kScaleMinPct);
   Mt2Stats stats_ = {};
 };
-
 }  // namespace mt2
 }  // namespace pianokeyboard
 

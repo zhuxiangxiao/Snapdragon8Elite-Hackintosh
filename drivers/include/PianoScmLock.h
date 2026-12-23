@@ -39,6 +39,7 @@ enum {
     PianoScmTagA830 = 0x41383330u,    // "A830"
     PianoScmTagPower = 0x504f5752u,   // "POWR"
     PianoScmTagVideo = 0x56494445u,   // "VIDE"
+    PianoScmTagDevAuth = 0x44415554u, // "DAUT"
     PianoScmLockDefaultBoundMs = 30000,
     PianoScmLockReportMs = 1000,
 };

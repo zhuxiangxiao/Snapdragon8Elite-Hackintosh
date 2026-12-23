@@ -38,8 +38,8 @@
 //   piano-keyboard-rails=0      no RPMh votes (the rails as the boot stages left them)
 //   piano-keyboard-touchpad=V   the touchpad command's value on attach (default 1; 2: not sent)
 //   piano-keyboard-backlight=P  backlight 0..100 sent on attach (default 50: a visible sign that commands reach the cover; >100 none)
-//   piano-keyboard-auth=1       answer the cover's authentication as Linux does with its helper open (init, offline s3t1; the
-//                               final token needs the helper's secret: not sent). Default 0, as piano's Ubuntu runs
+//   piano-keyboard-auth=1       answer the cover's MiAuth challenge via QTEE devauth Online V2 + offline fallback, with
+//                               a bounded 0x25 power-refresh fallback when unverified (default 1). Set =0 to disable.
 //   piano-keyboard-raw=0        level 1 without the raw dump of every frame that is not an accelerometer sample
 //   piano-keyboard-mouse=0      ignore the MCU's own mouse reports (ID 2; used only while no touchpad report has been seen)
 // The touchpad (Wn8030Piano.h Pointer, HidDescriptors.h makeTouchpadDescriptor):
@@ -95,7 +95,7 @@
 // gpio97 when its interrupt is live, and sets gpio95's latch for k27 0062's keyboard wake (bit 16) only when an acting PianoPolicy
 // says so ("piano-policy-keyboard-wake"), else by the own rule (attached, the cover not read closed); on clears gpio95's latch,
 // puts its INTR_CFG back as found, reads the hall again and serves on. Never gpio97 as a wake.
-// Not done: the authentication token, the backlight/mic LED beyond the boot arguments.
+// Not done: keyboard backlight / mic LED auto-sync beyond the boot arguments.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
@@ -115,6 +115,7 @@
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 #include "Wn8030Piano.h"
+#include "PianoDevAuth.h"
 #include "BitI2c.h"
 #include "PianoI2cRecovery.h"
 #include "HidDescriptors.h"
@@ -151,6 +152,7 @@ struct Args {
   uint32_t hallPull, hallActiveLow, hallTrace, hallSim;
   uint32_t dpi, scrollRes, scroll, scrollInvert, gestures, typing, backlightIdle, idlePoll, slowPoll, irq;
   uint32_t blank, lidDrop, resting, tapMs, tapTravel, tapVeto, mt2, intervalUs, clickpad, mt2Scale, mt2Pid;
+  uint32_t authCycle, cycleOffMs;
 };
 Args gArgs;
 
@@ -180,7 +182,7 @@ void readArgs()
   gArgs.invert = bootArg("piano-keyboard-invert", 0);
   gArgs.divide = clampArg(bootArg("piano-keyboard-divide", 1), 1, 16);
   gArgs.mouse = bootArg("piano-keyboard-mouse", 1);
-  gArgs.auth = bootArg("piano-keyboard-auth", 0);
+  gArgs.auth = bootArg("piano-keyboard-auth", 1);
   gArgs.raw = bootArg("piano-keyboard-raw", 1);
   gArgs.fnrow = bootArg("piano-keyboard-fnrow", 0);
   gArgs.hall = bootArg("piano-keyboard-hall", 1);
@@ -212,6 +214,8 @@ void readArgs()
   gArgs.clickpad = gArgs.mt2 ? (bootArg("piano-keyboard-clickpad", 1) != 0 ? 1u : 0u) : 0u;
   gArgs.mt2Scale = pianokeyboard::mt2::clampScalePct(bootArg("piano-keyboard-mt2-scale", pianokeyboard::mt2::kScaleDefaultPct));
   gArgs.mt2Pid = clampArg(bootArg("piano-keyboard-mt2-pid", pianokeyboard::mt2::kProductId), 1, 0xffff);
+  gArgs.authCycle = bootArg("piano-keyboard-auth-cycle", 1);
+  gArgs.cycleOffMs = clampArg(bootArg("piano-keyboard-cycle-off-ms", 500), 200, 2000);
 }
 
 // The touchpad's report descriptor with the declared resolutions of the boot arguments (made in start()).
@@ -499,7 +503,7 @@ bool readRails()
   return ok;
 }
 
-bool voteLocked(const Rail &r)
+bool voteLocked(const Rail &r, bool enable = true)
 {
   const RscLayout &l = gLayout;
   static const unsigned kOrder[3] = {2, 1, 0};
@@ -512,7 +516,8 @@ bool voteLocked(const Rail &r)
   }
   const uint32_t base = l.tcsStride * unsigned(tcs), bit = 1u << tcs, irqEnable = rscRd(0);
   if (rscRd(l.irqStatus) & bit) rscWr(l.irqClear, bit);
-  const uint32_t addr[3] = {r.address + 8, r.address, r.address + 4}, data[3] = {7, r.mv, 1};   // mode HPM, mV, enable
+  const uint32_t addr[3] = {r.address + 8, r.address, r.address + 4},
+                 data[3] = {7, r.mv, enable ? 1u : 0u};   // mode HPM, mV, enable/disable
   for (unsigned c = 0; c < 3; ++c) {
     const uint32_t cmd = base + l.cmdStride * c;
     rscWr(cmd + l.cmdMsgid, kMsgidWriteResp);
@@ -545,13 +550,14 @@ bool voteLocked(const Rail &r)
     gTcsStuck[tcs] = true;
   }
   rscWr(0, irqEnable);
-  note("rails: %s (%s) %u mV, mode 7, enable: TCS %d %s after %u ms (cmd status %#x %#x %#x)", r.name, r.what, r.mv, tcs,
-       done ? "completed" : "NOT completed (left in flight, not used again)", waited, s[0], s[1], s[2]);
+  note("rails: %s (%s) %u mV, mode 7, %s: TCS %d %s after %u ms (cmd status %#x %#x %#x)", r.name, r.what, r.mv,
+       enable ? "enable" : "disable", tcs, done ? "completed" : "NOT completed (left in flight, not used again)", waited,
+       s[0], s[1], s[2]);
   return done;
 }
 
 // Every vote runs with the DRV-2 owner word held: the idle TCS is picked, programmed, triggered and reclaimed inside it.
-bool vote(const Rail &r)
+bool vote(const Rail &r, bool enable = true)
 {
   char tag[5];
   uint32_t waits = 0;
@@ -563,7 +569,7 @@ bool vote(const Rail &r)
     return false;
   }
   note("rails: %s: DRV-2 lock taken (tag 'KBRD') after %u waits of %u us", r.name, waits, kDrv2StepUs);
-  const bool done = voteLocked(r);
+  const bool done = voteLocked(r, enable);
   drv2Release();
   return done;
 }
@@ -757,7 +763,7 @@ class PianoKeyboard : public IOService {
   uint8_t fWire[kDataWire];
   // serving state (the thread's own)
   bool fAttached = false, fTouchSeen = false, fEdgeSeen = false, fReadAgain = false, fCaps = false, fStatusLevel = false;
-  uint64_t fStartMs = 0, fLastReadMs = 0, fKeepaliveMs = 0;
+  uint64_t fStartMs = 0, fLastReadMs = 0, fKeepaliveMs = 0, fLastInputMs = 0;
   uint32_t fReads = 0, fFrames = 0, fEmpty = 0, fReadErrors = 0, fBadFrames = 0, fEdges = 0, fCommands = 0, fCommandErrors = 0;
   uint32_t fKeys = 0, fConsumer = 0, fTouch = 0, fMouse = 0, fVendor = 0, fAccel = 0, fAuth = 0, fAttaches = 0, fSent = 0, fSendErrors = 0;
   uint32_t fConsecutiveErrors = 0, fRawLogged = 0, fEmptyLogged = 0, fLevelReads = 0, fIrqHigh = 0, fPolls = 0;
@@ -794,11 +800,26 @@ class PianoKeyboard : public IOService {
   uint64_t fPolicyLookupMs = 0, fDisplayLookupMs = 0, fDisplayReadMs = 0;
   // system sleep: the serving thread parks between kOff and kOn
   IOLock *fSleepLock = nullptr;
+  IOSimpleLock *fAuthLock = nullptr;
+  pianokeyboard::MiAuth fMiAuth;
+  pianokeyboard::AuthRefresh fAuthRefresh;
+  bool fAuthPending = false;
+  uint32_t fAuthPendingGen = 0;
+  int fAuthPendingStatus = 0;
+  uint8_t fAuthPendingToken[16]{};
+  bool fAuthChalPending = false;
+  uint32_t fAuthChalGen = 0;
+  int fAuthChalStatus = 0;
+  uint8_t fAuthChalBytes[16]{};
   volatile bool fServing = false;
   bool fSleepWanted = false, fParked = false;
   uint32_t fSleeps = 0, fStatusCfg = 0;
 
   static void threadMain(void *self, wait_result_t);
+  static void authChallengeCallback(void *ctx, uint32_t gen, int status, const uint8_t hostChallenge[16]);
+  static void authTokenCallback(void *ctx, uint32_t gen, int status, const uint8_t token[16]);
+  void clearAuthPending();
+  void drainAuthMailbox(uint64_t now);
   static bool eventServicePublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
   static void ledRequest(void *self, uint8_t leds);
   bool step(int32_t n, const char *what);
@@ -891,7 +912,7 @@ bool PianoKeyboard::start(IOService *provider)
   pc.tapTravel = gArgs.tapTravel;
   if (gArgs.tapVeto) pc.tapVeto = screenVeto;
   fPointer.configure(pc);
-  fMtEncoder.configure((gArgs.invert & 1) != 0, (gArgs.invert & 2) != 0, gArgs.mt2Scale);
+  fMtEncoder.configure((gArgs.invert & 1) != 0, (gArgs.invert & 2) != 0, gArgs.mt2Scale, gArgs.resting != 0);
   fMtPacer.configure(gArgs.intervalUs);
   fHalfBit.configure(gArgs.halfUs, pianokeyboard::mt2::kHalfBitFallbackUs);
   setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);
@@ -932,9 +953,13 @@ bool PianoKeyboard::start(IOService *provider)
        gArgs.lidDrop, gArgs.lidDrop ? "key and touchpad input dropped while the cover is closed" : "input kept with the cover closed",
        gArgs.lid, gArgs.lid ? "this driver tells IOPMrootDomain the clamshell" : "the clamshell is PianoPolicy's (piano-policy-lid=1)");
   if (gArgs.hallSim) registerHallSim();
+  fAuthRefresh.baseOffMs = gArgs.cycleOffMs;
+  setProperty("piano-keyboard-auth-cycles", 0ull, 32);
+  if (gArgs.auth) piano_devauth_start();
   fSleepLock = IOLockAlloc();
+  fAuthLock = IOSimpleLockAlloc();
   thread_t thread = nullptr;
-  if (!fSleepLock || kernel_thread_start(threadMain, this, &thread) != KERN_SUCCESS) {
+  if (!fSleepLock || !fAuthLock || kernel_thread_start(threadMain, this, &thread) != KERN_SUCCESS) {
     stage(-1, "kernel_thread_start");
     return true;   // stays attached and does nothing more
   }
@@ -1214,12 +1239,14 @@ bool PianoKeyboard::setupRails()
     stage(-3, "rails: no cmd-db address or RSC (see the survey)");
     return false;
   }
+  // Cold-pulse ldob14 (3.3 V pogo/MCU DVDD) off while reset/sleep are low so warm reboots always clear any cover lock.
+  if (vote(gRails[1], false)) IOSleep(250);
   for (const Rail &r : gRails)
-    if (!vote(r)) {
+    if (!vote(r, true)) {
       stage(-3, "rails: a vote did not complete");
       return false;
     }
-  IOSleep(5);
+  IOSleep(20);
   note("rails: up; bus SDA %u SCL %u, irq %u, status %u", level(kSda), level(kScl), level(kIrq), level(kStatus));
   return true;
 }
@@ -1484,10 +1511,11 @@ void PianoKeyboard::publishMt2Telemetry()
     setProperty("piano-keyboard-mt-gets", uint64_t(__atomic_load_n(&hid->fFeatureGets, __ATOMIC_RELAXED)), 32);
     setProperty("piano-keyboard-mt-sets", uint64_t(__atomic_load_n(&hid->fFeatureSets, __ATOMIC_RELAXED)), 32);
     setProperty("piano-keyboard-mt-fails", uint64_t(__atomic_load_n(&hid->fFeatureFailures, __ATOMIC_RELAXED)), 32);
-    setProperty("piano-keyboard-mt-dups", 0ull, 32);
+    setProperty("piano-keyboard-mt-dups", uint64_t(st.duplicateIds), 32);
     setProperty("piano-keyboard-mt-bumped", uint64_t(st.timestampBumps), 32);
     setProperty("piano-keyboard-mt-coalesced", 0ull, 32);
     setProperty("piano-keyboard-mt-jumps", uint64_t(st.jumps), 32);
+    setProperty("piano-keyboard-mt-resting", uint64_t(st.restingSuppressed), 32);
     setProperty("piano-keyboard-mt-ticks", uint64_t(st.tickFrames), 32);
     setProperty("piano-keyboard-mt-oor", uint64_t(st.oorDropped), 32);
     setProperty("piano-keyboard-mt-last-ts", uint64_t(fMtEncoder.lastTs21()), 64);
@@ -1554,7 +1582,7 @@ bool PianoKeyboard::deliverMt2Report(const uint8_t *bytes, uint32_t length, uint
     gGpuBoost.note();
     const uint64_t now = nowMs();
     if (fMtSent <= 5 || fMtContactFrames <= 5 || now >= fMtTelemetryNextMs) {
-      fMtTelemetryNextMs = now + 500;
+      fMtTelemetryNextMs = now + 5000;
       publishMt2Telemetry();
     }
     return true;
@@ -1605,7 +1633,7 @@ void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, u
       const uint32_t phys = frames[i].buttons & 3u;
       if (phys && !fClickpad.pressed()) ++fClickpadRawPresses;
       const bool enabled = __atomic_load_n(&gClickpadMode, __ATOMIC_ACQUIRE) != 0u;
-      const uint32_t confident = pianokeyboard::clickpad::countConfidentFingers(frames[i], gArgs.resting != 0u);
+      const uint32_t confident = pianokeyboard::clickpad::countConfidentFingers(frames[i], fMtEncoder);
       const uint32_t prevPtr = fClickpad.stats().pointerDispatches;
       bool companionFailed = false;
       const uint32_t mtMask = fClickpad.frame(phys, confident, enabled, [this, &companionFailed](uint32_t mask) {
@@ -1731,30 +1759,196 @@ bool PianoKeyboard::sendCommand(uint8_t cmd, uint8_t value, const char *what)
   return r == I2c::ok;
 }
 
-// piano-keyboard-auth=1: the Linux driver's answers (Wn8030Piano.h authReply). The cover's UID and challenge are never logged.
+void PianoKeyboard::authChallengeCallback(void *ctx, uint32_t gen, int status, const uint8_t hostChallenge[16])
+{
+  PianoKeyboard *k = static_cast<PianoKeyboard *>(ctx);
+  if (!k || !k->fAuthLock) return;
+  IOSimpleLockLock(k->fAuthLock);
+  k->fAuthChalGen = gen;
+  k->fAuthChalStatus = status;
+  if (status == 0 && hostChallenge) memcpy(k->fAuthChalBytes, hostChallenge, 16);
+  else memset(k->fAuthChalBytes, 0, 16);
+  k->fAuthChalPending = true;
+  IOSimpleLockUnlock(k->fAuthLock);
+  k->kickServe();
+}
+
+void PianoKeyboard::authTokenCallback(void *ctx, uint32_t gen, int status, const uint8_t token[16])
+{
+  PianoKeyboard *k = static_cast<PianoKeyboard *>(ctx);
+  if (!k || !k->fAuthLock) return;
+  IOSimpleLockLock(k->fAuthLock);
+  k->fAuthPendingGen = gen;
+  k->fAuthPendingStatus = status;
+  if (status == 0 && token) memcpy(k->fAuthPendingToken, token, 16);
+  else memset(k->fAuthPendingToken, 0, 16);
+  k->fAuthPending = true;
+  IOSimpleLockUnlock(k->fAuthLock);
+  k->kickServe();
+}
+
+void PianoKeyboard::clearAuthPending()
+{
+  if (!fAuthLock) return;
+  IOSimpleLockLock(fAuthLock);
+  fAuthPending = false;
+  fAuthPendingGen = 0;
+  fAuthPendingStatus = 0;
+  memset(fAuthPendingToken, 0, sizeof fAuthPendingToken);
+  fAuthChalPending = false;
+  fAuthChalGen = 0;
+  fAuthChalStatus = 0;
+  memset(fAuthChalBytes, 0, sizeof fAuthChalBytes);
+  IOSimpleLockUnlock(fAuthLock);
+}
+
+void PianoKeyboard::drainAuthMailbox(uint64_t now)
+{
+  if (!fAuthLock) return;
+  bool haveChal = false, have = false;
+  uint32_t chalGen = 0, gen = 0;
+  int chalStatus = 0, status = 0;
+  uint8_t chalBytes[16]{}, tok[16]{};
+  IOSimpleLockLock(fAuthLock);
+  if (fAuthChalPending) {
+    haveChal = true;
+    chalGen = fAuthChalGen;
+    chalStatus = fAuthChalStatus;
+    memcpy(chalBytes, fAuthChalBytes, 16);
+    memset(fAuthChalBytes, 0, sizeof fAuthChalBytes);
+    fAuthChalPending = false;
+  }
+  if (fAuthPending) {
+    have = true;
+    gen = fAuthPendingGen;
+    status = fAuthPendingStatus;
+    memcpy(tok, fAuthPendingToken, 16);
+    memset(fAuthPendingToken, 0, sizeof fAuthPendingToken);
+    fAuthPending = false;
+  }
+  IOSimpleLockUnlock(fAuthLock);
+
+  if (haveChal) {
+    uint8_t wire[kCommandWire];
+    const bool offlineFallback = piano_devauth_offline_ready();
+    const MiAuthAction act = fMiAuth.onChallenge(chalGen, chalStatus, chalBytes, wire, now, offlineFallback);
+    memset(chalBytes, 0, sizeof chalBytes);
+    if (act == MiAuthAction::sendS3t1) {
+      if (!fAttached || !fCover.running()) {
+        fMiAuth.reset();
+        memset(wire, 0, sizeof wire);
+      } else {
+        const I2c rc = fBus.write(kAddress, wire, kCommandWire);
+        memset(wire, 0, sizeof wire);
+        ++fCommands;
+        if (rc != I2c::ok) ++fCommandErrors;
+        setProperty("piano-keyboard-auth-state", fMiAuth.onlineMode ? "online-s3t1" : "offline-s3t1");
+        published("piano-keyboard-auth-state");
+        note("auth: sent auth s3t1 (%s, gen=%u): %s",
+             fMiAuth.onlineMode ? "online V2 key meta 40 00 00 02" : "offline fallback 00 00 00 02",
+             chalGen, i2cName(rc));
+      }
+    } else if (chalStatus != 0) {
+      setProperty("piano-keyboard-auth-state", "failed");
+      published("piano-keyboard-auth-state");
+      note("auth: QTEE devauth prepare-online failed (gen=%u, status=%d, fails=%u, emptyConsec=%u)",
+           chalGen, chalStatus, fMiAuth.failed, fMiAuth.consecutiveEmpty);
+    }
+  }
+  if (!have) return;
+
+  const bool wasOnline = fMiAuth.onlineMode;
+  const MiAuthAction act = fMiAuth.onToken(gen, status, tok, now);
+  memset(tok, 0, sizeof tok);
+  if (act == MiAuthAction::sendToken) {
+    if (!fAttached || !fCover.running()) {
+      fMiAuth.reset();
+      return;
+    }
+    uint8_t wire[kCommandWire];
+    fMiAuth.sentToken(wire, now);
+    const I2c rc = fBus.write(kAddress, wire, kCommandWire);
+    memset(wire, 0, sizeof wire);
+    IODelay(2000);
+    ++fCommands;
+    if (rc != I2c::ok) ++fCommandErrors;
+    setProperty("piano-keyboard-auth-state", rc == I2c::ok ? "done" : "failed");
+    published("piano-keyboard-auth-state");
+    note("auth: sent 0x33 s5t1 %s token: %s (gen=%u, done=%u)",
+         wasOnline ? "online-v2" : "offline", i2cName(rc), gen, fMiAuth.completed);
+  } else if (status != 0) {
+    setProperty("piano-keyboard-auth-state", "failed");
+    published("piano-keyboard-auth-state");
+    note("auth: QTEE devauth token failed (gen=%u, status=%d, fails=%u, emptyConsec=%u)",
+         gen, status, fMiAuth.failed, fMiAuth.consecutiveEmpty);
+  }
+}
+
+// piano-keyboard-auth=1: complete Nanosic WN8030 MiAuth (Online V2: 0x31 -> 0x2000/0x2007/0x2008 -> 0x32 -> 0x200a/0x2010 -> 0x33 s5t1).
 void PianoKeyboard::authAnswer(const Report &r)
 {
   uint8_t wire[kCommandWire];
-  const AuthStep a = authReply(r, wire);
-  const char *what = nullptr;
-  switch (a) {
-  case AuthStep::init: what = "auth init (MIAUTH)"; break;
-  case AuthStep::s3t1:
-    note("auth: the cover's init reply carries its 16-byte UID (not logged)");
-    what = "auth s3t1 (offline: key meta 00 00 00 02, fixed host challenge)";
-    break;
-  case AuthStep::challenge:
-    note("auth: the cover's challenge (16 bytes, not logged); the token (s5t1) needs the Linux helper's secret: not sent, "
-         "the exchange ends here");
+  const uint64_t now = nowMs();
+  const bool ready = piano_devauth_ready();
+  const bool onlineReady = piano_devauth_online_ready();
+  const bool offlineReady = piano_devauth_offline_ready();
+  const MiAuthAction act = fMiAuth.onReport(r, wire, now, ready, onlineReady, offlineReady);
+  if (act == MiAuthAction::nothing) {
+    const AuthStep s = authReply(r, wire);
+    if (s == AuthStep::tooShort) note("auth: kind %#04x in a %u-byte report: too short to answer", r.bytes[4], r.length);
+    else if (s == AuthStep::init) {
+      if (fMiAuth.verified)
+        note("auth: extra 0x24 request while verified (ignored, tag=%#x)", fMiAuth.lastReqTag);
+      else if (fMiAuth.consecutiveEmpty >= 2u)
+        note("auth: 0x24 request strike=%u tag=%#x (devauth unprovisioned; waiting for cycle)", fMiAuth.unverifiedRequests, fMiAuth.lastReqTag);
+      else if (!ready)
+        note("auth: cover asked before QTEE devauth ready (deferred, strike=%u)", fMiAuth.unverifiedRequests);
+      else if (!onlineReady && !offlineReady)
+        note("auth: cover asked with neither Online V2 nor Offline key ready (deferred, strike=%u)", fMiAuth.unverifiedRequests);
+    } else if (s == AuthStep::s3t1) {
+      note("auth: cover 0x31 unusable or unprovisioned (onlineReady=%u offlineReady=%u fails=%u)",
+           unsigned(onlineReady), unsigned(offlineReady), fMiAuth.failed);
+      setProperty("piano-keyboard-auth-state", "failed");
+      published("piano-keyboard-auth-state");
+    }
     return;
-  case AuthStep::tooShort: note("auth: kind %#04x in a %u-byte report: too short to answer", r.bytes[4], r.length); return;
-  case AuthStep::none: return;
   }
-  char line[60];
-  const I2c rc = fBus.write(kAddress, wire, kCommandWire);
-  ++fCommands;
-  if (rc != I2c::ok) ++fCommandErrors;
-  note("auth: sent %s: %s (%s)", what, i2cName(rc), hex(wire + 1, 12, line, sizeof line));
+  if (act == MiAuthAction::sendInit || act == MiAuthAction::sendS3t1) {
+    const char *what = act == MiAuthAction::sendInit ? "auth init (MIAUTH)" : "auth s3t1 (offline: key meta 00 00 00 02, host challenge)";
+    char line[60];
+    const I2c rc = fBus.write(kAddress, wire, kCommandWire);
+    ++fCommands;
+    if (rc != I2c::ok) ++fCommandErrors;
+    note("auth: sent %s: %s (%s)", what, i2cName(rc), hex(wire + 1, 12, line, sizeof line));
+    if (act == MiAuthAction::sendInit) setProperty("piano-keyboard-auth-state", "pending");
+    return;
+  }
+  if (act == MiAuthAction::askChallenge) {
+    note("auth: cover 0x31 received (keyMeta1=%02x%02x%02x%02x keyMeta2=%02x%02x%02x%02x); requesting Online V2 host challenge (gen=%u)",
+         fMiAuth.keyMeta1[0], fMiAuth.keyMeta1[1], fMiAuth.keyMeta1[2], fMiAuth.keyMeta1[3],
+         fMiAuth.keyMeta2[0], fMiAuth.keyMeta2[1], fMiAuth.keyMeta2[2], fMiAuth.keyMeta2[3],
+         fMiAuth.gen);
+    setProperty("piano-keyboard-auth-state", "online-chal");
+    if (!piano_devauth_submit_prepare_online(fMiAuth.gen, fMiAuth.uid, authChallengeCallback, this)) {
+      fMiAuth.onChallenge(fMiAuth.gen, -ENXIO, nullptr, wire, now, false);
+      setProperty("piano-keyboard-auth-state", "failed");
+      note("auth: piano_devauth_submit_prepare_online refused (not ready)");
+    }
+    return;
+  }
+  if (act == MiAuthAction::askToken) {
+    const bool submitted = fMiAuth.onlineMode
+      ? piano_devauth_submit_online(fMiAuth.gen, fMiAuth.uid, fMiAuth.hostChallenge,
+                                    fMiAuth.kbdToken, fMiAuth.challenge, authTokenCallback, this)
+      : piano_devauth_submit(fMiAuth.gen, fMiAuth.uid, fMiAuth.challenge, authTokenCallback, this);
+    note("auth: cover challenge received; requesting %s token from QTEE devauth (gen=%u)",
+         fMiAuth.onlineMode ? "Online V2 0x200a+0x2010" : "0x2020", fMiAuth.gen);
+    if (!submitted) {
+      fMiAuth.onToken(fMiAuth.gen, -ENXIO, nullptr, now);
+      setProperty("piano-keyboard-auth-state", "failed");
+      note("auth: QTEE devauth token submit refused (not ready)");
+    }
+  }
 }
 
 // A change of a property other drivers watch: the counter, and a property-change message to the service's interested clients.
@@ -1781,11 +1975,19 @@ void PianoKeyboard::coverAttached(bool on, const char *why)
   setProperty("piano-keyboard-attached", uint64_t(on ? 1 : 0), 32);
   published("piano-keyboard-attached");
   if (!on) {
+    fAuthRefresh.abort();
     resetClickpad("cover detached");
     fBacklight.detach();
+    fMiAuth.resetForDetach();
+    clearAuthPending();
+    if (gArgs.auth) setProperty("piano-keyboard-auth-state", "detached");
     return;
   }
   ++fAttaches;
+  if (fAttaches == 1) {
+    sendCommand(kCmdKeyboardPower, 0, "keyboard power cold-clear");
+    IOSleep(350);
+  }
   Command list[5];
   const int light = fBacklight.attach(nowMs());
   const unsigned n = attachCommands(fCaps, gArgs.touchpad, light < 0 ? 101u : uint32_t(light), list);
@@ -1824,6 +2026,11 @@ bool PianoKeyboard::readFrame()
   }
   fConsecutiveErrors = 0;
   fI2cRecovery.onHealthy(now);
+  if (fHalfBit.onHealthy()) {
+    fBus.setHalfUs(fHalfBit.currentUs());
+    setProperty("piano-keyboard-halfbit", uint64_t(fHalfBit.currentUs()), 32);
+    note("i2c: adaptive half-bit recovered -> %u us", fHalfBit.currentUs());
+  }
   fQuiesceLogged = false;
   Report reports[24];
   unsigned count = 0;
@@ -1897,6 +2104,7 @@ void PianoKeyboard::processTouchpadMt2(const Report &r, uint64_t frameUs, pianok
   fTouchSeen = true;
   if (show && (fTouch <= 120 || fTouch % 25 == 0)) note("touch %u: %s", fTouch, hex(r.bytes, r.length, line, sizeof line));
   const uint64_t now = nowMs();
+  fLastInputMs = now;
   backlight(fBacklight.input(now), "backlight (a touch after idle)");
   syncMt2Mode();
   const uint32_t rawLen = r.length <= kTouchpadBytes ? r.length : kTouchpadBytes;
@@ -1924,10 +2132,6 @@ void PianoKeyboard::processTouchpadMt2(const Report &r, uint64_t frameUs, pianok
     snprintf(fMtLastXy, sizeof fMtLastXy, "n=%u btn=%u id=%u x=%d y=%d",
              frame.count, frame.buttons, c0.id, c0.x, c0.y);
   }
-  if (fTouch <= 5 || fMtContactFrames <= 5 || now >= fMtTelemetryNextMs) {
-    fMtTelemetryNextMs = now + 500;
-    publishMt2Telemetry();
-  }
   if (batch && batchCount < cap) batch[batchCount++] = frame;
 }
 
@@ -1941,6 +2145,7 @@ void PianoKeyboard::dispatch(const Report &r)
     if (!fGate.pass()) return;   // the cover closed (piano-keyboard-lid-drop=1)
     uint8_t out[kKeyboardBytes];
     const uint64_t now = nowMs();
+    fLastInputMs = now;
     const bool rollover = fKeyFilter.filter(r.bytes, out);
     if (!rollover) {
       if (Keys::newKey(fLastKeys, r.bytes)) fPointer.keyTyped(now);   // the typing guard
@@ -1960,8 +2165,10 @@ void PianoKeyboard::dispatch(const Report &r)
   case kIdConsumer: {
     ++fConsumer;
     if (!fGate.pass()) return;
+    const uint64_t now = nowMs();
+    fLastInputMs = now;
     const IOReturn rc = send(Kind::keyboard, r.bytes, kConsumerBytes);
-    backlight(fBacklight.consumer(le16(r.bytes + 1), nowMs()), "backlight (keyboard-brightness key)");
+    backlight(fBacklight.consumer(le16(r.bytes + 1), now), "backlight (keyboard-brightness key)");
     if (pianobacklight::keysEnabled()) pianobacklight::step(fBrightness.consumer(le16(r.bytes + 1)), "the cover");
     if (show || fConsumer <= 20)
       note("consumer %u: %s (usage %#x)%s", fConsumer, hex(r.bytes, r.length, line, sizeof line), le16(r.bytes + 1),
@@ -1975,6 +2182,7 @@ void PianoKeyboard::dispatch(const Report &r)
     fTouchSeen = true;
     if (show && (fTouch <= 120 || fTouch % 25 == 0)) note("touch %u: %s", fTouch, hex(r.bytes, r.length, line, sizeof line));
     const uint64_t now = nowMs();
+    fLastInputMs = now;
     backlight(fBacklight.input(now), "backlight (a touch after idle)");
     uint8_t out[2][kPointerBytes];
     const unsigned n = fPointer.touch(r.bytes, now, out);
@@ -2009,6 +2217,7 @@ void PianoKeyboard::dispatch(const Report &r)
   case kIdMouse: {
     ++fMouse;
     if (!fGate.pass()) return;
+    fLastInputMs = nowMs();
     if (show && (fMouse <= 40 || fMouse % 50 == 0)) note("mouse %u: %s", fMouse, hex(r.bytes, r.length, line, sizeof line));
     if (gArgs.mt2 || !gArgs.mouse || fTouchSeen) return;
     uint8_t out[kPointerBytes];
@@ -2023,6 +2232,13 @@ void PianoKeyboard::dispatch(const Report &r)
   ++fVendor;
   if (v == Vendor::attach) {
     const bool connected = connectedBit(r.bytes[9]);
+    if (fAuthRefresh.onAttachReport(connected)) {
+      note("auth refresh cycle %u: MCU a2 connected=%u%s (%s)",
+           fAuthRefresh.cycles, connected ? 1u : 0u,
+           fAuthRefresh.phase == 0 ? " (cycle complete)" : " (in refresh window)",
+           hex(r.bytes, r.length < 16 ? r.length : 16, line, sizeof line));
+      return;
+    }
     note("attach message: MCU connected byte %#04x (connected bit %u; SW_TABLET_MODE %u; bit 1 %u)%s: %s", r.bytes[9], connected ? 1 : 0,
          tabletMode(r.bytes[9]) ? 1 : 0, (r.bytes[9] >> 1) & 1, fAttached == connected ? ", state unchanged" : "",
          hex(r.bytes, r.length < 16 ? r.length : 16, line, sizeof line));
@@ -2032,9 +2248,23 @@ void PianoKeyboard::dispatch(const Report &r)
   } else if (v == Vendor::authRequest || v == Vendor::authInit || v == Vendor::authChallenge) {
     // A request's bytes are logged; an init reply's or a challenge's only up to the payload (the UID / challenge is not).
     if (++fAuth <= 20 || gArgs.auth)
-      note("%s (%s): %s%s", vendorName(v), gArgs.auth ? "answered as Linux with its helper" : "unanswered: piano-keyboard-auth=0",
+      note("%s (%s): %s%s", vendorName(v), gArgs.auth ? "QTEE MiAuth active" : "unanswered: piano-keyboard-auth=0",
            hex(r.bytes, v == Vendor::authRequest ? 12 : 8, line, sizeof line), v == Vendor::authRequest ? "" : " ... (not logged)");
+    if (v == Vendor::authRequest) {
+      fAuthRefresh.noteAuthRequestTag(authRequestTag(r));
+      if (!gArgs.auth) fMiAuth.noteAuthRequest(r, nowMs());
+    }
     if (gArgs.auth) authAnswer(r);
+  } else if (v == Vendor::authResult) {
+    const int code = authResultCode(r);
+    const bool ok = fMiAuth.onAuthResult(code, nowMs());
+    if (gArgs.auth) {
+      setProperty("piano-keyboard-auth-state", ok ? "verified" : "rejected");
+      published("piano-keyboard-auth-state");
+    }
+    note("auth: cover %s 0x33 s5t1 token (0x22=%d, strikes=%u, raw=%s)",
+         ok ? "ACCEPTED" : (code == 0 ? "REJECTED" : "REPORTED"),
+         code, fMiAuth.unverifiedRequests, hex(r.bytes, r.length < 16 ? r.length : 16, line, sizeof line));
   } else if (v == Vendor::ack) {
     if (++fAcks <= 12 || fAcks % 100 == 0) note("command ack %u: command %#04x status %u", fAcks, r.bytes[6], r.bytes[7]);
   } else if (v == Vendor::state) {
@@ -2154,6 +2384,43 @@ void PianoKeyboard::serve()
       if (gotReport) fPoll.activity(now);   // reports came
     }
     if (fCover.running()) tickMt2();
+    const uint64_t loopNow = nowMs();
+    if (gArgs.auth && fAttached && fCover.running() && fAuthRefresh.phase == 0) {
+      drainAuthMailbox(loopNow);
+      fMiAuth.tick(loopNow);
+    }
+    if (!fCover.running() || !fAttached) {
+      if (fAuthRefresh.phase != 0) {
+        fAuthRefresh.abort();
+        note("auth refresh cycle %u aborted (%s)", fAuthRefresh.cycles, !fAttached ? "detached" : "blanked");
+      }
+    } else if (fAuthRefresh.shouldPowerOn(loopNow)) {
+      fAuthRefresh.markPoweredOn(loopNow);
+      fMiAuth.resetAfterCycle();
+      clearAuthPending();
+      fBacklight.detach();
+      const int light = fBacklight.attach(loopNow);
+      Command list[5];
+      const unsigned n = attachCommands(fCaps, gArgs.touchpad, light < 0 ? 101u : uint32_t(light), list);
+      for (unsigned i = 0; i < n; ++i) sendCommand(list[i].cmd, list[i].value, list[i].what);
+      fKeepaliveMs = loopNow + 12000;
+      setProperty("piano-keyboard-auth-cycles", uint64_t(fAuthRefresh.cycles), 32);
+      published("piano-keyboard-auth-cycles");
+      note("auth refresh cycle %u: power ON (0x25=1), settling (%u ms)", fAuthRefresh.cycles, fAuthRefresh.settleMs);
+    } else if (fAuthRefresh.shouldFinishSettle(loopNow)) {
+      fAuthRefresh.finishSettle();
+      note("auth refresh cycle %u: settle window complete", fAuthRefresh.cycles);
+    } else if (fAuthRefresh.shouldStart(gArgs.authCycle != 0, fAttached, fCover.running(), fMiAuth, loopNow, fLastInputMs)) {
+      releaseAll();
+      fMiAuth.reset();
+      clearAuthPending();
+      fAuthRefresh.start(loopNow);
+      sendCommand(kCmdKeyboardPower, 0, "auth refresh cycle off");
+      setProperty("piano-keyboard-auth-cycles", uint64_t(fAuthRefresh.cycles), 32);
+      published("piano-keyboard-auth-cycles");
+      note("auth refresh cycle %u: power OFF (0x25=0 for %u ms, strikes=%u, gpio3 HIGH, HID kept)",
+           fAuthRefresh.cycles, fAuthRefresh.currentOffMs(), fMiAuth.unverifiedRequests);
+    }
     const bool status = level(kStatus);   // read only: the MCU's status / wake request line (no wake is armed)
     if (status != fStatusLevel) {
       fStatusLevel = status;
@@ -2183,7 +2450,7 @@ void PianoKeyboard::serve()
         if (fAttached && fCover.running()) sendCommand(kCmdIndicator, caps ? kLedCapsOn : kLedCapsOff, "caps lock LED");   // else at the unblank
       }
     }
-    if (fAttached && fCover.running() && now >= fKeepaliveMs) {
+    if (fAttached && fCover.running() && fAuthRefresh.phase == 0 && now >= fKeepaliveMs) {
       sendCommand(kCmdKeyboardPower, 1, "keyboard power (every 12 s)");
       fKeepaliveMs = now + 12000;
     }
@@ -2214,6 +2481,12 @@ void PianoKeyboard::serve()
         waitMs = 50u;
       }
     }
+    if (gArgs.auth && fAttached && fCover.running() &&
+        (fMiAuth.stage == MiAuthStage::waitingChallenge || fMiAuth.stage == MiAuthStage::waitingToken) &&
+        waitMs > 10u) {
+      waitMs = 10u;
+    }
+    waitMs = fAuthRefresh.clampWaitMs(nowMs(), waitMs);
     edge = waitForEdge(fHallDebounce.waitMs(nowMs(), waitMs));
   }
 }
@@ -2296,6 +2569,10 @@ void PianoKeyboard::applyCover(CoverPower::Step step, const char *why)
 // Ubuntu's panel blank (the stock offsets): keyboard power 0x25 = 0, then the sleep line (gpio3, active low) asserted.
 void PianoKeyboard::blank(const char *why)
 {
+  fAuthRefresh.abort();
+  // Powering the cover off resets MCU MiAuth state; clear verified so unblank re-authenticates.
+  fMiAuth.resetForDetach();
+  clearAuthPending();
   const bool sent = sendCommand(kCmdKeyboardPower, 0, "keyboard power off (blank)");
   drive(kSleep, false);
   note("blank %u (%s): keyboard power 0x25 = 0 %s, sleep line asserted; no keep-alive and no frame read until the unblank",

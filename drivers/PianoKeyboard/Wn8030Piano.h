@@ -151,11 +151,24 @@ inline void authInit(uint8_t out[kCommandWire])
   static const uint8_t miauth[6] = {'M', 'I', 'A', 'U', 'T', 'H'};
   message(out, kChannelAuth, kAuthInit, miauth, sizeof miauth);
 }
+inline constexpr uint8_t kKeyMetaOnlineV2[4] = {0x40, 0x00, 0x00, 0x02};
+inline constexpr uint8_t kKeyMetaOfflineV2[4] = {0x00, 0x00, 0x00, 0x02};
+inline void authS3t1With(uint8_t out[kCommandWire], const uint8_t keyMeta[4], const uint8_t hostChallenge[16])
+{
+  uint8_t payload[20];
+  for (unsigned i = 0; i < 4; ++i) payload[i] = keyMeta[i];
+  for (unsigned i = 0; i < 16; ++i) payload[4 + i] = hostChallenge[i];
+  message(out, kChannelAuth, kAuthS3t1, payload, sizeof payload);
+}
 inline void authS3t1(uint8_t out[kCommandWire])
 {
-  static const uint8_t payload[20] = {0x00, 0x00, 0x00, 0x02, 0x80, 0x3d, 0x84, 0x36, 0x29, 0x82, 0xde, 0x6a,
-                                      0x0e, 0x68, 0x1d, 0x3d, 0x6b, 0x32, 0xa5, 0xa6};
-  message(out, kChannelAuth, kAuthS3t1, payload, sizeof payload);
+  static const uint8_t offlineChallenge[16] = {0x80, 0x3d, 0x84, 0x36, 0x29, 0x82, 0xde, 0x6a,
+                                               0x0e, 0x68, 0x1d, 0x3d, 0x6b, 0x32, 0xa5, 0xa6};
+  authS3t1With(out, kKeyMetaOfflineV2, offlineChallenge);
+}
+inline void authS5t1(uint8_t out[kCommandWire], const uint8_t token[16])
+{
+  message(out, kChannelAuth, kAuthS5t1, token, 16);
 }
 
 // The control commands sent when the cover attaches, in order: keyboard power (as every 12 s after), the Caps Lock LED as macOS
@@ -234,7 +247,7 @@ inline Frame unpackFrame(const uint8_t frame[kFrameBytes], Report *out, unsigned
   return *count ? Frame::reports : Frame::empty;
 }
 
-enum class Vendor : uint8_t { none, attach, accel, authRequest, authInit, authChallenge, ack, state, other };
+enum class Vendor : uint8_t { none, attach, accel, authRequest, authInit, authChallenge, authResult, ack, state, other };
 inline const char *vendorName(Vendor v)
 {
   switch (v) {
@@ -244,6 +257,7 @@ inline const char *vendorName(Vendor v)
   case Vendor::authRequest: return "auth request";
   case Vendor::authInit: return "auth init";
   case Vendor::authChallenge: return "auth challenge";
+  case Vendor::authResult: return "auth result";
   case Vendor::ack: return "command ack";
   case Vendor::state: return "command state";
   case Vendor::other: return "other";
@@ -270,10 +284,23 @@ inline Vendor vendorKind(const Report &r, int *attached)
   case 0x24: return Vendor::authRequest;
   case 0x31: return Vendor::authInit;
   case 0x32: return Vendor::authChallenge;
+  case 0x22: return Vendor::authResult;
   case 0xf0: return Vendor::ack;
   case kCmdTouchpad: case kCmdBacklight: case kCmdKeyboardPower: case kCmdIndicator: return Vendor::state;
   default: return Vendor::other;
   }
+}
+inline int authResultCode(const Report &r)
+{
+  int attached = -1;
+  if (vendorKind(r, &attached) != Vendor::authResult || r.length < 8 || r.bytes[5] < 1) return -1;
+  return int(r.bytes[6]);
+}
+inline int authRequestTag(const Report &r)
+{
+  int attached = -1;
+  if (vendorKind(r, &attached) != Vendor::authRequest || r.length < 8 || r.bytes[5] < 1) return -1;
+  return int(r.bytes[6]);
 }
 // Whether a vendor message carries authentication material (the cover's UID, a challenge): never logged in full.
 inline bool authPayload(const Report &r)
@@ -300,6 +327,309 @@ inline AuthStep authReply(const Report &r, uint8_t wire[kCommandWire])
   default: return AuthStep::none;
   }
 }
+
+enum class MiAuthStage : uint8_t { idle, sentInit, waitingChallenge, sentS3t1, waitingToken, done };
+enum class MiAuthAction : uint8_t { nothing, sendInit, askChallenge, sendS3t1, askToken, sendToken };
+
+struct MiAuth {
+  static constexpr uint32_t kTimeoutMs = 5000u;
+  static constexpr uint32_t kStrikeCooldownMs = 5000u;
+  uint32_t gen = 0;
+  MiAuthStage stage = MiAuthStage::idle;
+  uint64_t sinceMs = 0;
+  uint8_t uid[16]{};
+  uint8_t keyMeta1[4]{};
+  uint8_t keyMeta2[4]{};
+  uint8_t hostChallenge[16]{};
+  uint8_t kbdToken[16]{};
+  uint8_t challenge[16]{};
+  uint8_t token[16]{};
+  uint32_t requests = 0, unanswered = 0, rounds = 0, completed = 0, timeouts = 0, stale = 0, failed = 0, coalesced = 0;
+  bool verified = false, haveReqMs = false, onlineMode = false;
+  uint32_t accepted = 0, rejected = 0, unverifiedRequests = 0, consecutiveEmpty = 0;
+  uint64_t lastCountedReqMs = 0;
+  int lastReqTag = -1;
+
+  static bool isKeyMetaOnlineV2(const uint8_t km[4])
+  {
+    return km[0] == kKeyMetaOnlineV2[0] && km[1] == kKeyMetaOnlineV2[1] && km[2] == kKeyMetaOnlineV2[2] &&
+           km[3] == kKeyMetaOnlineV2[3];
+  }
+
+  bool supportsOnlineV2() const { return isKeyMetaOnlineV2(keyMeta1) || isKeyMetaOnlineV2(keyMeta2); }
+
+  void wipeMaterial()
+  {
+    for (unsigned i = 0; i < 16; ++i) uid[i] = hostChallenge[i] = kbdToken[i] = challenge[i] = token[i] = 0;
+    for (unsigned i = 0; i < 4; ++i) keyMeta1[i] = keyMeta2[i] = 0;
+  }
+
+  bool inFlight() const
+  {
+    return stage == MiAuthStage::sentInit || stage == MiAuthStage::waitingChallenge || stage == MiAuthStage::sentS3t1 ||
+           stage == MiAuthStage::waitingToken;
+  }
+
+  void noteAuthRequest(const Report &r, uint64_t nowMs)
+  {
+    lastReqTag = authRequestTag(r);
+    if (!verified && (!haveReqMs || nowMs - lastCountedReqMs >= kStrikeCooldownMs)) {
+      haveReqMs = true;
+      lastCountedReqMs = nowMs;
+      ++unverifiedRequests;
+    }
+  }
+
+  bool onAuthResult(int code, uint64_t nowMs)
+  {
+    if (code == 1) {
+      verified = true;
+      unverifiedRequests = 0;
+      haveReqMs = false;
+      lastCountedReqMs = 0;
+      consecutiveEmpty = 0;
+      ++accepted;
+      stage = MiAuthStage::done;
+      sinceMs = nowMs;
+      return true;
+    }
+    if (code == 0) {
+      verified = false;
+      consecutiveEmpty = 2u;
+      if (unverifiedRequests < 6u) unverifiedRequests = 6u;
+      ++rejected;
+      stage = MiAuthStage::idle;
+      sinceMs = nowMs;
+    }
+    return false;
+  }
+
+  MiAuthAction onReport(const Report &r, uint8_t wire[kCommandWire], uint64_t nowMs, bool ready,
+                        bool onlineReady = false, bool offlineReady = true)
+  {
+    switch (authReply(r, wire)) {
+    case AuthStep::init:
+      ++requests;
+      noteAuthRequest(r, nowMs);
+      if (verified || consecutiveEmpty >= 2u || !ready || (!onlineReady && !offlineReady)) {
+        if (!verified && consecutiveEmpty < 2u && (!ready || (!onlineReady && !offlineReady))) ++unanswered;
+        return MiAuthAction::nothing;
+      }
+      if (inFlight() && nowMs - sinceMs < kTimeoutMs) {
+        ++coalesced;
+        return MiAuthAction::nothing;
+      }
+      ++gen;
+      onlineMode = false;
+      stage = MiAuthStage::sentInit;
+      sinceMs = nowMs;
+      ++rounds;
+      return MiAuthAction::sendInit;
+    case AuthStep::s3t1:
+      if (stage != MiAuthStage::sentInit || r.length < 24) return MiAuthAction::nothing;
+      for (unsigned i = 0; i < 16; ++i) uid[i] = r.bytes[8 + i];
+      if (r.length >= 32) {
+        for (unsigned i = 0; i < 4; ++i) {
+          keyMeta1[i] = r.bytes[24 + i];
+          keyMeta2[i] = r.bytes[28 + i];
+        }
+      } else {
+        for (unsigned i = 0; i < 4; ++i) keyMeta1[i] = keyMeta2[i] = 0;
+      }
+      if (supportsOnlineV2() && onlineReady) {
+        onlineMode = true;
+        stage = MiAuthStage::waitingChallenge;
+        sinceMs = nowMs;
+        return MiAuthAction::askChallenge;
+      }
+      if (offlineReady) {
+        onlineMode = false;
+        authS3t1(wire);
+        stage = MiAuthStage::sentS3t1;
+        sinceMs = nowMs;
+        return MiAuthAction::sendS3t1;
+      }
+      ++failed;
+      ++consecutiveEmpty;
+      onlineMode = false;
+      stage = MiAuthStage::idle;
+      sinceMs = nowMs;
+      wipeMaterial();
+      return MiAuthAction::nothing;
+    case AuthStep::challenge:
+      if (stage != MiAuthStage::sentS3t1 || r.length < 38) return MiAuthAction::nothing;
+      for (unsigned i = 0; i < 16; ++i) {
+        kbdToken[i] = r.bytes[6 + i];
+        challenge[i] = r.bytes[22 + i];
+      }
+      stage = MiAuthStage::waitingToken;
+      sinceMs = nowMs;
+      return MiAuthAction::askToken;
+    default:
+      return MiAuthAction::nothing;
+    }
+  }
+
+  MiAuthAction onChallenge(uint32_t chalGen, int status, const uint8_t hostChal[16], uint8_t wire[kCommandWire],
+                           uint64_t nowMs, bool offlineFallback = false)
+  {
+    if (chalGen != gen || stage != MiAuthStage::waitingChallenge) { ++stale; return MiAuthAction::nothing; }
+    if (status == 0 && hostChal) {
+      for (unsigned i = 0; i < 16; ++i) hostChallenge[i] = hostChal[i];
+      authS3t1With(wire, kKeyMetaOnlineV2, hostChallenge);
+      onlineMode = true;
+      stage = MiAuthStage::sentS3t1;
+      sinceMs = nowMs;
+      return MiAuthAction::sendS3t1;
+    }
+    if (offlineFallback) {
+      authS3t1(wire);
+      onlineMode = false;
+      stage = MiAuthStage::sentS3t1;
+      sinceMs = nowMs;
+      return MiAuthAction::sendS3t1;
+    }
+    ++failed;
+    ++consecutiveEmpty;
+    onlineMode = false;
+    stage = MiAuthStage::idle;
+    sinceMs = nowMs;
+    wipeMaterial();
+    return MiAuthAction::nothing;
+  }
+
+  MiAuthAction onToken(uint32_t tokGen, int status, const uint8_t tok[16], uint64_t nowMs)
+  {
+    if (tokGen != gen || stage != MiAuthStage::waitingToken) { ++stale; return MiAuthAction::nothing; }
+    if (status != 0 || !tok) {
+      ++failed;
+      ++consecutiveEmpty;
+      onlineMode = false;
+      stage = MiAuthStage::idle;
+      sinceMs = nowMs;
+      wipeMaterial();
+      return MiAuthAction::nothing;
+    }
+    consecutiveEmpty = 0;
+    for (unsigned i = 0; i < 16; ++i) token[i] = tok[i];
+    return MiAuthAction::sendToken;
+  }
+
+  void sentToken(uint8_t wire[kCommandWire], uint64_t nowMs)
+  {
+    authS5t1(wire, token);
+    wipeMaterial();
+    onlineMode = false;
+    stage = MiAuthStage::done;
+    sinceMs = nowMs;
+    ++completed;
+  }
+
+  void reset()
+  {
+    ++gen;
+    stage = MiAuthStage::idle;
+    onlineMode = false;
+    wipeMaterial();
+  }
+
+  void resetAfterCycle()
+  {
+    reset();
+    unverifiedRequests = 0;
+    haveReqMs = false;
+    lastCountedReqMs = 0;
+  }
+
+  void resetForDetach()
+  {
+    resetAfterCycle();
+    verified = false;
+    consecutiveEmpty = 0;
+    lastReqTag = -1;
+  }
+
+  void tick(uint64_t nowMs)
+  {
+    if (stage == MiAuthStage::idle || stage == MiAuthStage::done || nowMs - sinceMs < kTimeoutMs) return;
+    stage = MiAuthStage::idle;
+    onlineMode = false;
+    ++gen;
+    ++timeouts;
+    wipeMaterial();
+  }
+};
+
+// Non-disruptive WN8030 cover power-refresh safeguard: when the cover firmware repeatedly requests MiAuth without receiving an
+// accepted token (e.g. an unprovisioned RPMB unit), cycling 0x25=0 -> 0x25=1 with gpio3 kept HIGH and the macOS HID devices
+// kept attached resets the cover's ~7-minute strike counter before hardware lock.
+struct AuthRefresh {
+  uint32_t softStrikes = 4u, hardStrikes = 6u, idleQuietMs = 1500u;
+  uint32_t baseOffMs = 500u, escalatedOffMs = 900u, settleMs = 450u;
+  uint8_t phase = 0;   // 0 = idle, 1 = power-off wait, 2 = power-on settle
+  uint64_t dueMs = 0;
+  uint32_t cycles = 0;
+  bool awaitingFirstReqAfterCycle = false;
+  bool escalated = false;
+
+  uint32_t currentOffMs() const { return escalated && escalatedOffMs > baseOffMs ? escalatedOffMs : baseOffMs; }
+
+  void noteAuthRequestTag(int tag)
+  {
+    if (!awaitingFirstReqAfterCycle || tag < 0) return;
+    awaitingFirstReqAfterCycle = false;
+    if (tag == 0x64) escalated = true;
+  }
+
+  bool shouldStart(bool enabled, bool attached, bool coverRunning, const MiAuth &auth, uint64_t nowMs, uint64_t lastInputMs) const
+  {
+    if (!enabled || !attached || !coverRunning || phase != 0 || auth.verified) return false;
+    if (auth.inFlight())
+      return false;
+    if (auth.unverifiedRequests < softStrikes) return false;
+    const bool quiet = (lastInputMs == 0 || nowMs - lastInputMs >= idleQuietMs);
+    return quiet || auth.unverifiedRequests >= hardStrikes;
+  }
+
+  void start(uint64_t nowMs)
+  {
+    phase = 1;
+    dueMs = nowMs + currentOffMs();
+    ++cycles;
+  }
+
+  bool shouldPowerOn(uint64_t nowMs) const { return phase == 1 && nowMs >= dueMs; }
+
+  void markPoweredOn(uint64_t nowMs)
+  {
+    phase = 2;
+    dueMs = nowMs + settleMs;
+    awaitingFirstReqAfterCycle = true;
+  }
+
+  bool onAttachReport(bool connected)
+  {
+    if (phase == 0) return false;
+    if (phase == 2 && connected) {
+      phase = 0;
+      dueMs = 0;
+    }
+    return true;
+  }
+
+  bool shouldFinishSettle(uint64_t nowMs) const { return phase == 2 && nowMs >= dueMs; }
+  void finishSettle() { phase = 0; dueMs = 0; }
+  void abort() { phase = 0; dueMs = 0; awaitingFirstReqAfterCycle = false; }
+
+  uint32_t clampWaitMs(uint64_t nowMs, uint32_t waitMs) const
+  {
+    if (phase == 0) return waitMs;
+    if (nowMs >= dueMs) return 1u;
+    const uint64_t rem = dueMs - nowMs;
+    uint32_t cap = rem < 20u ? uint32_t(rem) : 20u;
+    return cap < waitMs ? cap : waitMs;
+  }
+};
 
 // ---------------------------------------------------------------------------------------------------------- the keyboard report
 // What goes to macOS for each controller keyboard report {5, modifiers, 0, six usages}: the same 9 bytes, except

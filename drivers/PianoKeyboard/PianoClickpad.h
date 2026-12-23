@@ -27,19 +27,32 @@ inline void encodeButtonReport(uint32_t mask, uint8_t out[kPointerBytes])
   out[0] = uint8_t(mask & 3u);
 }
 
-// Counts confident, actively touching fingers across an assembled logical WN8030 touchpad frame,
-// matching Wn8030Piano.h Pointer's resting-thumb (bottom fifth y >= kRestY while another finger is
-// above) and wide-separation (> 45 mm) rules so thumb-rest + index physical clicks register as Left.
-inline uint32_t countConfidentFingers(const mt2::TpFrame &f, bool restingThumb = true)
+// Primary MT2-synchronized finger counter: honors axis inversion, OOR bounds, 256-bit duplicate-ID
+// deduplication, born-confident tracks (surviving 0x07 -> 0x03 flattening), per-thumb latched resting
+// suppression, and 45 mm wide-separation rules directly from `mt`.
+inline uint32_t countConfidentFingers(const mt2::TpFrame &f, const mt2::Mt2Encoder &mt)
+{
+  return mt.countClickFingers(f);
+}
+
+// Standalone stateless overload (with OOR bounds, 256-bit duplicate-ID deduplication, and axis inversion).
+inline uint32_t countConfidentFingers(const mt2::TpFrame &f, bool restingThumb = true,
+                                      bool invertX = false, bool invertY = false)
 {
   int32_t xs[mt2::TpFrame::kMaxSlots] = {};
   int32_t ys[mt2::TpFrame::kMaxSlots] = {};
+  uint64_t seenIds[4] = {};
   uint32_t seen = 0;
   bool aboveRest = false;
   for (unsigned i = 0; i < f.count && i < mt2::TpFrame::kMaxSlots; ++i) {
-    if (!f.c[i].tip || !f.c[i].confident) continue;
-    xs[seen] = f.c[i].x;
-    ys[seen] = f.c[i].y;
+    const mt2::TpContact &raw = f.c[i];
+    const uint64_t bit = 1ull << (raw.id & 63u);
+    if (seenIds[raw.id >> 6] & bit) continue;
+    seenIds[raw.id >> 6] |= bit;
+    if (!raw.tip || !raw.confident) continue;
+    if (raw.x < 0 || raw.x > int32_t(kTouchXMax) || raw.y < 0 || raw.y > int32_t(kTouchYMax)) continue;
+    xs[seen] = invertX ? (int32_t(kTouchXMax) - raw.x) : raw.x;
+    ys[seen] = invertY ? (int32_t(kTouchYMax) - raw.y) : raw.y;
     if (ys[seen] < int32_t(kRestY)) aboveRest = true;
     ++seen;
   }
@@ -54,10 +67,12 @@ inline uint32_t countConfidentFingers(const mt2::TpFrame &f, bool restingThumb =
     ++confident;
   }
   if (restingThumb && confident == 2u) {
-    const int64_t dx = int64_t(fx[1] - fx[0]);
-    const int64_t dy = int64_t(fy[1] - fy[0]) * int64_t(kYNum) / int64_t(kYDen);
-    const int64_t far = 45ll * 34ll;  // Wn8030Piano.h PointerConfig::secondaryMm (45 mm @ 34 X counts/mm)
-    if (dx * dx + dy * dy > far * far) return 1u;
+    const uint64_t dx = uint64_t(fx[1] > fx[0] ? fx[1] - fx[0] : fx[0] - fx[1]);
+    const uint64_t dy = uint64_t(fy[1] > fy[0] ? fy[1] - fy[0] : fy[0] - fy[1]);
+    const uint64_t ux = dx * (mt2::kWidthHmm * 10ull) / kTouchXMax;
+    const uint64_t uy = dy * (mt2::kHeightHmm * 10ull) / kTouchYMax;
+    constexpr uint64_t kMaxSepUm = mt2::Mt2Encoder::kTwoFingerClickMaxSepUm;
+    if (ux * ux + uy * uy > kMaxSepUm * kMaxSepUm) return 1u;
   }
   return confident;
 }
