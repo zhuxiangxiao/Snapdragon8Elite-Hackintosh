@@ -449,12 +449,48 @@ static void partitionBounds()
         CHECK(reader.open(&src, src.limit, Source::read) == c.status);
         CHECK(src.calls == 1);
     }
+    const Change liveCases[] = {
+        {0x3a, 2, 0, Result::Ok},
+        {0x3a, 2, 3, Result::Ok},
+        {0xe8, 4, 2, Result::Ok},
+        {0x60, 4, 0x2c6, Result::Ok},      // INCOMPAT_RECOVER (0x0004)
+        {0x64, 4, 0x10000, Result::Ok},    // RO_COMPAT_ORPHAN_PRESENT (0x10000)
+        {0x64, 4, 0x4000, Result::Ok},     // RO_COMPAT_SHARED_BLOCKS (0x4000)
+        {0x60, 4, 0x2d2, Result::Unsupported},   // META_BG stays rejected
+        {0x60, 4, 0x82c2, Result::Unsupported},  // INLINE_DATA stays rejected
+        {0x64, 4, 0x600, Result::Unsupported},   // BIGALLOC stays rejected
+    };
+    for (const Change &c : liveCases) {
+        Fixture f = good;
+        f.setSb(c.at, c.width, c.value);
+        Source liveSrc{f.image, f.image.size()};
+        Reader liveReader;
+        Inode liveNode;
+        CHECK(liveReader.open(&liveSrc, liveSrc.limit, Source::read, true) == c.status);
+        if (c.status == Result::Ok) {
+            CHECK(lookup(liveReader, Json, liveNode) == Result::Ok);
+            Bytes json(liveNode.size());
+            CHECK(liveReader.read(liveNode, 0, json.size(), json.data()) == Result::Ok);
+        }
+    }
+    // Live-recovery mode must never weaken superblock magic, geometry, checksum, or partition-bound rejection.
+    for (const Change &c : cases) {
+        if (c.status != Result::Corrupt) continue;
+        Fixture f = good;
+        f.setSb(c.at, c.width, c.value);
+        Source liveSrc{f.image, f.image.size()};
+        Reader liveReader;
+        CHECK(liveReader.open(&liveSrc, liveSrc.limit, Source::read, true) == Result::Corrupt);
+    }
     Reader reader;
     Inode node;
     for (uint64_t n : {uint64_t(0), uint64_t(2047), uint64_t(2048), uint64_t(good.image.size() - 1)}) {
         Source src{good.image, n};
         CHECK(reader.open(&src, n, Source::read) == Result::Corrupt);
         CHECK(src.calls == (n >= 2048 ? 1u : 0u));
+        Source liveShort{good.image, n};
+        Reader liveReader;
+        CHECK(liveReader.open(&liveShort, n, Source::read, true) == Result::Corrupt);
         CHECK(lookup(reader, "/", node) == Result::BadArgument);
     }
     Source src{good.image, good.image.size(), 1024};
@@ -679,6 +715,11 @@ static void metadataChecksums()
             Reader reader;
             CHECK(reader.open(&source, source.limit, Source::read) == (superblock ? Result::Corrupt : Result::Ok));
             if (!superblock) CHECK(verify(reader, makePack(f.files)) == Equivalence::ImageError);
+            Source liveSource{f.image, f.image.size()};
+            Reader liveReader;
+            CHECK(liveReader.open(&liveSource, liveSource.limit, Source::read, true) ==
+                  (superblock ? Result::Corrupt : Result::Ok));
+            if (!superblock) CHECK(verify(liveReader, makePack(f.files)) == Equivalence::ImageError);
             f.image[at] ^= 1;
         };
         expectCorrupt(1024 + 0x2c, true);                        // superblock mount time

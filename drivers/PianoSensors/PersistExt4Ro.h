@@ -44,7 +44,7 @@ struct DirEntry {
 // Serialize operations on a Reader. Inodes and cursors belong to the current open image.
 class Reader {
 public:
-    Result open(const void *ctx, uint64_t imageBytes, ReadBlocks readBlocks)
+    Result open(const void *ctx, uint64_t imageBytes, ReadBlocks readBlocks, bool allowLiveRecovery = false)
     {
         read_ = nullptr;
         cachedBlock_ = 0;
@@ -54,15 +54,18 @@ public:
 
         const uint8_t *sb = block_;
         if (le16(sb + 0x38) != 0xef53) return Result::Corrupt;
-        // This reader only interprets clean on-disk metadata.
-        if (le16(sb + 0x3a) != 1 || le32(sb + 0xe8)) return Result::Unsupported;
+        // Clean mode requires a cleanly unmounted superblock with no pending orphan list;
+        // allowLiveRecovery permits read-only inspection of live/Android partitions (e.g. persist).
+        if (!allowLiveRecovery && (le16(sb + 0x3a) != 1 || le32(sb + 0xe8))) return Result::Unsupported;
         const uint32_t revision = le32(sb + 0x4c);
         const uint32_t incompat = le32(sb + 0x60), roCompat = le32(sb + 0x64);
         // Flexible block groups, EA inodes, and the checksum seed leave these read paths intact.
-        constexpr uint32_t supportedIncompat = FileType | Extents | Blocks64 | 0x200 | 0x400 | ChecksumSeed;
+        uint32_t supportedIncompat = FileType | Extents | Blocks64 | 0x200 | 0x400 | ChecksumSeed;
+        if (allowLiveRecovery) supportedIncompat |= 0x0004u;  // EXT4_FEATURE_INCOMPAT_RECOVER
         // Sparse superblocks, large/huge files, GDT checksums, dir_nlink, extra_isize,
         // quota, metadata checksums, read-only, project quota, and verity.
-        constexpr uint32_t supportedRo = 0x7b | 0x100 | 0x400 | 0x1000 | 0x2000 | 0x8000;
+        uint32_t supportedRo = 0x7b | 0x100 | 0x400 | 0x1000 | 0x2000 | 0x8000;
+        if (allowLiveRecovery) supportedRo |= 0x4000u | 0x10000u;  // SHARED_BLOCKS | ORPHAN_PRESENT
         if (revision > 1 || (incompat & ~supportedIncompat) || (roCompat & ~supportedRo))
             return Result::Unsupported;
         metadataCsum_ = (roCompat & 0x400) != 0;
