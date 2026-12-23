@@ -26,7 +26,8 @@ int main(){
   const bool serializer=create&&append&&integer&&flags;
   unsigned formats=0,samples=0,declined=0;
   for(unsigned depth:{8u,10u})for(unsigned envelope=0;envelope<3;++envelope){
-    hevcfixture::Fixture f(depth,true,envelope==1?3840:1920,envelope==1?2160:1080,envelope?183:120);
+    const unsigned w_px=envelope==1?8192:1920,h_px=envelope==1?4608:1080,lvl=envelope==2?189:(envelope==1?186:120);
+    hevcfixture::Fixture f(depth,true,w_px,h_px,lvl);
     const uint8_t *sets[]={f.vps.data(),f.sps.data(),f.pps.data()};
     const size_t sizes[]={f.vps.size(),f.sps.size(),f.pps.size()};CMFormatDescriptionRef format=nullptr;
     assert(!CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault,3,sets,sizes,4,nullptr,&format));
@@ -41,13 +42,14 @@ int main(){
     const bool accepted=contract::formatRequest(message.data(),uint32_t(message.size()),report,&config);
     std::printf("V9_REAL_FORMAT depth=%u accepted=%u codec=%08x bytes=%zu decision=%s\n",depth,unsigned(accepted),report.codec,bytes,report.decision);
     if(envelope){
-      assert(!accepted&&!strcmp(report.decision,"hevc-native-envelope"));
+      const char *expected=envelope==1?"dimensions":"hvcC-configuration";
+      assert(!accepted&&!strcmp(report.decision,expected));
       // dcan and dsta must use the same early rejection, including when a
       // caller bypasses inventory capability filtering.
       put32(message.data()+8,cc("dcan"));
       Header header;assert(vtwire::header(message.data(),uint32_t(message.size()),header)&&header.type==cc("dcan"));
       assert(!contract::formatRequest(message.data(),uint32_t(message.size()),report,&config));
-      assert(!strcmp(report.decision,"hevc-native-envelope"));
+      assert(!strcmp(report.decision,expected));
       ++declined;CFRelease(format);continue;
     }
     assert(accepted&&config.depth==depth&&config.s.width==1920&&config.s.height==1080);++formats;

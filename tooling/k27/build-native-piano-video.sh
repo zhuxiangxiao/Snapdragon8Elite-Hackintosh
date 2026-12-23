@@ -75,7 +75,7 @@ if [ "$(uname)" = Darwin ]; then
     -o "$O/host-tests/vt_serializer_host"
   "$O/host-tests/vt_serializer_host"
   "${HOST_CXX[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
-    "$P/tests/vt_enc_serializer_host.mm" -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
+    "$P/tests/vt_enc_serializer_host.mm" -framework Foundation -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox \
     -o "$O/host-tests/vt_enc_serializer_host"
   "$O/host-tests/vt_enc_serializer_host"
 fi

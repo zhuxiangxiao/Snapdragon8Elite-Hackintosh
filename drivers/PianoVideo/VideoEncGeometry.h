@@ -172,7 +172,45 @@ struct EncGeometry {
   }
 };
 
-// Populate the shared SMMU Layout with 14 encoder slots (ARP + 5 internal + 4 RAW + 4 BITSTREAM),
+// Verify whether `layout` was already populated for `g` (e.g. by piano_video_native_enc_prepare()
+// before allocSessionBacking() attached per-slot CPU mappings and slice arenaBase).
+inline bool encLayoutMatches(const Layout &layout, const EncGeometry &g, bool requireSlotCpu = false)
+{
+  if (!g.width || !g.height || !layout.general || !layout.arenaBase) return false;
+  const unsigned wantUsed = 6u + g.inputSlots + EncGeometry::kOutputSlots;
+  const uint32_t span = layout.arenaBytes();
+  if (layout.used != wantUsed || !span || span > kAvcArenaBytes) return false;
+  uint64_t expectedBytes = 0;
+  auto checkSlot = [&](unsigned slot, uint32_t type, unsigned idx, uint32_t cap, uint32_t port) -> bool {
+    if (!cap) return false;
+    const uint64_t off = (expectedBytes + 16383ull) & ~16383ull;
+    const uint64_t end = off + ((uint64_t(cap) + 16383ull) & ~16383ull) + 16384ull;
+    if (end > span) return false;
+    const Buffer &b = layout.buf[slot];
+    if (b.type != type || b.index != idx || b.capacity != cap || b.size != cap ||
+        b.port != port || b.arenaBase != layout.arenaBase || b.extIova != 0 || b.off != uint32_t(off))
+      return false;
+    if (requireSlotCpu && (type == Raw || type == Bitstream) && b.cpu == nullptr)
+      return false;
+    expectedBytes = end;
+    return true;
+  };
+  if (!checkSlot(0, Arp, 0, g.arp, 0) ||
+      !checkSlot(1, Bin, 0, g.bin, 1) ||
+      !checkSlot(2, Comv, 0, g.comv, 1) ||
+      !checkSlot(3, NonComv, 0, g.nonComv, 1) ||
+      !checkSlot(4, Line, 0, g.line, 1) ||
+      !checkSlot(5, Dpb, 0, g.dpb, 1))
+    return false;
+  unsigned at = 6u;
+  for (unsigned i = 0; i < g.inputSlots; ++i, ++at)
+    if (!checkSlot(at, Raw, i, g.raw, 2)) return false;
+  for (unsigned i = 0; i < EncGeometry::kOutputSlots; ++i, ++at)
+    if (!checkSlot(at, Bitstream, i, g.bitstream, 1)) return false;
+  return layout.bytes == uint32_t(expectedBytes);
+}
+
+// Populate the shared SMMU Layout with encoder slots (ARP + 5 internal + RAW + 4 BITSTREAM),
 // bounded strictly inside the 256 MiB per-session ceiling (kAvcArenaBytes).
 inline bool populateEncLayout(Layout &layout, const EncGeometry &g)
 {

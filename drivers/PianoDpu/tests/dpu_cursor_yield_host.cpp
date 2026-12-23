@@ -119,6 +119,18 @@ void testQuarantineAndPanelOffSafety() {
   c.releaseDpSsppMask(wake);
   c.setPanelOnline(false);
   assert(c.requestForDpPipes(2u, true, wake) == DpAcquireStatus::Ready);
+
+  // Regression: first-frame TOCTOU from Uninitialized where flipCanUseHwCursor() succeeds,
+  // DP requests 2 pipes before flipObserveCommit(false, true, false), and DMA4 is active.
+  c.reset(kDefaultCursorPipeIndex, true);
+  assert(c.flipCanUseHwCursor());
+  assert(c.requestForDpPipes(2u, true, wake) == DpAcquireStatus::PendingParkWait);
+  c.flipObserveCommit(false, true, false);
+  assert(c.stateSnapshot() == CursorHwState::ParkingPendingLatch);
+  assert(c.requestForDpPipes(2u, true, wake) == DpAcquireStatus::PendingParkWait);
+  c.flipObserveCommit(true, false, false);
+  assert(c.stateSnapshot() == CursorHwState::YieldedParked);
+  assert(c.requestForDpPipes(2u, true, wake) == DpAcquireStatus::Ready);
 }
 
 void testConcurrentFlipAndDpStress() {

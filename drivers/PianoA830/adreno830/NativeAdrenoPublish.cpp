@@ -1003,6 +1003,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
 {
     if(memory)*memory=nullptr;
     if(!memory || !options)return kIOReturnBadArgument;
+    if(closing())return kIOReturnAborted;
     IOReturn status=kIOReturnNotFound;
     if(type==NativeAdrenoScanoutType) {
         if(!live_ && !handoffOnly_)return kIOReturnNotReady;
@@ -1035,6 +1036,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
      * (the client's cache flags replace these in IOUserClient::mapClientMemory64 either way). */
     const IOOptionBits cache=g.info && (g.info->flags&NativeAdrenoDeviceCachedCoherent)?kIOMapDefaultCache:kIOMapInhibitCache;
     lockMetered(lock_,Adreno830WaitConnection);
+    if(closing() || !live_) {IOLockUnlock(lock_);return kIOReturnAborted;}
     if(!views_ && max_views_)views_=IONewZero(View,max_views_);
     if(!views_) {IOLockUnlock(lock_);return kIOReturnNoMemory;}
     View *v=viewSlot(type);
