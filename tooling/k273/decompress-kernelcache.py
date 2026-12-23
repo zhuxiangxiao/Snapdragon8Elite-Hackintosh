@@ -8,6 +8,8 @@ scripts/unixnu/ipsw.py kernelcache(): the IM4P's payload, macOS compression_tool
 """
 import argparse
 import hashlib
+import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -51,7 +53,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         packed, raw = Path(tmp) / 'kc.lzfse', Path(tmp) / 'kc.raw'
         packed.write_bytes(payload)
-        subprocess.run(['/usr/bin/compression_tool', '-decode', '-a', 'lzfse', '-i', packed, '-o', raw], check=True)
+        if Path('/usr/bin/compression_tool').is_file():
+            cmd = ['/usr/bin/compression_tool', '-decode', '-a', 'lzfse', '-i', packed, '-o', raw]
+        else:
+            tc_lzfse = Path(os.environ.get('UNIXNU_TOOLCHAIN', '/opt/unixnu-linux')) / 'bin/lzfse'
+            lzfse_bin = str(tc_lzfse) if tc_lzfse.is_file() else shutil.which('lzfse')
+            if not lzfse_bin:
+                sys.exit('neither /usr/bin/compression_tool nor lzfse found (set UNIXNU_TOOLCHAIN or install lzfse)')
+            cmd = [lzfse_bin, '-decode', '-i', packed, '-o', raw]
+        subprocess.run(cmd, check=True)
         data = raw.read_bytes()
     if data[:4] == b'\xca\xfe\xba\xbe':
         count = struct.unpack('>I', data[4:8])[0]

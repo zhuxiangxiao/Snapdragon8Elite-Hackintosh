@@ -335,28 +335,21 @@ index 2992727..da49a5a 100644
  	MAC_CHECK(vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
  	VFS_KERNEL_DEBUG_END1(29, vp);
  	return error;
-@@ -2178,9 +2408,20 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
- 	cred = vfs_context_ucred(ctx);
+@@ -1670,7 +1900,13 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
  	if (!mac_cred_check_enforce(cred)) {
  		return 0;
  	}
-+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-+	/* Debian k27: check_open iterates policies itself (piano_ck hook), so skip the
-+	 * Sandbox policy inside the loop instead of MAC_CHECK_SKIP_SANDBOX. */
-+	bool gpu_bundle_ok = (acc_mode & (FWRITE | O_APPEND | O_TRUNC)) == 0 &&
-+	    native_macos_gpu_bundle_vnode_allowed(vp, true);
-+#else
-+	bool gpu_bundle_ok = false;
-+#endif /* XNU_TARGET_OS_OSX */
  	VFS_KERNEL_DEBUG_START1(52, vp);
- 	error = 0;
- 	MAC_POLICY_ITERATE({
- 		if (mpc->mpc_ops->mpo_vnode_check_open != NULL) {
-+			if (gpu_bundle_ok && piano_ck_is_sandbox_policy(mpc)) {
-+				continue;
-+			}
- 			if (piano_ck_sandbox_allow != 0 &&
-@@ -2241,6 +2487,11 @@ mac_vnode_check_readdir(vfs_context_t ctx, struct vnode *dvp)
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	if ((acc_mode & (FWRITE | O_APPEND | O_TRUNC)) == 0 &&
++	    native_macos_gpu_bundle_vnode_allowed(vp, true)) {
++		MAC_CHECK_SKIP_SANDBOX(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
++	} else
++#endif /* XNU_TARGET_OS_OSX */
+ 	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
+ 	VFS_KERNEL_DEBUG_END1(52, vp);
+ 	return error;
+@@ -1717,6 +1953,11 @@ mac_vnode_check_readdir(vfs_context_t ctx, struct vnode *dvp)
  		return 0;
  	}
  	VFS_KERNEL_DEBUG_START1(54, dvp);

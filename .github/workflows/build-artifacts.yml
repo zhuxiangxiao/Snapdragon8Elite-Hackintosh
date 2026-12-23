@@ -70,8 +70,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Meson, Ninja, Mako, PyYAML via pip wheels (avoids Homebrew cmake/python source builds on Intel macOS)
-          PIP_PKGS=("meson>=1.4" mako pyyaml)
+          # 1. Meson, Ninja, Mako, PyYAML, packaging via pip wheels (Python 3.12+ removed distutils; Mesa meson.build requires packaging)
+          PIP_PKGS=("meson>=1.4" mako pyyaml packaging)
           if ! command -v ninja >/dev/null 2>&1; then
             PIP_PKGS+=(ninja)
           fi
@@ -80,12 +80,15 @@ jobs:
           export PATH="$PY_USER_BIN:$PATH"
           echo "$PY_USER_BIN" >> "$GITHUB_PATH"
           MESON_PY="$(head -n 1 "$(command -v meson)" | sed 's/^#![[:space:]]*//')"
-          if [ -n "$MESON_PY" ] && [ -x "$MESON_PY" ] && [ "$MESON_PY" != "$(command -v python3)" ]; then
-            "$MESON_PY" -m pip install --break-system-packages mako pyyaml
-          fi
+          for extra_py in "$MESON_PY" "$(command -v python 2>/dev/null || true)"; do
+            if [ -n "$extra_py" ] && [ -x "$extra_py" ] && [ "$extra_py" != "$(command -v python3)" ]; then
+              "$extra_py" -m pip install --user --break-system-packages mako pyyaml packaging || \
+                "$extra_py" -m pip install --break-system-packages mako pyyaml packaging
+            fi
+          done
           meson --version
           ninja --version
-          python3 -c 'import mako, yaml'
+          python3 -c 'import mako, yaml, packaging'
 
           # 2. Bison >= 3.0 (bottle-only, zero deps) & Flex (reuse preinstalled /usr/bin/flex)
           BISON_PREFIX="$(brew --prefix bison 2>/dev/null || true)"
@@ -325,5 +328,6 @@ jobs:
           path: |
             ${{ runner.temp }}/linux-k27/*.log
             ${{ runner.temp }}/unixnu-research/k27-tree/out/x12377/installhdrs.log
+            out/k273/*.log
           retention-days: 7
           if-no-files-found: ignore

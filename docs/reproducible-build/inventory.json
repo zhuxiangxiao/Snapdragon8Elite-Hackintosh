@@ -2083,7 +2083,7 @@
     {
       "path": "tooling/k273/prepare-k27-tree.sh",
       "old_sha256": "fbc316d70618b568214f10ff580a9596b3b55b499dd814d0b1b03980c9144030",
-      "new_sha256": "77fa7e4c640382d3baf3cc3bd65c5acdae6cf465ffcb4898bb979c7255506e02",
+      "new_sha256": "55c87a91ed7b87011e388544396856553a3e2fb0f0c0874e6d1db19d501224c0",
       "source": "fix/oss-linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -2547,7 +2547,7 @@
     {
       "path": "k27/patches/k27/0078-k27-macos-gpu-bundles-sandbox-map.patch",
       "old_sha256": null,
-      "new_sha256": "2eebe3466651a50c9e553a5bec2af366371d937c2ea843d196c52aa40bd2ad90",
+      "new_sha256": "b3b4b7e8f2cbfc7c6fca0e1204b65bd33da70e78736bdc9d54593ab761baef7c",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2662,7 +2662,7 @@
       "status": "committed",
       "source": "first-party Linux bootstrap & CI artifact pipeline",
       "old_sha256": "a4ede25ee0008d6bb18e5db686987c7ad1f682cd706181b07bacd0728105e1f6",
-      "new_sha256": "ce23dc40d4079fc8e0a354d42e16a9404f43bec91d0c749d6c232fa9cc9974c8"
+      "new_sha256": "ac9f6c1cfc99c9cbbee5a90d4e7feb20a87c7bd856752efb4f2307ee72350a43"
     },
     {
       "path": "tools/tests/test_linux_bootstrap_and_ci.py",

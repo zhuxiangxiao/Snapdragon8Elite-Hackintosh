@@ -41,9 +41,11 @@ fi
 # The tree's links to its sibling checkouts (sources/UniXNU -> ../../UniXNU: DarwinBoot's packed_ramdisk, ...) are relative: in
 # the clone they would point next to the clone. Point them where the original's resolve.
 for l in "$T"/sources/*; do
-  if [ -L "$l" ] && [ "$(readlink "$l")" != "$(cd "$SRC/sources" && cd "$(readlink "$l")" 2> /dev/null && pwd -P)" ]; then
-    target=$(cd "$SRC/sources" && cd "$(readlink "$l")" && pwd -P)
-    rm "$l"; ln -s "$target" "$l"
+  if [ -L "$l" ]; then
+    target=$(cd "$SRC/sources" && cd "$(readlink "$l")" 2> /dev/null && pwd -P || true)
+    if [ -n "$target" ] && [ "$(readlink "$l")" != "$target" ]; then
+      rm "$l"; ln -s "$target" "$l"
+    fi
   fi
 done
 for p in "$D"/k27/patches/k273-kc/*.patch; do
@@ -60,7 +62,7 @@ for p in "$D"/k27/patches/k273/*.patch; do
   if git -C "$T/out/k27/xnu" log --format=%s | grep -xF "k273 $n" > /dev/null; then echo "$n: applied already"
   elif git -C "$T/out/k27/xnu" apply --reverse --check "$p" 2> /dev/null; then echo "$n: in the source already (not committed)"
   else git -C "$T/out/k27/xnu" apply "$p" || { echo "$n does not apply to $T/out/k27/xnu" >&2; exit 1; }
-    git -C "$T/out/k27/xnu" add -A && git -C "$T/out/k27/xnu" commit -q -m "k273 $n" && echo "applied $n"; fi
+    git -C "$T/out/k27/xnu" add -A && git -C "$T/out/k27/xnu" -c user.name=k27-tree -c user.email=k27-tree@fetch.invalid commit -q -m "k273 $n" && echo "applied $n"; fi
   SERIES=-s${n%%-*}
 done
 # patches/k27 newer than the configured k27 tree carries (K27_TREE_TOP, default 0066: its series ends there), each committed in the
@@ -76,7 +78,7 @@ for p in "$D"/k27/patches/k27/0*.patch; do
   if git -C "$T/out/k27/xnu" log --format=%s | grep -xF "k27 $n" > /dev/null; then echo "$num: applied already"
   elif git -C "$T/out/k27/xnu" apply --reverse --check "$p" 2> /dev/null; then echo "$num: in the source already (not committed)"
   else git -C "$T/out/k27/xnu" apply "$p" || { echo "$n does not apply to $T/out/k27/xnu: no kernel without it" >&2; exit 1; }
-    git -C "$T/out/k27/xnu" add -A && git -C "$T/out/k27/xnu" commit -q -m "k27 $n" && echo "applied $num"; fi
+    git -C "$T/out/k27/xnu" add -A && git -C "$T/out/k27/xnu" -c user.name=k27-tree -c user.email=k27-tree@fetch.invalid commit -q -m "k27 $n" && echo "applied $num"; fi
   KTAG=$num
 done
 cd "$T"
@@ -84,7 +86,12 @@ python3 k27/kc27-layout.py "$KC" "out/k27/kernel-k27-$TAG-native.macho" --native
 OBJ=out/x12377/build/xnu/k27-native-obj/DEVELOPMENT_ARM64_BCM2837
 rm -rf "$OBJ"/mach.development.bcm2837 "$OBJ"/mach.development.bcm2837.ctf "$OBJ"/mach.development.bcm2837.unstripped \
   "$OBJ"/mach.development.bcm2837.unstripped.noctf "$OBJ"/mach.development.bcm2837.dSYM
-K27_VARIANT=native ./build-k27-piano.sh > "$D/out/k273/kernel-relink.log" 2>&1 || { tail -20 "$D/out/k273/kernel-relink.log"; exit 1; }
+# k273/0007 enables CONFIG_ARCADE; invalidate any MIG stub generated before CONFIG_ARCADE=1 so <kern/arcade.h> is emitted
+if [ -f "$OBJ/osfmk/DEVELOPMENT/mach/arcade_register_server.h" ] && ! grep -q 'kern/arcade.h' "$OBJ/osfmk/DEVELOPMENT/mach/arcade_register_server.h"; then
+  rm -f "$OBJ"/osfmk/DEVELOPMENT/mach/arcade_register* "$OBJ"/EXPORT_HDRS/osfmk/mach/arcade_register*
+fi
+mkdir -p "$D/out/k273"
+K27_VARIANT=native ./build-k27-piano.sh > "$D/out/k273/kernel-relink.log" 2>&1 || { grep -nE "error:|fatal error:|Undefined|ld:|Error [0-9]" "$D/out/k273/kernel-relink.log" | head -40 >&2 || true; tail -40 "$D/out/k273/kernel-relink.log" >&2; exit 1; }
 cp "$OBJ/mach.development.bcm2837.unstripped.noctf" "out/k27/kernel-k273-$KTAG$SERIES-native.macho"
 python3 k27/kc27-layout.py "$KC" "out/k27/kernel-k273-$KTAG$SERIES-native.macho" --natives "$D/tooling/k27/kext" | tail -1
 echo "$T/out/k27/kernel-k273-$KTAG$SERIES-native.macho"
