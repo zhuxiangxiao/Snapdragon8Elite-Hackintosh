@@ -229,6 +229,9 @@ IOBufferMemoryDescriptor *gMailbox=nullptr;
 volatile uint32_t *gMailboxWords=nullptr;
 IOBufferMemoryDescriptor *gFencePageDesc=nullptr;
 volatile NativeAdrenoAbiFencePage *gFencePage=nullptr;
+IOBufferMemoryDescriptor *gStatusPageDesc=nullptr;
+volatile NativeAdrenoSharedStatus *gStatusPage=nullptr;
+volatile uint32_t gStatusRecoveryEpoch=0;   /* the 'STAT' page's recovery epoch source (setStatusPage's counter) */
 bool gPollerStarted=false,gMailboxMapped=false;
 uint32_t gMailboxDoorbell;   /* event only */
 #ifdef ADRENO830_MACOS
@@ -249,6 +252,12 @@ uint64_t nowUs()
 }
 bool lost() {return g.gate.deviceLost();}
 bool recovering() {return adreno830_recovery_report_pending() || g.gate.closed();}
+/* The Query capability bit's condition (NativeAdrenoUserClient.cpp): the 'STAT' page attached and the device live. */
+extern "C" bool statusPageReady()
+{
+    A830Fence *fence=A830Fence::instance();
+    return fence && fence->publishesStatus() && !g.gate.deviceLost() && !g.gate.closed();
+}
 void syncFencePageState()
 {
     if(A830Fence *fence=A830Fence::instance()) {
@@ -263,9 +272,15 @@ void syncFencePageState()
 }
 void bumpFencePageEpoch()
 {
-    if(!gFencePage)return;
-    uint32_t next=__atomic_add_fetch(&gFencePage->epoch,1u,__ATOMIC_RELEASE);
-    if(next==0u)__atomic_add_fetch(&gFencePage->epoch,1u,__ATOMIC_RELEASE);
+    if(gFencePage) {
+        uint32_t next=__atomic_add_fetch(&gFencePage->epoch,1u,__ATOMIC_RELEASE);
+        if(next==0u)__atomic_add_fetch(&gFencePage->epoch,1u,__ATOMIC_RELEASE);
+    }
+    if(gStatusPage) {
+        uint32_t next=__atomic_add_fetch(&gStatusRecoveryEpoch,1u,__ATOMIC_RELEASE);
+        if(next==0u)__atomic_add_fetch(&gStatusRecoveryEpoch,1u,__ATOMIC_RELEASE);
+        if(A830Fence *fence=A830Fence::instance())fence->syncSharedStatus();
+    }
 }
 /* IOLockLock for the locks the calls queue on: the call meter sees who waited for which (NativeAdrenoMeter.h). */
 void lockMetered(IOLock *lock,unsigned which)
@@ -1003,6 +1018,13 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
         if(!live_ || !gFencePageDesc)return kIOReturnNotReady;
         gFencePageDesc->retain();
         *memory=gFencePageDesc;
+        *options=kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache;
+        return kIOReturnSuccess;
+    }
+    if(type==NativeAdrenoStatusPageType) {
+        if(!live_ || !gStatusPageDesc)return kIOReturnNotReady;
+        gStatusPageDesc->retain();
+        *memory=gStatusPageDesc;
         *options=kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache;
         return kIOReturnSuccess;
     }
@@ -2440,9 +2462,19 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
             }
         }
     }
+    if(!gStatusPageDesc) {
+        gStatusPageDesc=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
+        if(gStatusPageDesc) {
+            if(void *bytes=gStatusPageDesc->getBytesNoCopy()) {
+                memset(bytes,0,4096);
+                gStatusPage=static_cast<volatile NativeAdrenoSharedStatus *>(bytes);
+            }
+        }
+    }
     if(gFencePage) {
         if(A830Fence *fence=A830Fence::instance()) {
             fence->setFencePage(gFencePage,&g.gate.lost,&g.gate.recovering);
+            fence->setStatusPage(gStatusPage,nullptr,&gStatusRecoveryEpoch);
         } else {
             const uint32_t initial=ring->memptrs()?__atomic_load_n(&ring->memptrs()[1],__ATOMIC_ACQUIRE):0u;
             const uint32_t flags=(g.gate.deviceLost()?NativeAdrenoFenceFlagLost:0u)|

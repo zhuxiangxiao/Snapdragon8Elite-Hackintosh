@@ -719,6 +719,48 @@ void retireKickWhileIrqOff()
 }
 }
 
+/* The shared 'STAT' status page (clientMemoryForType(NativeAdrenoStatusPageType)): identity, the seqlock's
+ * even-seq invariant across every publication, the counters following the fence, the shell's recovery counter and
+ * the Preemption bit staying zero in this subset. */
+void statusPage()
+{
+    Rig *rig=fresh();
+    NativeAdrenoSharedStatus page{};
+    volatile uint32_t recovery=0;
+    EXPECT(!rig->fence.publishesStatus());
+    rig->fence.setStatusPage(&page,nullptr,&recovery);
+    EXPECT(rig->fence.publishesStatus());
+    const uint32_t seq0=page.seq;
+    EXPECT(page.magic==NativeAdrenoStatusPageMagic && page.magic==0x41445253u &&   /* 'ADRS' */
+           page.version==NativeAdrenoStatusPageVersion && page.version==1u &&
+           !(page.seq&1u) && page.submitted==0 && page.global_retired==0 &&
+           page.ring_retired[0]==0 && page.ring_retired[1]==0 && page.fault_epoch==0 &&
+           page.suspends==0 && page.recovery_epoch==0 && !(page.flags&NativeAdrenoStatusPreemption));
+    /* a submission moves 'submitted' only; retirement follows the fence */
+    rig->fence.submitted(11);
+    EXPECT(page.submitted==11 && page.global_retired==0 && !(page.seq&1u) &&
+           !(page.flags&NativeAdrenoStatusPreemption));
+    complete(rig,11);   /* the CP completes 11 and the fence interrupt fires: signal() publishes */
+    A830WaitStats s{};
+    EXPECT(rig->fence.wait(11,0,&s)==kIOReturnSuccess && s.blocks==0);
+    EXPECT(page.global_retired==11 && page.ring_retired[0]==11 && page.ring_retired[1]==0 &&
+           (page.flags&NativeAdrenoStatusIrqRetire) && !(page.flags&NativeAdrenoStatusPoisoned) &&
+           page.seq>seq0 && !(page.seq&1u) && !(page.flags&NativeAdrenoStatusPreemption));
+    /* loss: poisoned, and the global fault epoch moves */
+    rig->fence.markLost();
+    EXPECT((page.flags&NativeAdrenoStatusPoisoned) && page.fault_epoch==1 && !(page.seq&1u) &&
+           !(page.flags&NativeAdrenoStatusPreemption));
+    rig->fence.noteStatusFault();
+    EXPECT(page.fault_epoch==2 && !(page.seq&1u));
+    /* the shell's recovery counter reaches the page, monotonically */
+    recovery=4;
+    rig->fence.syncSharedStatus();
+    EXPECT(page.recovery_epoch==4 && !(page.seq&1u));
+    recovery=5;
+    rig->fence.syncSharedStatus();
+    EXPECT(page.recovery_epoch==5 && page.recovery_epoch>4 && !(page.seq&1u));
+}
+
 int main()
 {
     basics();
@@ -741,6 +783,7 @@ int main()
     queueAttribution();
     queueAttributionRacing();
     queueAttributionEdges();
+    statusPage();
     a830HostRunCalls(true);
     a830HostShutdown();
     std::printf("PASS: job attribution: %u cases (service from the later of stamp and previous completion, external time ahead of "
@@ -755,5 +798,8 @@ int main()
                 "its pass, 20000 completions raced by three accountants with nobody calling after the last)\n",queueCases);
     std::printf("PASS: A830Fence %u checks: 3000 racing interrupt wakeups without a lost one, timeout, interrupted -> Timeout, "
                 "closing -> Aborted, lost -> NotResponding, no MMIO while waiting, watchdog hang/progress/disarm, recovery\n",checks);
+    std::printf("PASS: shared 'STAT' status page: 'ADRS' magic and version 1, even-seq seqlock across submission, "
+                "retirement, loss and fault notes, submitted/global_retired/recovery_epoch monotonic, Preemption "
+                "bit always zero\n");
     return 0;
 }

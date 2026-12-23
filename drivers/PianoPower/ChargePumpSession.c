@@ -52,6 +52,7 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define DERATE_FLOOR_MA 1000u
 #define DERATE_BACK_MA 50u         /* a quarter as fast */
 #define BUSOCP_MARGIN_MA 1000u
+#define BUSOCP_MIPPS_MARGIN_MA 1750u
 #define BUSOCP_STEP_MA 250u        /* reprogram when the wanted value moves by at least one register step */
 #define START_HYS_MV 13            /* start below the limit by this (the curve's own start hysteresis) */
 
@@ -372,11 +373,18 @@ static int may_start(Ctx *x)
     return target >= PIANO_CPS_EXIT_IBAT_MA + 500u;
 }
 
-/* the bus OCP for the bus target: target + 1000, within [1000, 7000], reprogrammed on a step's move */
+/* the bus OCP for the bus target: max(target, live ibus) + 1000 (MiPPS: + 1750, rounded up to the step), within [1000, 7000], reprogrammed on a step's move */
 static void busocp(Ctx *x, uint32_t ibus_target)
 {
-    uint32_t want = umin(umax(ibus_target + BUSOCP_MARGIN_MA, PIANO_CP_BUSOCP_MIN_MA), PIANO_CP_BUSOCP_MAX_MA);
-    want = want / BUSOCP_STEP_MA * BUSOCP_STEP_MA;
+    uint32_t floor_ma = ibus_target;
+    if (adc_has(x->drv, PIANO_CP_ADC_IBUS) && x->drv->adc.ibus_ma > 0 &&
+        (uint32_t)x->drv->adc.ibus_ma > floor_ma) {
+        floor_ma = (uint32_t)x->drv->adc.ibus_ma;
+    }
+    const uint32_t margin = x->c->mipps ? BUSOCP_MIPPS_MARGIN_MA : BUSOCP_MARGIN_MA;
+    uint32_t want = umin(umax(floor_ma + margin, PIANO_CP_BUSOCP_MIN_MA), PIANO_CP_BUSOCP_MAX_MA);
+    want = x->c->mipps ? (want + BUSOCP_STEP_MA - 1) / BUSOCP_STEP_MA * BUSOCP_STEP_MA
+                       : want / BUSOCP_STEP_MA * BUSOCP_STEP_MA;
     const uint32_t had = x->s->busocp_ma;
     if (x->p->out.action == PIANO_CP_ACT_NONE && (!x->s->busocp_set || (want > had ? want - had : had - want) >= BUSOCP_STEP_MA)) {
         x->p->out.action = PIANO_CP_ACT_SET_BUSOCP;

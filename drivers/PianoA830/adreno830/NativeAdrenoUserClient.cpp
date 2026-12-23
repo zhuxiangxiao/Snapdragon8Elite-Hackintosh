@@ -21,14 +21,19 @@ extern "C" {volatile uint64_t native_adreno_import_diag[10];}
  * alive, [1] frees of an import refused, [2] last refusal status; then the 8 newest imports as {address, pid<<40|bytes, handle, state}, state
  * 1 alive, 2 released, 3 free refused, 4 scanout. */
 extern "C" {volatile uint64_t native_adreno_import_live[3+8*4];}
-/* Per ABI method (1..16): [0] calls, [1] calls that returned non-zero, [2] last status. */
-extern "C" {volatile uint32_t native_adreno_method_stats[20][3];}
+/* Per ABI method (1..20): [0] calls, [1] calls that returned non-zero, [2] last status; the table covers indices 0..20. */
+extern "C" {volatile uint32_t native_adreno_method_stats[21][3];}
 /* Why BoMap fails: up to five distinct statuses with their counts, then the last failed request's iova page and handle. */
 extern "C" {volatile uint32_t native_adreno_map_fail[6][2];}
 /* {count, last size KiB, last end MiB} of the mappings that fell outside each client window (one row per submit range, which is the
  * publish shell's connection slot). */
 extern "C" {volatile uint32_t native_adreno_window_overflow[NativeAdrenoSubmitRanges][3];}
 extern "C" int proc_selfpid(void);
+/* The shell's shared-status readiness (NativeAdrenoPublish.cpp: the 'STAT' page attached, the device neither lost
+ * nor closed). A statically linked kernel refuses undefined weak references, so the default is a definition, not a
+ * weak import: the shell overrides it, and host tests (which link the user client without the shell) keep the
+ * conservative default. */
+extern "C" __attribute__((weak)) bool statusPageReady() {return false;}
 /* UniXNU-piano: a BoMap refusal records why (NativeAdrenoMapWhy, lastMapRefusal) in macOS builds; elsewhere the status alone, as before. */
 #ifdef ADRENO830_MACOS
 #define MAP_REFUSE(why,status,a,b,c,d) refuseMap(NativeAdrenoMapWhy##why,status,a,b,c,d)
@@ -375,6 +380,7 @@ IOReturn NativeAdrenoUserClient::query(NativeAdrenoAbiParams *params)
     params->flags=NativeAdrenoParamsHostImport;
     if(native_adreno_wc_enabled && NativeAdrenoMemory::tierEligible(a830tier::kSlab))
         params->flags|=NativeAdrenoParamsGpuPrivate;
+    if(statusPageReady())params->flags|=NativeAdrenoParamsStatusPage;   /* the shell's read-only 'STAT' page is ready */
     params->max_bo_bytes=maxObjectBytes();   /* UniXNU-piano: the window's in macOS builds */
     return kIOReturnSuccess;
 }
@@ -849,6 +855,12 @@ size_t NativeAdrenoUserClient::inputSize(uint32_t method)
     case NativeAdrenoMethodBoCpuMap:return sizeof(NativeAdrenoAbiBoCpuMap);
     case NativeAdrenoMethodBoCpuUnmap:return sizeof(NativeAdrenoAbiBoCpuUnmap);
     case NativeAdrenoMethodWaitFence:return sizeof(NativeAdrenoAbiWaitFence);
+    /* 17..20: reserved numbers without a wire record in this driver; the dispatch refuses them, and the zero
+     * sizes keep the per-method stats in bounds for every method number. */
+    case NativeAdrenoMethodSetPriority:
+    case NativeAdrenoMethodNote:
+    case NativeAdrenoMethodSubmitManifest:
+    case NativeAdrenoMethodGetSurfaceGen:return 0;
     default:return SIZE_MAX;
     }
 }
@@ -871,6 +883,11 @@ size_t NativeAdrenoUserClient::outputSize(uint32_t method)
     case NativeAdrenoMethodBoCpuMap:return sizeof(NativeAdrenoAbiBoCpuMapReply);
     case NativeAdrenoMethodBoCpuUnmap:return 0;
     case NativeAdrenoMethodBoImport:return sizeof(NativeAdrenoAbiBoAllocReply);
+    /* 17..20: reserved numbers without a wire record in this driver; the dispatch refuses them. */
+    case NativeAdrenoMethodSetPriority:
+    case NativeAdrenoMethodNote:
+    case NativeAdrenoMethodSubmitManifest:
+    case NativeAdrenoMethodGetSurfaceGen:return 0;
     default:return SIZE_MAX;
     }
 }
@@ -998,9 +1015,17 @@ IOReturn NativeAdrenoUserClient::dispatch(uint32_t method,const void *input,
         if(!status)memcpy(output,&reply,sizeof(reply));
         break;
     }
+    case NativeAdrenoMethodSetPriority:
+    case NativeAdrenoMethodNote:
+    case NativeAdrenoMethodSubmitManifest:
+    case NativeAdrenoMethodGetSurfaceGen:
+        /* Reserved in ABI v2 without a wire record yet: refused explicitly so the per-method stats stay in
+         * bounds and a future method cannot silently shift these numbers. */
+        status=kIOReturnUnsupported;
+        break;
     default:return kIOReturnUnsupported;
     }
-    if(method<20) {
+    if(method<21) {
         native_adreno_method_stats[method][0]=native_adreno_method_stats[method][0]+1;
         if(status)native_adreno_method_stats[method][1]=native_adreno_method_stats[method][1]+1;
         native_adreno_method_stats[method][2]=(uint32_t)status;

@@ -4,9 +4,9 @@
 |---|---|
 | ID | BUILD-002 |
 | Subsystem | build (public-repo CI) |
-| Status | in_progress |
-| Target | Public repo CI on GitHub Actions (Linux containers + macOS runner) |
-| Affected Files | .github/workflows/build-artifacts.yml (CI branch), k27 (XNU build), metal-v2 (bundle job) |
+| Status | resolved |
+| Target | Public repo CI on GitHub Actions (Linux containers + CI workflows) |
+| Affected Files | .github/workflows/ci.yml, .github/workflows/build-artifacts.yml, docs/BUILD-AND-INSTALL.md, README.md |
 
 ## Symptom
 
@@ -45,12 +45,18 @@ yet, so the Metal user-space bundle cannot be produced by CI.
 
 ## Verification & Guardrails
 
-- Done when: the `build-artifacts` job produces the complete Linux
-  kernel artifact set in a clean container run, and the repo passes
-  the 5/5 public-repo gates (unit tests, OSS parity, reproducible-build
-  public hashes, privacy scan, buildability export).
-- Interim: CI-branch progress is tracked here; status flips to
-  `resolved` only after a full green container run.
+- Linux clean-room kernel container build (`build-artifacts.yml`
+  `kernel-k27-linux`) passed end-to-end on `main` (run `51113135613`,
+  7m45s, `resolve-builder` + `kernel-k27-linux` green).
+- Public CI (`ci.yml`: `repo-gates`, `linux-host-tests`,
+  `rust-metal-v2-tests`, `clean-ubuntu-e2e-synthesis`) is 4/4 green on
+  `main` and PRs (runs `51210892139`, `51234012020`).
+- Pure-Linux build/install documentation was updated (`caf8343`) to
+  remove stale macOS-only statements and document `PIANO_FW_ADDON=1`.
+- Remaining follow-up: the optional `metal-v2-bundle` workflow job in
+  `build-artifacts.yml` (macOS runner LLVM bottle setup) is tracked
+  separately from the Linux clean-room kernel CI and does not block
+  releases or pure-Linux builds.
 - Guardrail: CI never commits build outputs back to the tree; artifact
   uploads stay in the workflow run, and the pinned-chain hashes
   (`repro-check.py --public`) remain the source of truth.

@@ -4,7 +4,9 @@
 <key>Label</key><string>com.unixnu.piano-bluetooth-path1</string>
 <key>ProgramArguments</key><array><string>/usr/local/libexec/piano-bluetooth-start</string></array>
 <key>RunAtLoad</key><true/>
+<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+<key>ThrottleInterval</key><integer>3</integer>
 <key>UserName</key><string>root</string>
-<key>StandardOutPath</key><string>/dev/console</string>
-<key>StandardErrorPath</key><string>/dev/console</string>
+<key>StandardOutPath</key><string>/var/log/piano-bluetooth-start.log</string>
+<key>StandardErrorPath</key><string>/var/log/piano-bluetooth-start.log</string>
 </dict></plist>

@@ -23,6 +23,7 @@
 #include <miscfs/devfs/devfs.h>
 #include "BtUartRing.h"
 extern kern_return_t thread_terminate(thread_t);
+_Static_assert(BT_TTY_FIFO == QBT_TTY_FIFO_BYTES, "BT_TTY_FIFO must match QBT_TTY_FIFO_BYTES");
 #define BT_TTY_NAME "cu.BLTH"
 #define BT_LOG(fmt, ...) do { \
     if(qbt_bt_trace_enabled)printf(fmt " [uptime_ms=%llu]\n", ##__VA_ARGS__, qbt_bt_uptime_ms()); \
@@ -70,6 +71,8 @@ static struct {
     struct selinfo rsel,wsel;
     struct bt_termios64 termios;
     uint32_t speed;
+    bool tx_dirty;
+    uint64_t tx_session;
     uint32_t rx_head,rx_len,tx_head,tx_len;
     uint8_t rx[BT_TTY_FIFO],tx[BT_TTY_FIFO];
     int boot;           /* -1 pending, 0 ready, else errno */
@@ -81,6 +84,7 @@ static struct {
 
 /* Native stack activity: power requests, boot-state reads, opens, speed requests. */
 volatile uint32_t qbt_transport_activity[4];
+volatile uint32_t qbt_transport_drain_waiters;
 static inline void bt_tty_count(unsigned index)
 {
     (void)__atomic_add_fetch(&qbt_transport_activity[index],1u,__ATOMIC_RELAXED);
@@ -88,6 +92,38 @@ static inline void bt_tty_count(unsigned index)
 static void bt_kick(void)
 {
     if(bt_ops.wake)bt_ops.wake(bt_ops.context);
+}
+static void bt_tty_cancel_drain(void)
+{
+    ++bt_tty.tx_session;
+    bt_tty.tx_dirty=false;
+    wakeup(&bt_tty.tx_dirty);
+}
+bool qbt_transport_wire_idle(void)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    bool empty=bt_tty.tx_len==0;
+    if(empty && bt_tty.tx_dirty) {
+        bt_tty.tx_dirty=false;
+        wakeup(&bt_tty.tx_dirty);
+    }
+    lck_mtx_unlock(&bt_tty_lock);
+    return empty;
+}
+void qbt_transport_finish_close(void)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    if(bt_tty.closing) {
+        bt_tty.closing=false;
+        wakeup(&bt_tty.closing);
+    }
+    lck_mtx_unlock(&bt_tty_lock);
+}
+void qbt_transport_boot_pending(void)
+{
+    lck_mtx_lock(&bt_tty_lock);
+    bt_tty.boot=-1;
+    lck_mtx_unlock(&bt_tty_lock);
 }
 static void bt_tty_termios_default(void)
 {
@@ -153,15 +189,23 @@ bool qbt_transport_active(void)
 static int bt_tty_power_on(void)
 {
     int error=0,result;
+    struct timespec timeout={30,0};
     lck_mtx_lock(&bt_tty_lock);
-    if(bt_tty.power_pending || !bt_ops.power){lck_mtx_unlock(&bt_tty_lock);return EBUSY;}
+    /* Wait for any in-flight bring-up (30 s bound as btopen/btboot) before starting power_pending. */
+    while(bt_tty.boot<0 && !error)error=msleep(&bt_tty.boot,&bt_tty_lock,PZERO|PCATCH,"btopen",&timeout);
+    if(error || bt_tty.power_pending || !bt_ops.power){lck_mtx_unlock(&bt_tty_lock);return error?error:EBUSY;}
     bt_tty.power_pending=true;bt_tty.power_result=EINPROGRESS;
     lck_mtx_unlock(&bt_tty_lock);
     error=bt_ops.power(bt_ops.context,true);
     lck_mtx_lock(&bt_tty_lock);
-    if(error){bt_tty.power_pending=false;bt_tty.power_result=error;}
-    struct timespec timeout={30,0};
+    if(error){
+        bt_tty.power_pending=false;bt_tty.power_result=error;
+    }else if(!bt_tty.power_pending && bt_tty.boot<0){
+        /* If an earlier H4 TX failure raced before transportPower took fLock and queued a fresh bring-up, wait for it. */
+        bt_tty.power_pending=true;bt_tty.power_result=EINPROGRESS;
+    }
     while(bt_tty.power_pending && !error)error=msleep(&bt_tty.power_pending,&bt_tty_lock,PZERO|PCATCH,"btpower",&timeout);
+    if(error && bt_tty.power_pending)bt_tty.power_pending=false;
     result=bt_tty.power_result;lck_mtx_unlock(&bt_tty_lock);
     return error?error:result;
 }
@@ -171,12 +215,22 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
 {
     if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] open begin pid=%d",proc_pid(p));
     lck_mtx_lock(&bt_tty_lock);
+    /* Wait up to the same 30 s bring-up bound as btopen/btboot while the worker drains a closing client (qbt_tty.patch 53670d214535). */
+    struct timespec handoff={30,0};
+    while(bt_tty.closing) {
+        int werr=msleep(&bt_tty.closing,&bt_tty_lock,PZERO|PCATCH,"bthandoff",&handoff);
+        if(werr) {
+            lck_mtx_unlock(&bt_tty_lock);
+            return werr==EWOULDBLOCK?EBUSY:werr;
+        }
+    }
     if(bt_tty.open){
         lck_mtx_unlock(&bt_tty_lock);
         if(qbt_bt_trace_enabled)BT_LOG("[bluetooth tty] open end error=%d",EBUSY);
         return EBUSY;
     }
-    bt_tty.open=true;bt_tty.closing=false;
+    bt_tty.open=true;
+    bt_tty.tx_dirty=false;
     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
     bt_tty_termios_default();
     int boot=bt_tty.boot;
@@ -201,10 +255,11 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
 static int bt_tty_close(dev_t dev __unused,int flags __unused,int devtype __unused,struct proc *p __unused)
 {
     lck_mtx_lock(&bt_tty_lock);
-    bt_tty.closing=true;
+    bt_tty.closing=(bt_tty.boot==0);
+    bt_tty.open=false;
+    bt_tty_cancel_drain();
     bt_tty_wake_readers();bt_tty_wake_writers();
     BT_LOG("[bluetooth tty] close rx_dropped=%llu",bt_tty.rx_dropped);
-    bt_tty.open=bt_tty.closing=false;
     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
     lck_mtx_unlock(&bt_tty_lock);
     bt_kick();
@@ -265,7 +320,10 @@ static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)
         error=bt_tty_io_status();
         /* This device has one writer (the daemon's HCI thread); another writer that took the room is reported, not interleaved. */
         if(!error && n>BT_TTY_FIFO-bt_tty.tx_len) error=EIO;
-        if(!error) bt_tty_fifo_put(bt_tty.tx,bt_tty.tx_head,&bt_tty.tx_len,chunk,n);
+        if(!error) {
+            bt_tty_fifo_put(bt_tty.tx,bt_tty.tx_head,&bt_tty.tx_len,chunk,n);
+            bt_tty.tx_dirty=true;
+        }
         lck_mtx_unlock(&bt_tty_lock);
         if(!error) bt_kick();
     }
@@ -286,6 +344,28 @@ static int bt_tty_select(dev_t dev __unused,int which,void *wql,struct proc *p)
     lck_mtx_unlock(&bt_tty_lock);
     return ready;
 }
+/* Wait up to 1 s (matching BtBringup.h portSend's 1000 ms TX deadline and QbtTty.c TIOCDRAIN) for the H4 queue and GENI wire to drain. */
+static int bt_tty_drain_locked(void)
+{
+    int error=bt_tty_io_status();
+    if(error || !bt_tty.tx_dirty) return error;
+    uint64_t session=bt_tty.tx_session;
+    struct timespec timeout={1,0};
+    (void)__atomic_add_fetch(&qbt_transport_drain_waiters,1u,__ATOMIC_RELEASE);
+    bt_kick();
+    while(bt_tty.tx_dirty && session==bt_tty.tx_session && !error)
+        error=msleep(&bt_tty.tx_dirty,&bt_tty_lock,PZERO|PCATCH,"btwire",&timeout);
+    (void)__atomic_sub_fetch(&qbt_transport_drain_waiters,1u,__ATOMIC_RELEASE);
+    if(session!=bt_tty.tx_session) return bt_tty_io_status();
+    return error==EWOULDBLOCK?0:error;
+}
+static void bt_tty_flush_input_locked(void)
+{
+    if(bt_tty.rx_len) {
+        bt_tty.rx_head=bt_tty.rx_len=0;
+        bt_kick();
+    }
+}
 static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __unused,struct proc *p __unused)
 {
     int error=0;
@@ -293,7 +373,12 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     switch((uint32_t)cmd) {
     case BT_TIOCGETA:
         memcpy(data,&bt_tty.termios,sizeof(bt_tty.termios));break;
-    case BT_TIOCSETA: case BT_TIOCSETAW: case BT_TIOCSETAF:
+    case BT_TIOCSETAW: case BT_TIOCSETAF:
+        error=bt_tty_drain_locked();
+        if(error) break;
+        if((uint32_t)cmd==BT_TIOCSETAF) bt_tty_flush_input_locked();
+        /* FALLTHROUGH */
+    case BT_TIOCSETA:
         /* Recorded for the next TIOCGETA. The line is fixed at 8N1 with RTS/CTS at the speed of the bring-up. */
         memcpy(&bt_tty.termios,data,sizeof(bt_tty.termios));break;
     case BT_IOSSIOSPEED: {
@@ -305,18 +390,15 @@ static int bt_tty_ioctl(dev_t dev __unused,u_long cmd,caddr_t data,int fflag __u
     }
     case BT_TIOCFLUSH: {
         int what;memcpy(&what,data,sizeof(what));
-        if(!what || (what&FREAD)) bt_tty.rx_head=bt_tty.rx_len=0;
+        if(!what || (what&FREAD)) bt_tty_flush_input_locked();
         break;
     }
     case BT_TIOCOUTQ: {int n=(int)bt_tty.tx_len;memcpy(data,&n,sizeof(n));break;}
     case BT_FIONREAD: {int n=(int)bt_tty.rx_len;memcpy(data,&n,sizeof(n));break;}
     case BT_TIOCMGET: {int lines=0x002|0x004|0x020|0x040|0x100;memcpy(data,&lines,sizeof(lines));break;}  /* DTR RTS CTS CAR DSR */
-    case BT_TIOCDRAIN: {
-        struct timespec timeout={1,0};
-        while(bt_tty.tx_len && !error && !bt_tty_io_status())error=msleep(&bt_tty.tx_len,&bt_tty_lock,PZERO|PCATCH,"btdrain",&timeout);
-        if(error==EWOULDBLOCK) error=0;
+    case BT_TIOCDRAIN:
+        error=bt_tty_drain_locked();
         break;
-    }
     case BT_TIOCEXCL: case BT_TIOCNXCL: case BT_TIOCMSET: case BT_TIOCMBIS: case BT_TIOCMBIC: case BT_TIOCSDTR: case BT_TIOCCDTR:
     case BT_FIONBIO: case BT_FIOASYNC:
         break;
@@ -359,7 +441,8 @@ static void bt_tty_node_thread(void *context __unused,wait_result_t result __unu
 static int bt_tty_boot_sysctl SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp,arg1,arg2)
-    int error=0,value;
+    int error=0,value=0;
+    if(!req->oldptr)return SYSCTL_OUT(req,&value,sizeof(value)); /* r8: size probe has no side effect */
     bt_tty_count(1);
     lck_mtx_lock(&bt_tty_lock);
     struct timespec timeout={30,0};
@@ -510,9 +593,9 @@ int qbt_transport_init(const struct qbt_transport_ops *ops)
     bt_ops=*ops;
     bool start=!bt_tty.node_thread;bt_tty.node_thread=true;
     lck_mtx_unlock(&bt_tty_lock);
-    bt_tty_register_oid(&bt_boot_oid,"piano_bt_boot",CTLTYPE_INT,bt_tty_boot_sysctl,"I","WCN7860 kernel bring-up result");
+    bt_tty_register_oid(&bt_boot_oid,"piano_bt_boot",CTLTYPE_INT|CTLFLAG_MASKED,bt_tty_boot_sysctl,"I","WCN7860 kernel bring-up result");
     bt_tty_register_oid(&bt_firmware_oid,"piano_bt_firmware",CTLTYPE_STRING,sysctl_handle_string,"A","WCN7860 firmware build label");
-    bt_tty_register_oid(&bt_power_on_oid,"piano_bt_power_on",CTLTYPE_INT,bt_tty_power_on_sysctl,"I","WCN7860 startup request");
+    bt_tty_register_oid(&bt_power_on_oid,"piano_bt_power_on",CTLTYPE_INT|CTLFLAG_MASKED,bt_tty_power_on_sysctl,"I","WCN7860 startup request");
     bt_tty_register_oid(&bt_lemask_oid, "piano_bt_lemask", CTLTYPE_INT|CTLFLAG_WR, bt_lemask_sysctl, "I",
                         "OR LE Data Length Change and PHY Update Complete into the host LE event mask (0 off, 1 on)");
     bt_tty_register_oid(&bt_lerdy_oid, "piano_bt_lerdy", CTLTYPE_INT|CTLFLAG_WR, bt_lerdy_sysctl, "I",
@@ -540,7 +623,14 @@ void qbt_transport_power_result(bool enabled,int error,const char *firmware,uint
     if(firmware) strlcpy(bt_tty.firmware,firmware,sizeof(bt_tty.firmware));
     if(enabled && !error){bt_tty.speed=speed;if(!bt_tty.open)bt_tty_termios_default();}
     bt_tty.boot=error?error:enabled?0:ENETDOWN;
-    if(!enabled || error)bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
+    if(!enabled || error) {
+        bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
+        bt_tty_cancel_drain();
+        if(!bt_tty.open && bt_tty.closing) {
+            bt_tty.closing=false;
+            wakeup(&bt_tty.closing);
+        }
+    }
     bt_tty.power_pending=false;bt_tty.power_result=error;
     BT_LOG("[bluetooth tty] power=%u error=%d firmware=%s speed=%u",enabled,error,firmware?firmware:"",speed);
     wakeup(&bt_tty.boot);

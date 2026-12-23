@@ -542,6 +542,9 @@ inline void safeOff(Bringup &b, const Hw &hw, const Options &o)
     hw.railsPut(hw.ctx, o.release);
     s.railsHeld = false;
   }
+  p.raw = nullptr;
+  p.rawCap = 0;
+  p.rawHave = 0;
   b.up = false;
 }
 
@@ -629,6 +632,9 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   Port &p = b.port;
   u = UartState();
   p.hw = &hw;
+  p.raw = nullptr;
+  p.rawCap = 0;
+  p.rawHave = 0;
   p.maxErrorPpm = o.maxClockErrorPpm;
   auto failed = [&](int step, int error) {
     u.step = -step;
@@ -758,6 +764,8 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
     u.loopEchoed = unsigned(p.rawHave);
     for (unsigned i = 0; i < sizeof pattern; ++i) u.loopMismatch += i >= p.rawHave || echo[i] != pattern[i];
     p.raw = nullptr;
+    p.rawCap = 0;
+    p.rawHave = 0;
     if (rc) return failed(kStepLoopback, rc);
     if (u.loopMismatch) return failed(kStepLoopback, kBtLoopback);
     portStopRx(p);
@@ -780,6 +788,8 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   hw.udelay(hw.ctx, 200);
   u.ios = hw.read(hw.ctx, kWinSe, kGeniIos);
   p.raw = nullptr;
+  p.rawCap = 0;
+  p.rawHave = 0;
   for (unsigned i = 0; i < 4; ++i) u.drained += unsigned(portPoll(p));
   p.evHead = p.evCount = 0;
   p.dec.reset();
@@ -793,6 +803,9 @@ inline int controllerUp(Bringup &b, const Hw &hw, const Options &o, const FwIo &
 {
   b.setup = SetupResult();
   b.port.hw = &hw;
+  b.port.raw = nullptr;
+  b.port.rawCap = 0;
+  b.port.rawHave = 0;
   PortSetup ps{&b.port, &fw};
   const SetupIo io = portSetupIo(ps);
   const int rc = qcaSetup(io, o.setup, b.setup, nvm, nvmCap);

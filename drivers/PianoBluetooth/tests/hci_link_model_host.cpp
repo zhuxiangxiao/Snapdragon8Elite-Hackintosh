@@ -176,11 +176,11 @@ static void testFramesAndMasks()
     const Packet unknown = {type, 4, 0xff, 0};
     CHECK(!h4FrameSize(unknown));
   }
-  for (uint16_t size : {1024, 1025, 65535}) {
+  for (uint16_t size : {uint16_t(H4Decoder::kMax - 4), uint16_t(H4Decoder::kMax - 3), uint16_t(65535)}) {
     Packet b = {2, 0xa5, 2, uint8_t(size), uint8_t(size >> 8)};
     CHECK(!h4FrameSize(b));
     b.resize(size_t(5) + size);
-    CHECK(h4FrameSize(b) == (size == 1024 ? 1029u : 0u));
+    CHECK(h4FrameSize(b) == (size == H4Decoder::kMax - 4 ? H4Decoder::kMax + 1 : 0u));
   }
 
   const Packet raw = {1, 1, 0x20, 8, 0x1f, 0x10, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc};

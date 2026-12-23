@@ -10,7 +10,6 @@
 //               NVM, no NVM at all, a hardware error during the download, a failing reset, a malformed version, a stop request)
 //   c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. bt_host.cpp -o /tmp/bt_host && /tmp/bt_host
 #include "BtUartRing.h"
-#include "ErhaiBtHciShim.h"
 #include "GeniUart.h"
 #include "HciH4.h"
 #include "QcaCodec.h"
@@ -264,8 +263,8 @@ static void testH4()
   CHECK(seen.ibs.size() == 2 && seen.ibs[0] == kIbsSleepInd && seen.ibs[1] == kIbsWakeInd);
   CHECK(dec.stats().resyncs == 1 && dec.stats().packets == 3 && dec.stats().ibs == 2);
   // An ACL packet longer than the buffer is skipped whole; the next packet decodes.
-  std::vector<uint8_t> big = {0x02, 0x01, 0x00, 0x00, 0x08};   // 2048 bytes
-  big.resize(big.size() + 2048, 0x55);
+  std::vector<uint8_t> big = {0x02, 0x01, 0x00, 0x00, 0x0c};   // 3072 bytes (> kMax)
+  big.resize(big.size() + 3072, 0x55);
   big.insert(big.end(), {0x04, 0x10, 0x01, 0x42});
   seen = {};
   dec.feed(big.data(), big.size(), sinkFor(seen));
@@ -797,7 +796,72 @@ static void testSetup()
     s.noBoardId = true;
     s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.bin"].size());
     SetupResult r;
-    CHECK(qcaSetup(simIo(s), SetupOptions(), r, nvm, sizeof nvm) == kSetupOk && !r.boardIdRead && !strcmp(r.nvm, "gngbtnv20.bin"));
+    CHECK(qcaSetup(simIo(s), SetupOptions(), r, nvm, sizeof nvm) == kSetupOk && !r.boardIdRead && !r.boardIdOverride &&
+          !r.nvmFallback && !strcmp(r.nvm, "gngbtnv20.bin"));
+  }
+  {
+    Sim s;   // (a) boardId == 0 + fallbackBoardId == 0x2e loads gngbtnv20.b2e
+    stock(s);
+    s.boardIdReply = 0x0000;
+    SetupOptions o;
+    o.fallbackBoardId = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
+    CHECK(r.boardIdRead && r.boardId == 0 && r.boardIdOverride && !r.nvmFallback && !strcmp(r.nvm, "gngbtnv20.b2e"));
+    CHECK(s.received[Sim::kNvm].size() == s.files["gngbtnv20.b2e"].size());
+    CHECK(r.nvmInfo.hciBefore == 0x83 && r.nvmInfo.hciAfter == 0x03);
+  }
+  {
+    Sim s;   // (a2) boardId unread or 0xffff + fallbackBoardId == 0x2e also loads gngbtnv20.b2e
+    stock(s);
+    s.noBoardId = true;
+    SetupOptions o;
+    o.fallbackBoardId = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
+    CHECK(!r.boardIdRead && r.boardIdOverride && !r.nvmFallback && !strcmp(r.nvm, "gngbtnv20.b2e"));
+
+    Sim s2;
+    stock(s2);
+    s2.boardIdReply = 0xffff;
+    SetupResult r2;
+    CHECK(qcaSetup(simIo(s2), o, r2, nvm, sizeof nvm) == kSetupOk);
+    CHECK(r2.boardIdRead && r2.boardId == 0xffff && r2.boardIdOverride && !r2.nvmFallback && !strcmp(r2.nvm, "gngbtnv20.b2e"));
+  }
+  {
+    Sim s;   // (a3) boardId == 0 + fallbackBoardId == 0 (A/B rollback) loads gngbtnv20.bin
+    stock(s);
+    s.boardIdReply = 0x0000;
+    s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.bin"].size());
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), SetupOptions(), r, nvm, sizeof nvm) == kSetupOk);
+    CHECK(r.boardIdRead && r.boardId == 0 && !r.boardIdOverride && !r.nvmFallback && !strcmp(r.nvm, "gngbtnv20.bin"));
+  }
+  {
+    Sim s;   // (b) boardId == 0 + fallbackBoardId == 0x2e with missing .b2e falls back cleanly to gngbtnv20.bin
+    stock(s);
+    s.boardIdReply = 0x0000;
+    s.files.erase("gngbtnv20.b2e");
+    s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.bin"].size());
+    SetupOptions o;
+    o.fallbackBoardId = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
+    CHECK(r.boardIdRead && r.boardId == 0 && !r.boardIdOverride && r.nvmFallback && !strcmp(r.nvm, "gngbtnv20.bin"));
+    CHECK(s.received[Sim::kNvm].size() == s.files["gngbtnv20.bin"].size());
+  }
+  {
+    Sim s;   // (c) non-zero boardId takes precedence over fallbackBoardId
+    stock(s);
+    s.boardIdReply = 0x000b;
+    s.files["gngbtnv20.b0b"] = makeNvm(true, 0x83, 0x01);
+    s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.b0b"].size());
+    SetupOptions o;
+    o.fallbackBoardId = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
+    CHECK(r.boardIdRead && r.boardId == 0x0b && !r.boardIdOverride && !r.nvmFallback && !strcmp(r.nvm, "gngbtnv20.b0b"));
+    CHECK(r.nvmInfo.sleepBefore == 0x01 && r.nvmInfo.sleepAfter == 0x00);
   }
   {
     Sim s;   // a hardware error in the middle of the rampatch (an ELF: the error is the reply to the last segment's wait)
@@ -988,268 +1052,6 @@ static void testRadioRssi()
   }
 }
 
-static void testPawrAndLeAclPbAndErhaiShim()
-{
-  // 1. Unconditional PAwR bit 40 protection unless 0x2003 supports PAwR (leFeatures[5] & 0x18).
-  {
-    H4LeMaskPatcher p;
-    std::vector<uint8_t> cmd = {kH4Command, 0x01, 0x20, 8, 0x1f, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
-    std::vector<H4LeMaskPatcher::Seen> seen;
-    p.patch(cmd.data(), cmd.size(), false, [&](const H4LeMaskPatcher::Seen &x) { seen.push_back(x); });
-    CHECK(seen.size() == 1 && seen[0].from == 0x000001000000101full && seen[0].to == 0x101full);
-    CHECK(cmd[9] == 0x00 && p.stats().pawrCleared == 1 && p.stats().patched == 1);
-
-    // WCN7860 0x2003 features: leFeatures[5] = 0x65 (no 0x18 PAwR bits) -> bit 40 still cleared, DLE/PHY added when enabled=true.
-    const uint8_t evGanges[] = {0x0e, 12, 1, 0x03, 0x20, 0x00, 0xff, 0x09, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00};
-    p.onEvent(evGanges, sizeof evGanges);
-    cmd = {kH4Command, 0x01, 0x20, 8, 0x1f, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
-    seen.clear();
-    for (size_t i = 0; i < cmd.size(); ++i)
-      p.patch(cmd.data() + i, 1, true, [&](const H4LeMaskPatcher::Seen &x) { seen.push_back(x); });
-    CHECK(seen.size() == 1 && seen[0].from == 0x000001000000101full && seen[0].to == 0x185full && p.stats().pawrCleared == 2);
-
-    // Controller with PAwR support (leFeatures[5] & 0x18): preserve bit 40.
-    const uint8_t evPawr[] = {0x0e, 12, 1, 0x03, 0x20, 0x00, 0xff, 0x09, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00};
-    p.onEvent(evPawr, sizeof evPawr);
-    cmd = {kH4Command, 0x01, 0x20, 8, 0x1f, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
-    seen.clear();
-    p.patch(cmd.data(), cmd.size(), true, [&](const H4LeMaskPatcher::Seen &x) { seen.push_back(x); });
-    CHECK(seen.size() == 1 && seen[0].to == 0x000001000000185full && p.stats().pawrCleared == 2);
-
-    // HCI_Reset resets learned 0x2003 features -> PAwR bit 40 cleared again.
-    const uint8_t resetCmd[] = {kH4Command, 0x03, 0x0c, 0x00};
-    std::vector<uint8_t> r = {resetCmd[0], resetCmd[1], resetCmd[2], resetCmd[3]};
-    p.patch(r.data(), r.size(), true, [&](const H4LeMaskPatcher::Seen &) {});
-    cmd = {kH4Command, 0x01, 0x20, 8, 0x1f, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
-    seen.clear();
-    p.patch(cmd.data(), cmd.size(), true, [&](const H4LeMaskPatcher::Seen &x) { seen.push_back(x); });
-    CHECK(seen.size() == 1 && seen[0].to == 0x185full && p.stats().pawrCleared == 3);
-  }
-
-  // 2. LE ACL TX PB=0b10 -> 0b00 normalization on active LE handles (byte-by-byte split).
-  {
-    H4LeAclPbPatcher pb;
-    const uint8_t leConn[] = {0x3e, 0x05, 0x0a, 0x00, 0x40, 0x00, 0x01};   // LE Enhanced Conn Complete, status=0, handle=0x0040
-    pb.onEvent(leConn, sizeof leConn);
-    uint8_t stream[] = {
-      kH4Acl, 0x40, 0x20, 0x02, 0x00, 0xaa, 0xbb,   // LE handle 0x0040 PB=0b10 -> rewritten to 0x00
-      kH4Acl, 0x01, 0x20, 0x02, 0x00, 0xcc, 0xdd,   // BR/EDR handle 0x0001 PB=0b10 -> untouched
-      kH4Acl, 0x40, 0x10, 0x01, 0x00, 0xee,         // LE handle 0x0040 PB=0b01 -> untouched
-    };
-    for (size_t i = 0; i < sizeof stream; ++i) pb.patch(stream + i, 1);
-    CHECK(stream[2] == 0x00 && stream[9] == 0x20 && stream[16] == 0x10 && pb.stats().patched == 1);
-    const uint8_t disc[] = {0x05, 0x04, 0x00, 0x40, 0x00, 0x13};
-    pb.onEvent(disc, sizeof disc);
-    uint8_t after[] = {kH4Acl, 0x40, 0x20, 0x01, 0x00, 0x55};
-    pb.patch(after, sizeof after);
-    CHECK(after[2] == 0x20 && pb.stats().patched == 1);
-  }
-
-  // 3. ErhaiBtHciShim smoke check (BCM4355 VSC, PAwR, LE ACL PB=0b10 -> 0b00, 0x3e/0x04 -> 0x07/0x0c).
-  {
-    ErhaiBtHciShim shim;
-    shim.resetController();
-    std::vector<uint8_t> vscTx = {0x01, 0x79, 0xfc, 0x00};
-    size_t pos = 0;
-    const int action = shim.pullFrame([&](uint8_t *dst, uint32_t max) -> uint32_t {
-      const size_t n = (vscTx.size() - pos < max) ? (vscTx.size() - pos) : size_t(max);
-      if (n) std::memcpy(dst, vscTx.data() + pos, n);
-      pos += n;
-      return uint32_t(n);
-    });
-    CHECK(action == 2 && shim.vscCount == 1);
-    std::vector<uint8_t> rxOut;
-    shim.drainRx([&](const uint8_t *b, size_t l) -> size_t {
-      rxOut.insert(rxOut.end(), b, b + l);
-      return l;
-    });
-    CHECK(rxOut.size() >= 8 && rxOut[0] == 0x04 && rxOut[1] == 0x0e && rxOut[4] == 0x79 && rxOut[5] == 0xfc &&
-          rxOut[6] == 0x00 && rxOut[7] == ErhaiBtHciShim::kBcm4355ChipId);
-
-    // Feed 0x3e/0x0a conn + 0x3e/0x04 remote features -> expects 0x07 + 0x0c injected.
-    const uint8_t rxStream[] = {
-      0x04, 0x3e, 0x13, 0x01, 0x00, 0x41, 0x00, 0x00, 0x01, 1, 2, 3, 4, 5, 6, 0x18, 0, 0, 0, 0x2a, 0, 0x00,
-      0x04, 0x3e, 0x0c, 0x04, 0x00, 0x41, 0x00, 0x20, 0x00, 0, 0, 0, 0, 0, 0,
-    };
-    rxOut.clear();
-    shim.forwardRealRx(rxStream, sizeof rxStream, [&](const uint8_t *b, size_t l) -> size_t {
-      rxOut.insert(rxOut.end(), b, b + l);
-      return l;
-    });
-    shim.drainRx([&](const uint8_t *b, size_t l) -> size_t {
-      rxOut.insert(rxOut.end(), b, b + l);
-      return l;
-    });
-    CHECK(shim.isLeHandle(0x0041) && rxOut.size() > sizeof rxStream);
-
-    // Feed LE Set Event Mask with PAwR bit 40 set (byte 5 bit 0 = 0x01) -> stripped & pawrCleared incremented.
-    const uint8_t leMaskTx[] = {0x01, 0x01, 0x20, 8, 0x1f, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00};
-    size_t mpos = 0;
-    const int maskAct = shim.pullFrame([&](uint8_t *dst, uint32_t max) -> uint32_t {
-      const size_t n = (sizeof(leMaskTx) - mpos < max) ? (sizeof(leMaskTx) - mpos) : size_t(max);
-      if (n) std::memcpy(dst, leMaskTx + mpos, n);
-      mpos += n;
-      return uint32_t(n);
-    });
-    CHECK(maskAct == 1 && shim.pawrCleared == 1 && (shim.lastLeMaskTo & (1ULL << 40)) == 0 && (shim.txBuf[9] & 0x01u) == 0);
-
-    // 3b. Oversized RX ACL/ISO frames (> kMaxRxFrameBytes) drain payload via rxFramer.skip without
-    // misinterpreting embedded 0x04/0x05 look-alike bytes or injecting queued events mid-frame.
-    {
-      ErhaiBtHciShim s2;
-      s2.resetController();
-      const uint8_t conn41[] = {
-        0x04, 0x3e, 0x13, 0x01, 0x00, 0x41, 0x00, 0x00, 0x01, 1, 2, 3, 4, 5, 6, 0x18, 0, 0, 0, 0x2a, 0, 0x00,
-      };
-      s2.forwardRealRx(conn41, sizeof conn41, [](const uint8_t *, size_t l) { return l; });
-      CHECK(s2.isLeHandle(0x0041) && s2.rxAtBoundary());
-
-      // Oversized ACL frame: payload = 2100 B (total 2105 > 2069), containing a fake Disconnection Complete for 0x0041.
-      std::vector<uint8_t> bigAcl(5 + 2100, 0xaa);
-      bigAcl[0] = 0x02; bigAcl[1] = 0x41; bigAcl[2] = 0x00;
-      bigAcl[3] = uint8_t(2100 & 0xff); bigAcl[4] = uint8_t(2100 >> 8);
-      const uint8_t fakeDisc[] = {0x04, 0x05, 0x04, 0x00, 0x41, 0x00, 0x13};
-      std::memcpy(bigAcl.data() + 5, fakeDisc, sizeof fakeDisc);
-      std::memcpy(bigAcl.data() + 1024, fakeDisc, sizeof fakeDisc);
-
-      // Feed first 600 bytes -> mid-skip, NOT at boundary, handle 0x0041 MUST stay active!
-      std::vector<uint8_t> forwarded;
-      s2.forwardRealRx(bigAcl.data(), 600, [&](const uint8_t *b, size_t l) {
-        forwarded.insert(forwarded.end(), b, b + l);
-        return l;
-      });
-      CHECK(!s2.rxAtBoundary() && s2.rxFramer.skip == 2100 - 595 && s2.isLeHandle(0x0041));
-
-      // Append a real Disconnection Complete right after the 2100-byte payload.
-      std::vector<uint8_t> rest(bigAcl.begin() + 600, bigAcl.end());
-      rest.insert(rest.end(), fakeDisc, fakeDisc + sizeof fakeDisc);
-      s2.forwardRealRx(rest.data(), rest.size(), [&](const uint8_t *b, size_t l) {
-        forwarded.insert(forwarded.end(), b, b + l);
-        return l;
-      });
-      CHECK(s2.rxAtBoundary() && !s2.isLeHandle(0x0041) && forwarded.size() == bigAcl.size() + sizeof fakeDisc);
-
-      // Oversized ISO frame (0x05, length 2200 in bits 0..13 with flags in bits 14..15) also drains cleanly.
-      s2.addLeHandle(0x0042);
-      std::vector<uint8_t> bigIso(5 + 2200, 0x55);
-      bigIso[0] = 0x05; bigIso[1] = 0x42; bigIso[2] = 0x00;
-      const uint16_t isoHdrLen = uint16_t(2200 | 0x8000u);
-      bigIso[3] = uint8_t(isoHdrLen & 0xff); bigIso[4] = uint8_t(isoHdrLen >> 8);
-      const uint8_t fakeDisc42[] = {0x04, 0x05, 0x04, 0x00, 0x42, 0x00, 0x13};
-      std::memcpy(bigIso.data() + 12, fakeDisc42, sizeof fakeDisc42);
-      s2.forwardRealRx(bigIso.data(), bigIso.size(), [](const uint8_t *, size_t l) { return l; });
-      CHECK(s2.rxAtBoundary() && s2.isLeHandle(0x0042));
-    }
-
-    // 3c. Enhanced SCO path normalization (0x043d / 0x043e), random Own_Address_Type stripping, and enableLeMaskPatch vs enableLeReadyEvents.
-    {
-      ErhaiBtHciShim s3;
-      s3.resetController();
-      auto feedTx = [&](const std::vector<uint8_t> &pkt) {
-        size_t p = 0;
-        const int act = s3.pullFrame([&](uint8_t *dst, uint32_t max) -> uint32_t {
-          const size_t n = (pkt.size() - p < max) ? (pkt.size() - p) : size_t(max);
-          if (n) std::memcpy(dst, pkt.data() + p, n);
-          p += n;
-          return uint32_t(n);
-        });
-        CHECK(act == 1 && s3.txHave == pkt.size());
-        std::vector<uint8_t> out(s3.txBuf, s3.txBuf + s3.txHave);
-        s3.consumeForwarded();
-        return out;
-      };
-
-      // 0x043d (59 B params): inPath=0x01 (PCM) -> forced to 0x00 + fmt/msb/unit cleared; outPath=0xff (test) preserved.
-      std::vector<uint8_t> sco59(4 + 59, 0);
-      sco59[0] = 0x01; sco59[1] = 0x3d; sco59[2] = 0x04; sco59[3] = 59;
-      sco59[4 + 46] = 0xaa; sco59[4 + 48] = 0xbb; sco59[4 + 50] = 0x01; sco59[4 + 52] = 0x08;
-      sco59[4 + 47] = 0xcc; sco59[4 + 49] = 0xdd; sco59[4 + 51] = 0xff; sco59[4 + 53] = 0x09;
-      auto out59 = feedTx(sco59);
-      CHECK(out59[4 + 50] == 0x00 && out59[4 + 52] == 0x00 && out59[4 + 46] == 0x00 && out59[4 + 48] == 0x00);
-      CHECK(out59[4 + 51] == 0xff && out59[4 + 53] == 0x09 && out59[4 + 47] == 0xcc);
-
-      // 0x043e (63 B params, base=4): both paths PCM -> normalized to HCI 0x00.
-      std::vector<uint8_t> sco63(4 + 63, 0);
-      sco63[0] = 0x01; sco63[1] = 0x3e; sco63[2] = 0x04; sco63[3] = 63;
-      sco63[4 + 4 + 50] = 0x02; sco63[4 + 4 + 52] = 0x10;
-      sco63[4 + 4 + 51] = 0x00; sco63[4 + 4 + 53] = 0x10;
-      auto out63 = feedTx(sco63);
-      CHECK(out63[4 + 4 + 50] == 0x00 && out63[4 + 4 + 52] == 0x00 && out63[4 + 4 + 51] == 0x00 && out63[4 + 4 + 53] == 0x00);
-
-      // Random address stripping before 0x2005 / 0x2035, then preserved once programmed, and 0x200c boolean clamping.
-      std::vector<uint8_t> scan7 = {0x01, 0x0b, 0x20, 7, 0x01, 0x10, 0x00, 0x10, 0x00, 0x01, 0x00};
-      CHECK(feedTx(scan7)[4 + 5] == 0x00);
-      std::vector<uint8_t> extAdv25(4 + 25, 0);
-      extAdv25[0] = 0x01; extAdv25[1] = 0x36; extAdv25[2] = 0x20; extAdv25[3] = 25;
-      extAdv25[4 + 0] = 2; extAdv25[4 + 10] = 0x03;  // handle 2, RPA-or-random 0x03 -> stripped to 0x02
-      CHECK(feedTx(extAdv25)[4 + 10] == 0x02);
-      // Program per-set random address for handle 2 (0x2035), verify preserved, then remove set (0x203c) -> stripped again.
-      std::vector<uint8_t> setAdvRand = {0x01, 0x35, 0x20, 7, 2, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc6};
-      (void)feedTx(setAdvRand);
-      CHECK(feedTx(extAdv25)[4 + 10] == 0x03);
-      (void)feedTx({0x01, 0x3c, 0x20, 1, 2});
-      CHECK(feedTx(extAdv25)[4 + 10] == 0x02);
-      // Program global LE random address (0x2005) -> 0x200b/0x2041/0x2043 keep random bit; 0x200c clamps >1 to 1.
-      (void)feedTx({0x01, 0x05, 0x20, 6, 1, 2, 3, 4, 5, 0xc0});
-      CHECK(feedTx(scan7)[4 + 5] == 0x01);
-      auto clamped = feedTx({0x01, 0x0c, 0x20, 2, 0x05, 0x09});
-      CHECK(clamped[4] == 1 && clamped[5] == 1);
-
-      // Decoupled enableLeMaskPatch vs enableLeReadyEvents:
-      s3.resetController();
-      s3.enableLeMaskPatch = false;
-      s3.enableLeReadyEvents = true;
-      auto maskNoPatch = feedTx({0x01, 0x01, 0x20, 8, 0x1f, 0x00, 0, 0, 0, 0x01, 0, 0});
-      // PAwR bit 40 is still stripped, while DLE (0x40) and PHY (0x08 in byte 1) are NOT forced in when enableLeMaskPatch=false!
-      CHECK(maskNoPatch[4] == 0x1f && maskNoPatch[5] == 0x00 && (maskNoPatch[9] & 0x01u) == 0);
-    }
-
-    // 3d. H4LeAclPbPatcher removes reused BR/EDR (0x03) & SCO (0x2c) handles and skips inter-packet IBS bytes without resyncs.
-    {
-      H4LeAclPbPatcher pb2;
-      const uint8_t leConn[] = {0x3e, 0x05, 0x01, 0x00, 0x12, 0x00, 0x00};
-      pb2.onEvent(leConn, sizeof leConn);
-      const uint8_t brConn[] = {0x03, 11, 0x00, 0x12, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00};
-      pb2.onEvent(brConn, sizeof brConn);  // Handle 0x0012 reused by BR/EDR!
-      uint8_t txWithIbs[] = {kIbsWakeInd, kIbsWakeAck, kH4Acl, 0x12, 0x20, 0x01, 0x00, 0x99, kIbsSleepInd};
-      pb2.patch(txWithIbs, sizeof txWithIbs);
-      CHECK(txWithIbs[4] == 0x20 && pb2.stats().patched == 0 && pb2.stats().resyncs == 0);
-
-      pb2.onEvent(leConn, sizeof leConn);
-      const uint8_t scoConn[] = {0x2c, 17, 0x00, 0x12, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 0, 0, 0, 0, 0, 0, 0};
-      pb2.onEvent(scoConn, sizeof scoConn);
-      pb2.patch(txWithIbs, sizeof txWithIbs);
-      CHECK(txWithIbs[4] == 0x20 && pb2.stats().patched == 0 && pb2.stats().resyncs == 0);
-    }
-  }
-  // 4. boardIdOverride selects board-specific NVM (.b2e) when hardware board id is absent/zero, with .bin fallback.
-  {
-    static uint8_t nvm[16384];
-    {
-      Sim s;
-      stock(s);
-      s.noBoardId = true;
-      SetupOptions o;
-      o.boardIdOverride = 0x2e;
-      SetupResult r;
-      CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
-      CHECK(!r.boardIdRead && r.boardId == 0 && !strcmp(r.nvm, "gngbtnv20.b2e") && r.nvmByOverride && !r.nvmFallback);
-    }
-    {
-      Sim s;
-      stock(s);
-      s.noBoardId = true;
-      s.files.erase("gngbtnv20.b2e");
-      s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.bin"].size());
-      SetupOptions o;
-      o.boardIdOverride = 0x2e;
-      SetupResult r;
-      CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
-      CHECK(!strcmp(r.nvm, "gngbtnv20.bin") && !r.nvmByOverride && r.nvmFallback);
-    }
-  }
-}
-
 int main()
 {
   testSurveyGates();
@@ -1266,7 +1068,6 @@ int main()
   testCodec();
   testSetup();
   testRcgTable();
-  testPawrAndLeAclPbAndErhaiShim();
   if (failures) {
     std::printf("bt_host: %d failure(s)\n", failures);
     return 1;

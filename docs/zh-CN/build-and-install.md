@@ -33,7 +33,7 @@
 | 输入 | 获取渠道 | 用途 |
 | --- | --- | --- |
 | macOS 27.3（`26C5035r`）UniversalMac IPSW | Apple 官方下载 | 提取基础 KernelCache（`kc273-mac17j.bin`）与系统 DMG 模板（构建 Data Seed） |
-| `MacOSX.sdk`（推荐 `MacOSX26.1.sdk` 或 Xcode 16+ SDK） | 从用户自备 Apple Xcode / Command Line Tools 提取 | 编译原生 kext 与 `NativeAdrenoMetalV2.bundle`（仅需头文件与 `.tbd` stub） |
+| `MacOSX.sdk`（推荐 `MacOSX26.1.sdk` 或 Xcode 16+ SDK） | **无需拥有 Mac**：可在纯 Linux 上直接从 Apple 官方 Command Line Tools `.pkg` 解包提取，或直接下载本仓 GitHub Actions `Build Artifacts` 产物跳过本地编译 | 编译原生 kext 与 `NativeAdrenoMetalV2.bundle`（仅需头文件与 `.tbd` stub） |
 | 平板原厂固件（`vendor_a` / `odm_a`） | 从自己平板备份或官方同版本 OTA 提取 | 提取 Adreno 830 GPU 固件（`gen80000_sqe.fw` 等）与 Wi-Fi/BT/传感器固件 |
 
 ---
@@ -211,10 +211,13 @@ ALLOW_HIGH_JOBS=1 JOBS="$JOBS" AUTO_FETCH_MESA=1 \
 - `metal-v2/build-bundle/NativeAdrenoMetalV2.cdhash`（记下 40 位 hex 作为 `BUNDLE_CDHASH`）
 - `metal-v2/build-bundle/f1-stageA-nmv2.manifest.txt`
 
+> [!TIP]
+> 也可以直接从本仓库 GitHub Actions（`Build Artifacts`）下载已 4K 签名的 `NativeAdrenoMetalV2.bundle` 与 `CDHash` 跳过本步。注意：`.github/workflows/build-artifacts.yml` 的 `metal-v2-bundle` 任务选用 `macos-15` 仅是为了在公共 CI 上借用 runner 预装的 `MacOSX.sdk`，**并非需要 macOS 才能构建**——本地纯 Linux 执行上方 `build-bundle-f1-a830-debian.sh` 已 100% 跑通。
+
 ### 第 6 步：制作 Data Seed 与 Trustcache
 
 > [!NOTE]
-> `make-k273-data-seed-linux.sh` 需要内核模块 `apfs-dkms` 与 `losetup` 挂载 APFS 镜像，请在**加载了 `apfs-dkms` 的 Linux 宿主机**上以 `sudo` 执行（无法在无特权 `docker run` 容器内直接 loop 挂载）。
+> 本步全程在 **纯 Linux** 完成（无需 macOS）：`make-k273-data-seed-linux.sh` 仅依赖内核模块 `apfs-dkms` 与 `losetup` 挂载 APFS 镜像，请在**加载了 `apfs-dkms` 的 Linux 宿主机**（或带 `--privileged` 且宿主机已加载 `apfs-dkms` 的容器内）以 `sudo` 执行。
 
 ```bash
 # 1. 在 Linux 宿主机用 mkapfs + apfs-dkms 从 27.3 系统 DMG 生成独立 Data Seed
@@ -279,9 +282,10 @@ python3 tooling/adt/make-piano-adt.py out/adt/piano.adt \
   --data --trust
 ```
 
-2. **打包 120 Hz RAM 启动镜像**（首次测试一律 `PIANO_DATA_PERSIST=0`，零写入）：
+2. **打包 120 Hz RAM 启动镜像**（首次测试一律 `PIANO_DATA_PERSIST=0` 零写入；**必须设置 `PIANO_FW_ADDON=1`** 以打入音频 `fs19xx.fsm` 与视频 VPU 固件，缺省会导致进桌面无声音/无硬解）：
 
 ```bash
+PIANO_FW_ADDON=1 \
 PIANO_DATA_PERSIST=0 \
 python3 tooling/bootimg/build-ram-images.py \
   --fd out/fd/piano-uefi-A-bundled.fd \

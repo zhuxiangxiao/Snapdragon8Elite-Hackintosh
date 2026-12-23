@@ -60,7 +60,7 @@ esac
     for value in ('5', '-1'):
         r, log = run(boot=value)
         assert r.returncode == 1 and 'transport_not_ready=1' in r.stdout
-        assert log.count('sysctl -n machdep.piano_bt_boot') == 4
+        assert log.count('sysctl -n machdep.piano_bt_boot') == 15
         assert not any('bootstrap' in s or 'kickstart' in s for s in log)
     r, log = run(mount=1)
     assert r.returncode == 1 and not any('bootstrap' in s or 'kickstart' in s for s in log)

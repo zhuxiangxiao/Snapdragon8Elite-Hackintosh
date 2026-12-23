@@ -267,6 +267,7 @@ def extract_from_image(image_path):
 DEFAULT_ADT_DIFF_ALLOW = frozenset({
     "/:serial-number",
     "/:mlb-serial-number",
+    "/arm-io/piano-bt:bt-address",
     "/chosen:mac-address-wifi0",
     "/chosen:nvram-proxy-data",
     "/chosen:piano-boot-args-ram",

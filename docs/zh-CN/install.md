@@ -258,6 +258,30 @@ IPSW → 输入 seed 脚本与容器化环境仍在 TASK-REPRO-001 中进行。
 自动化分区 / 安装脚本（`detect-layout.py` / `plan.py` /
 `apply.sh`）尚未发布，发布前不会写入任何分区。
 
+### 6.1 已装机老用户一键热升级（免重刷系统卷）
+
+已装机老用户无需重刷系统卷即可升级到新运行时，三步：
+
+1. 解锁历史手工不可变标志：
+
+   ```bash
+   sudo chflags -R nouchg,noschg /private/var/piano /usr/local/libexec/piano-*
+   ```
+
+2. 首次或系统大版本更新后，用本机原生 MenuBarAgent 预置灵动岛（bindfs 零系统卷写入、不触 TrustCache）：
+
+   ```bash
+   sudo ./tooling/native/piano-bluetooth/install-dynamic-island.sh --binary <原生MenuBarAgent路径> --mode bindfs
+   ```
+
+   回滚：`sudo umount /System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS`
+
+3. 一键同步（PianoStatus 为 Aqua LaunchAgent，重登桌面自动拉起，**勿 `launchctl bootstrap`**）：
+
+   ```bash
+   sudo ./tooling/userland/sync-runtime.sh --apply --gpu-bundle <GPU目录> --bt-runtime-dir <BT运行时目录> --piano-status <PianoStatus产物目录> --dynamic-island <BT运行时目录>
+   ```
+
 ## 7. 当前就绪度
 
 | 项目 | 状态 |

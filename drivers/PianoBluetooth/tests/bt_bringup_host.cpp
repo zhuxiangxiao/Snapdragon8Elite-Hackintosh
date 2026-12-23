@@ -297,8 +297,54 @@ static void testRawBackpressure()
   CHECK(portPoll(gB.port) == 3 && b.rxFifo.empty());
   CHECK(capture[61] == 4 && capture[62] == 0x10 && capture[63] == 1);
   gB.port.raw = nullptr;
+  gB.port.rawCap = 0;
   gB.port.rawHave = 0;
   safeOff(gB, hw, options(3));
+}
+
+// Step 305 loopback uses Port::raw/rawCap/rawHave and must clear all three before transport handover so zero-filled
+// stream buffers never leak leading zero bytes into H4Decoder / /dev/cu.BLTH (resyncs == 0).
+static void testLoopbackClearsRaw()
+{
+  {
+    Board b;
+    const Hw hw = hwFor(b);
+    CHECK(bringUp(gB, hw, options(4), fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+    CHECK(gB.uart.loopBytes == 48 && gB.uart.loopEchoed == 48);
+    CHECK(gB.port.raw == nullptr && gB.port.rawCap == 0 && gB.port.rawHave == 0);
+    uint8_t stream[256] = {};
+    gB.port.raw = stream;
+    gB.port.rawCap = sizeof stream;
+    CHECK(!gB.port.rawHave);
+    const uint8_t evt[] = {kH4Event, kEvCommandComplete, 0x04, 0x01, 0x03, 0x0c, 0x00};
+    for (uint8_t byte : evt) b.rxFifo.push_back(byte);
+    CHECK(portPoll(gB.port) == sizeof evt && gB.port.rawHave == sizeof evt);
+    H4Decoder dec;
+    std::vector<uint8_t> pkt;
+    dec.feed(stream, gB.port.rawHave, [&](uint8_t type, const uint8_t *p, size_t len) {
+      if (p && type == kH4Event) pkt.assign(p, p + len);
+    });
+    CHECK(dec.idle() && dec.stats().resyncs == 0 && dec.stats().packets == 1);
+    CHECK(pkt.size() == sizeof evt - 1 && !memcmp(pkt.data(), evt + 1, sizeof evt - 1));
+    safeOff(gB, hw, options(4));
+    CHECK(gB.port.raw == nullptr && gB.port.rawCap == 0 && gB.port.rawHave == 0);
+  }
+  {
+    Board b;
+    b.loopCorrupt = true;
+    CHECK(bringUp(gB, hwFor(b), options(4), fwFor(b), gNvm, sizeof gNvm) == kBtLoopback);
+    CHECK(gB.port.raw == nullptr && gB.port.rawCap == 0 && gB.port.rawHave == 0);
+  }
+  {
+    Board b;
+    Options o = options(3);
+    o.loopback = false;
+    gB.port.rawCap = 48;
+    gB.port.rawHave = 48;
+    CHECK(bringUp(gB, hwFor(b), o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+    CHECK(gB.port.raw == nullptr && gB.port.rawCap == 0 && gB.port.rawHave == 0);
+    safeOff(gB, hwFor(b), o);
+  }
 }
 
 static void testAddress()
@@ -402,6 +448,7 @@ int main()
   testFaults();
   testRsc();
   testRawBackpressure();
+  testLoopbackClearsRaw();
   testAddress();
   if (failures) {
     std::printf("bt_bringup_host: %d failure(s)\n", failures);

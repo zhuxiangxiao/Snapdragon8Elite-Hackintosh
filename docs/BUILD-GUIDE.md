@@ -30,7 +30,7 @@ For the Chinese step-by-step build & install walkthrough with 3-code
 | Python | `Python 3.14.10` (3.12+ supported) |
 | Apple SDK | `MacOSX26.1.sdk` (cross target `arm64e-apple-macos14.0`) |
 | Cross wrappers | `metal-v2/bin/darwin-a830-cc`, `darwin-a830-cxx`, `darwin-a830-ld`, `metal-v2/meson-cross-darwin-arm64e.ini.in` (`MACOS_SDK`, `LLVM_BIN`, `DARWIN_LLD` env-parameterized) |
-| Linux-native vs macOS-only split | **Linux-native (no Xcode needed)**: kext builds (`tooling/k27/build-native-*.sh`, `build-native-kext.py`), KC link (`tooling/kc/build-kc-k27.sh`), Metal V2 + Mesa (`metal-v2/build-bundle-f1-a830-debian.sh`), 4K Mach-O signing (`tooling/k27/sign_macho_4k.py`), Data Seed staging (`tooling/userland/make-k273-data-seed-linux.sh`), RAM image packing (`tooling/bootimg/build-ram-images.py` + `tooling/bootimg/mkbootimg.py`).<br>**macOS-only (one-time)**: initial APFS `SystemOS` volume creation from Apple IPSW (`tooling/k273/make-systemos.sh`, uses `hdiutil`/`newfs_apfs`), or legacy macOS CI kernel build (`tooling/ci/k27-kernel.sh`). |
+| Pure-Linux vs legacy macOS paths | **100% Linux-native (no macOS / no Xcode needed)**: k27 XNU kernel (`tooling/linux/bootstrap-k27-linux.sh`), UEFI FD (`tooling/firmware/build-fd.sh`), kext builds (`tooling/k27/build-native-*.sh`, `build-native-kext.py`), KC link (`tooling/kc/build-kc-k27.sh`), Metal V2 + Mesa (`metal-v2/build-bundle-f1-a830-debian.sh`), 4K Mach-O signing (`tooling/k27/sign_macho_4k.py`), APFS Data Seed creation & staging (`tooling/userland/make-k273-data-seed-linux.sh` + `tooling/userland/stage.py`), RAM image packing (`tooling/bootimg/build-ram-images.py` + `tooling/bootimg/mkbootimg.py`).<br>**Legacy optional macOS-only helpers (not required for building or RAM-booting)**: one-time `SystemOS` volume formatting via `tooling/k273/make-systemos.sh` (`hdiutil`/`newfs_apfs`), or legacy macOS CI kernel script (`tooling/ci/k27-kernel.sh`). |
 
 ## 2. Complete Upstream Pin Matrix
 
@@ -110,7 +110,9 @@ of `FW bad` boots — see
    `metal-v2/build-bundle/NativeAdrenoMetalV2.bundle`). Set `ALLOW_HIGH_JOBS=1 JOBS=$(nproc)`
    on desktop/CI hosts.
    - GitHub Actions `.github/workflows/build-artifacts.yml` also builds and uploads
-     redistribution-safe `NativeAdrenoMetalV2.bundle` (`macos-26`) and
+     redistribution-safe `NativeAdrenoMetalV2.bundle` (uses `macos-15` runner only
+     to borrow GitHub's preinstalled `MacOSX.sdk`; local Linux builds run 100% via
+     `metal-v2/build-bundle-f1-a830-debian.sh`) and
      `kernel-k27-native.macho` / `kernel-k273-native.macho` (Linux builder container).
 6. **Trustcache & Data Seed** — stage the bundle + userland via `tooling/userland/stage.py`
    and build/stage an independent Data seed via `tooling/userland/make-k273-data-seed-linux.sh`.

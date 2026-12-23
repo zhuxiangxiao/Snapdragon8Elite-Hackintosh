@@ -361,12 +361,13 @@ Chain (evidence: `docs/data-store.md` §9, `docs/data-store.md` §7,
    from an IPSW** — the install was made once, offline, and its Data
    volume extracted as `out/inputs/scratch-data.img`. This is the
    largest open-source gap in this chain (see §13.4).
-2. **Staging** — `tooling/k27/stage-soft-metal.py` (macOS-only: mounts
-   the APFS volume read-write) copies the input seed, puts the Metal
-   plugin into `/Library/GPUBundles` (IOGPU's first search directory;
-   `/Library` is a firmlink into Data), edits the boot job, and
-   prepends a trust module. `tooling/userland/stage.py` stages the
-   userland files the same way, with `--gpu-bundle` as one more unit.
+2. **Staging** — current pure-Linux path uses
+   `tooling/userland/make-k273-data-seed-linux.sh` (`mkapfs` + `apfs-dkms`) and
+   `tooling/userland/stage.py --gpu-bundle` to put the Metal plugin into
+   `/Library/GPUBundles` (IOGPU's first search directory; `/Library` is a
+   firmlink into Data), update the boot job, and prepend a trust module.
+   (Historical note: `tooling/k27/stage-soft-metal.py` was the legacy macOS-only
+   staging helper prior to Linux `apfs-dkms` support.)
 3. **Pinning** — `tooling/persist/base-seed.py pin --seed --trust`
    records the pair in `out/persistent/installed.json` / `base-seed.json`.
    The seed identity is SHA-256 over `SHNGSEED2`, the logical size,
@@ -441,8 +442,10 @@ IPSW→input-seed extraction script.
    Data-volume extraction were one-off manual steps; a first-time
    teammate cannot reproduce `out/inputs/scratch-data.img` from the
    repo alone.
-2. **APFS staging is macOS-only (MEDIUM).** Seed-mode staging mounts
-   APFS on a Mac; only the `--live` layer path runs on Debian.
+2. **APFS seed staging on Linux (RESOLVED).** Superseded by
+   `tooling/userland/make-k273-data-seed-linux.sh` (`mkapfs` + `apfs-dkms`) and
+   `tooling/userland/stage.py`; macOS is no longer required for Data seed
+   creation or staging (only legacy `stage-soft-metal.py` still requires macOS).
 3. **candidate-r2 layer invocation unrecorded (MEDIUM).** Whether
    candidate-r2/fix14-21g used `--layer` or a restaged seed is not
    in the current checkout's records.
@@ -514,6 +517,21 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `oss_audit_source_changes[drivers/NativeGopDisplay/tests/gop_host.cpp]` (`drivers/NativeGopDisplay/tests/gop_host.cpp`): `45a08e3e23d9e86dec3cde72506026aea8a493333996c63bac1005bb7de89995` -> `b2d74c1e4fa3fcf02d43333861b92e28298a71ec6c93ed80e376b8af7f0e41b7` (Class A, `committed`)
 - `oss_audit_source_changes[configs/profiles/piano-120hz-v2.toml]` (`configs/profiles/piano-120hz-v2.toml`): `2db17fe45a2fdda83781d2c5d7f69e9269cd4507fe73f02b5bc6d1e6a1f786ad` -> `4bc8490bda465aa132905b61eb26c3492a0fc684b2db16d342a045e9f2719fe0` (Class A, `committed`)
 
+
+### DMA4 hardware cursor and swap retirement
+
+Hashes below cover the merge with upstream `a497e76`. The standalone branch predates the empty DisplayHold fix. Its `NativeGopDisplay.cpp` hash is `75533dde243ef3e60cb2d2d6c6006c39869652f552700da617a47917af687035`.
+
+| Path | Old SHA-256 | New SHA-256 | Source | Class | Status |
+| --- | --- | --- | --- | --- | --- |
+| `drivers/NativeGopDisplay/GopCompose.h` | `ae8b1761001ab6a03161646ea1ad9250c6addb747d5a7598a88855bac03fca52` | `82a43ccfe74574ea4e159c8296951dd7d455e60e62e3b298a3aebc7775ec2c79` | public-main | A | committed |
+| `drivers/NativeGopDisplay/NativeGopDisplay.cpp` | `b61597d31b8b1af6487413d711327610791f20281fdf1adc3e754d0fd10d2dd4` | `9792c1604422ada1746dfc8c05d312ad14b10ae1e942ce9953204129d8565b41` | public-main | A | committed |
+| `drivers/NativeGopDisplay/SwapChainTimeline.h` | `64fffdc46c6d1759afc3da01c26b60e32da9cdec463f3ab38a050a9e3ab63ab4` | `d1eb5569b37566ae84b9ff7413166a1f942575ea1367833d80a21effbd5a50a2` | public-main | A | committed |
+| `drivers/NativeGopDisplay/tests/gop_host.cpp` | `cf9a5187b22638b1ac04c54c414a4a0a30c24cb2b66bb2f1fb73689c493d3ed4` | `4405d4ead0fef4ae2ee87a7c0f9c65fa806e456dd6822939403ac1702157ee09` | public-main | A | committed |
+| `drivers/NativeGopDisplay/tests/swap-timeline.cpp` | `0ca862b6d36d9337f630c46f3f6b8dd14dec5967030cef5fe8793eb4f3f72b87` | `096ab4ecec1111b631b7c46c289988bc944c4d9976daaf5fd1a7c87c0253760d` | public-main | A | committed |
+| `drivers/PianoDpu/DpuFlip.h` | `af2a9d48e6b4ae41f726a3665d4d76471696931fd0af01d8dd199a9f113d3c16` | `f53b34bc12aa1cbe8209970fb9aaa1dd731537114e0e670f6590ed285d53d974` | public-main | A | committed |
+| `drivers/PianoDpu/tests/dpu_flip_host.cpp` | `5b8b7e8da8ea8903f30df1f4bad4e696e4ac8f692f0c3ebe72b8d2f1c896c35d` | `2980c5cd3aa0e0dd90d191090b4b54ba6c9040267d2530ca28732619000985ca` | public-main | A | committed |
+
 ### 2026-12-22 Linear Scanout Flex, Guarded DMA4 Cursor, Touch Firmware Packaging & Default Threshold Sync
 - `oss_audit_source_changes[drivers/NativeGopDisplay/tests/gop_host.cpp]` (`drivers/NativeGopDisplay/tests/gop_host.cpp`): `b2d74c1e4fa3fcf02d43333861b92e28298a71ec6c93ed80e376b8af7f0e41b7` -> `cf9a5187b22638b1ac04c54c414a4a0a30c24cb2b66bb2f1fb73689c493d3ed4` (Class A, `committed`)
 - `oss_audit_source_changes[tooling/k27/build-native-piano-touch.sh]` (`tooling/k27/build-native-piano-touch.sh`): `75a1afb9e2c454b49280874f94ee87c3cb576b0a284a2f49c46b8be6302730bf` -> `b48b482c8634443f61a89b1a063a7ce5965c594dd269d590f93ebdd1d3c3900c` (Class A, `committed`)
@@ -560,6 +578,9 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `docs/BUILD-GUIDE.md`: `d38e8622b22da8cbe141ebd2eeb508cf923e2d7f9850f43aca38cfde82eeb5e6` -> `e8537e825f72e85dc7ed6cae22e0b16fe61a90716764d349ef517a5e303dcd80` (Class A, `committed`)
 - `README.md`: `9f2c4dc3a33a46674b096054d2d27c8635596da1cd48b86fe754d4bb9f2440b5` -> `35c15b6d5da744b2051059ff19cf319bd61380ac74de7b12628a0e469cfcaa69` (Class A, `committed`)
 
+### 2026-12-23 v0.7.1 Gate 6B BT MAC Allowlist Sync
+- `tools/check-kc-gates.py`: `eecbe69a4b15fe1994aee94d2118d58a09bdd76c12be0022bb80249fcbc032c5` -> `04f6970c0f14745acaa4a1e02b76f0e6652a02b5713aec2bec81e7ca4ece703d` (Class A, `committed`) — add per-machine `/arm-io/piano-bt:bt-address` to `DEFAULT_ADT_DIFF_ALLOW`
+
 ### 2026-12-22 Upstream `origin/main` Merge & Local Fixes Sync
 - Synced upstream `origin/main` (`3d46ba3ef7682ce54af23dc227769247db3e5e20`) including XNU `k273` patches `0011..0017` and `k273-kc/0001` Sandbox GOT rebind, GPU 512 GiB VA / compositor pacing, Metal V2 AIR async compilation, 120 Hz profile updates, and Gate 6A `serial-number`/`unique-device-id` checks.
 - Renumbered local XNU `k273` patches from `0011..0015` to `0018..0022` in `k27/patches/k273/` and `k27/patches/k273/README.md` (`0018-k273-launch-constraint-data-getters.patch` .. `0022-k273-nojop-clear-pac-b-keys.patch`).
@@ -568,3 +589,6 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 
 ### 2026-12-23 Upstream `v0.7.0+` (`a497e76`) Merge & Repro Inventory Sync
 - Merged `upstream/main` (`a497e760fb4b089efee2fcfb973ec39d3b7802c7`, v0.7.0 + PR #6) adopting upstream `drivers/PianoAuto/AndroidBrightness.h` (`7fc244b`) and `drivers/PianoAudio/BitI2c.h` (`fc3c62d`), combining `audio_host.cpp` (`testBitI2c` + `testFs19xxSoftResetFrame`), and syncing `inventory.json` (`items` + `oss_audit_source_changes`) to match all merged tracked sources.
+
+### 2026-12-23 Upstream `v0.7.1 + PR #7` (`a10a99f`) Merge & Repro Inventory Sync
+- Merged `main` (`a10a99f`, upstream `v0.7.1 + PR #7`), adopting upstream `PianoBluetooth` (`PianoBtHciShim.h`, `PianoBtUartIrq.h`, `QcaCodec.h`), `NativeAdrenoMetalV2` YCbCr 2-plane GPU shader (`GPU-004`) & descriptor fixes (`GPU-005`), `NativeGopDisplay` DMA4 cursor swap retirement fix (`PR #7`), and `PianoPower` `POWER-002`/`POWER-003` harmonized with `display_fresh`.

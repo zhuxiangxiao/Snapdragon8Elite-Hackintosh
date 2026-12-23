@@ -9,7 +9,7 @@
 #include <string.h>
 #endif
 
-#define BT_TTY_FIFO 8192u
+#define BT_TTY_FIFO 32768u
 
 /* The tty serializes access and bounds n to the available space or data. */
 static inline void bt_tty_fifo_put(uint8_t *fifo, uint32_t head, uint32_t *len, const uint8_t *data, uint32_t n)

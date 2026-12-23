@@ -143,6 +143,7 @@ static NativeAdrenoAbiSubmit request;
 static const int *gMemoryDepth;
 static unsigned gPagesUnder,gPagesOutside;
 extern "C" volatile uint32_t native_adreno_client_stats[NativeAdrenoSubmitRanges+1][6];
+extern "C" volatile uint32_t native_adreno_method_stats[21][3];   /* NativeAdrenoUserClient.cpp: per-method figures */
 #ifdef ADRENO830_MACOS
 static unsigned macosChecks;   /* UniXNU-piano: the BoMap refusal records and the mappings' figures */
 #endif
@@ -951,6 +952,22 @@ int main()
         CHECK(p.client.dispatch(NativeAdrenoMethodQuery,nullptr,0,nullptr,0,&ringclock)==kIOReturnBadArgument);
         CHECK(p.client.dispatch(99,nullptr,0,nullptr,0,&ringclock)==kIOReturnUnsupported);
         CHECK(untouched[0]==0x5a && untouched[sizeof(untouched)-1]==0x5a);
+        /* ABI numbers 17..20 are reserved without a wire record in this driver: the dispatch refuses them
+         * explicitly and the per-method figures stay in bounds (the table covers indices 0..20). */
+        static_assert(sizeof(native_adreno_method_stats)/sizeof(native_adreno_method_stats[0])==21,
+                      "the per-method stats table covers ABI method numbers 0..20");
+        const uint32_t calls17=native_adreno_method_stats[17][0],calls20=native_adreno_method_stats[20][0];
+        CHECK(p.client.dispatch(NativeAdrenoMethodSetPriority,nullptr,0,nullptr,0,&ringclock)==kIOReturnUnsupported);
+        CHECK(p.client.dispatch(NativeAdrenoMethodNote,nullptr,0,nullptr,0,&ringclock)==kIOReturnUnsupported);
+        CHECK(p.client.dispatch(NativeAdrenoMethodSubmitManifest,nullptr,0,nullptr,0,&ringclock)==kIOReturnUnsupported);
+        CHECK(p.client.dispatch(NativeAdrenoMethodGetSurfaceGen,nullptr,0,nullptr,0,&ringclock)==kIOReturnUnsupported);
+        CHECK(native_adreno_method_stats[17][0]==calls17+1 && native_adreno_method_stats[20][0]==calls20+1 &&
+              native_adreno_method_stats[17][2]==(uint32_t)kIOReturnUnsupported &&
+              native_adreno_method_stats[20][2]==(uint32_t)kIOReturnUnsupported);
+        /* The 'STAT' page contract: selector 'STAT' alongside 'FN', read-only mapping, 'ADRS' magic, version 1, 64 B. */
+        CHECK(uint32_t(NativeAdrenoStatusPageType)==0x53544154u && uint32_t(NativeAdrenoStatusPageType)!=uint32_t(NativeAdrenoFencePageType) &&
+              uint32_t(NativeAdrenoStatusPageType)!=uint32_t(NativeAdrenoScanoutType) && NativeAdrenoStatusPageMagic==0x41445253u &&
+              NativeAdrenoStatusPageVersion==1u && sizeof(NativeAdrenoSharedStatus)==64u);
         NativeAdrenoAbiBoAlloc alloc{8192,12,1};
         NativeAdrenoAbiBoAllocReply allocated{};
         CHECK(p.client.dispatch(NativeAdrenoMethodBoAlloc,&alloc,sizeof(alloc),&allocated,sizeof(allocated),&ringclock)==kIOReturnSuccess);

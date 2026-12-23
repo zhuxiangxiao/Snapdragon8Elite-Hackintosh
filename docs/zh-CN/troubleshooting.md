@@ -221,8 +221,7 @@ seed 被弄脏，同一输入在不同机器上构建结果不一致。
 
 **根因**
 
-在宿主 macOS 上运行只能在 macOS 跑的 staging 脚本或挂载
-镜像，而不是在 Linux aarch64 构建环境中构建。
+在宿主 macOS 上混用旧版 macOS staging 脚本或手动挂载修改镜像，而不是统一在纯 Linux 构建环境（`make-k273-data-seed-linux.sh` + `stage.py`）中构建。
 
 **排查命令**
 

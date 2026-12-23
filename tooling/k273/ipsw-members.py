@@ -201,7 +201,7 @@ def main():
     parser.add_argument('--url', default=URL)
     parser.add_argument('--identity', default='k114cap')
     parser.add_argument('--out', type=Path)
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     z = Zip(args.url)
     manifest = plistlib.loads(z.read('BuildManifest.plist'))
     identity = identity_of(manifest, args.identity)

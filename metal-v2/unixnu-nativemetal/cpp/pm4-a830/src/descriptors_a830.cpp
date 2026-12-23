@@ -719,7 +719,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
 
     uint32_t pitch = params->stride_bytes;
     uint32_t pitchalign = 0u; /* log2(align_bytes) - 6: 0 => 64B linear alignment */
-    uint32_t min_slice_sz = 4096u;
+    uint32_t min_slice_sz = 0u;
     uint32_t array_pitch = params->array_pitch_bytes;
     const enum nmv2_a6xx_tile_mode tile_mode =
         (params->layout == NM_LAYOUT_TILED_6_3) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
@@ -752,7 +752,8 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         pitch = t63.pixel_pitch;
         pitchalign = t63.pitchalign_rel;
         if (array_pitch == 0u) array_pitch = t63.layer_size;
-        min_slice_sz = 4096u;
+        /* Mesa fd6_view.cc:415-417: MIN_ARRAY_SLICE_OFFSET is only set for 3D views. */
+        min_slice_sz = (hw_type == NMV2_TEX_3D) ? 4096u : 0u;
     } else {
         if (pitch == 0u) {
             const uint32_t nbx = fm.is_bc ? ceil_div_u32(params->width, fm.bw) : params->width;
@@ -775,7 +776,8 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
                 array_pitch = align_up_u32(pitch * nby, 4096u);
             }
         }
-        min_slice_sz = 4096u;
+        /* Mesa fd6_view.cc:415-417: MIN_ARRAY_SLICE_OFFSET is only set for 3D views. */
+        min_slice_sz = (hw_type == NMV2_TEX_3D) ? 4096u : 0u;
     }
 
     /* Mesa fd6_format_table.c:392-397 (fd6_pipe2swap): CCU/A2D always uses WZYX when tiled,
@@ -783,7 +785,10 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
      */
     const enum nmv2_a3xx_color_swap eff_swap =
         (tile_mode != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : fm.swap;
-    const uint32_t tile_all = (fm.is_depth && tile_mode == NMV2_TILE6_3) ? 1u : 0u;
+    /* Mesa fd6_layout.c:163-173 & freedreno_layout.h:266-273: compute_tiled63_layout never
+     * falls back to linear for narrow textures or mip tails, so TILE_ALL must be 1 for every
+     * TILE6_3 surface (both color and depth) to prevent TPL1 sampling narrow levels as LINEAR. */
+    const uint32_t tile_all = (tile_mode == NMV2_TILE6_3) ? 1u : 0u;
     /* Mesa a8xx_descriptors.xml:96 & fd6_gmem.cc:464: TEX_LINE_OFFSET is in BITS (pitch * 8)! */
     const uint32_t tex_line_offset_bits = pitch * 8u;
 

@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT=/; APPLY=0; FIX_APPLE=0; CLEAN_GPU_FLOOR=0; FIX_WIFI_EN0=0
 # PIANO_BT_RUNTIME_DIR is the environment form of --bt-runtime-dir (the Bluetooth Path 1 tree to
 # publish under /private/var/piano/bluetooth-path1); an explicit flag still wins.
-GPU_BUNDLE=; THERMALD_BIN=; BT_RUNTIME_DIR=${PIANO_BT_RUNTIME_DIR:-}; HAL_BUNDLE=
-usage() { echo 'sync-runtime.sh [--root DIR] [--apply] [--gpu-bundle PATH] [--fix-apple-dir] [--clean-legacy-gpu-floor] [--fix-wifi-en0] [--thermald-bin PATH] [--bt-runtime-dir PATH] [--hal-bundle PATH]'; }
+GPU_BUNDLE=; THERMALD_BIN=; BT_RUNTIME_DIR=${PIANO_BT_RUNTIME_DIR:-}; HAL_BUNDLE=; PIANO_STATUS=; DYNAMIC_ISLAND=
+usage() { echo 'sync-runtime.sh [--root DIR] [--apply] [--gpu-bundle PATH] [--fix-apple-dir] [--clean-legacy-gpu-floor] [--fix-wifi-en0] [--thermald-bin PATH] [--bt-runtime-dir PATH] [--hal-bundle PATH] [--piano-status PATH] [--dynamic-island DIR]'; }
 while (($#)); do
   case $1 in
     --root) ROOT=$2; shift 2 ;; --apply) APPLY=1; shift ;;
@@ -13,7 +13,7 @@ while (($#)); do
     --clean-legacy-gpu-floor) CLEAN_GPU_FLOOR=1; shift ;;
     --fix-wifi-en0) FIX_WIFI_EN0=1; shift ;;
     --thermald-bin) THERMALD_BIN=$2; shift 2 ;; --bt-runtime-dir) BT_RUNTIME_DIR=$2; shift 2 ;;
-    --hal-bundle) HAL_BUNDLE=$2; shift 2 ;; -h|--help) usage; exit 0 ;;
+    --hal-bundle) HAL_BUNDLE=$2; shift 2 ;; --piano-status) PIANO_STATUS=$2; shift 2 ;; --dynamic-island) DYNAMIC_ISLAND=$2; shift 2 ;; -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -93,6 +93,34 @@ if [[ -n $THERMALD_BIN ]]; then
   fi
 fi
 if [[ -n $BT_RUNTIME_DIR ]]; then install_tree "$BT_RUNTIME_DIR" "$(target /private/var/piano/bluetooth-path1)" bluetooth-runtime; fi
+if [[ -n $PIANO_STATUS ]]; then
+  # The build script stages under the name the app plist documents; the app tree comes from the
+  # build output directory and the plist from the repo. Aqua agent: the login session loads it,
+  # never launchctl bootstrap.
+  install_file "$SCRIPT_DIR/tooling/native/piano-status/build-piano-status.sh" "$(target /usr/local/libexec/piano-status-build.sh)" 755 piano-status-build
+  install_tree "$PIANO_STATUS/PianoStatus.app" "$(target /Applications/PianoStatus.app)" piano-status-app
+  install_file "$SCRIPT_DIR/tooling/native/piano-status/com.unixnu.piano-status.plist" "$(target /Library/LaunchAgents/com.unixnu.piano-status.plist)" 644 piano-status-plist
+fi
+if [[ -n $DYNAMIC_ISLAND ]]; then
+  di_bin=$DYNAMIC_ISLAND/piano-di-mount
+  [[ -f $di_bin ]] || di_bin=$DYNAMIC_ISLAND/helpers/piano-di-mount
+  install_file "$di_bin" "$(target /usr/local/libexec/piano-di-mount)" 755 piano-di-mount
+  install_file "$SCRIPT_DIR/tooling/native/piano-bluetooth/com.unixnu.piano-dynamic-island.plist" "$(target /Library/LaunchDaemons/com.unixnu.piano-dynamic-island.plist)" 644 piano-dynamic-island-plist
+  # The staged MenuBarAgent must pass the same checks piano-di-mount makes at boot (root:wheel,
+  # no group/other write, hash matching its manifest) or the section fails closed.
+  di_dir=$(target /private/var/piano/dynamic-island)
+  for di_file in "$di_dir/MacOS/MenuBarAgent" "$di_dir/MenuBarAgent.sha256"; do
+    [[ -f $di_file ]] || { echo "missing staged dynamic-island file: $di_file (run install-dynamic-island.sh)" >&2; exit 1; }
+    [[ $(stat_owner "$di_file") == "root:$OWNER_GROUP" ]] || { echo 'staged dynamic-island file is not root:wheel' >&2; exit 1; }
+    if (( 8#$(stat_mode "$di_file") & 8#022 )); then
+      echo "staged dynamic-island file is group/other writable: $di_file" >&2; exit 1
+    fi
+  done
+  di_want=$(tr -d '[:space:]' < "$di_dir/MenuBarAgent.sha256")
+  [[ $di_want =~ ^[0-9a-f]{64}$ ]] || { echo 'dynamic-island manifest is not 64 lowercase hex' >&2; exit 1; }
+  di_got=$("${HASH_CMD[@]}" "$di_dir/MacOS/MenuBarAgent" | awk '{print $1}')
+  [[ $di_got == "$di_want" ]] || { echo 'staged MenuBarAgent hash does not match its manifest' >&2; exit 1; }
+fi
 if [[ -n $BT_RUNTIME_DIR || -d "$(target /private/var/piano/bluetooth-path1)" ]]; then
   if [[ -f "$SCRIPT_DIR/tooling/native/piano-bluetooth/start-runtime.sh" ]]; then
     install_file "$SCRIPT_DIR/tooling/native/piano-bluetooth/start-runtime.sh" "$(target /usr/local/libexec/piano-bluetooth-start)" 755 piano-bluetooth-start

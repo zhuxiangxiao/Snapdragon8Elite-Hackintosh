@@ -39,16 +39,23 @@ references only; everything compiled is first-party.
 
 ## In progress
 
-- Public-repo CI: GitHub Actions Linux clean-room kernel build and the
-  macOS Metal V2 bundle job — tracked as BUILD-002
-  (`v0.7.0-20261222/issues/build/BUILD-002-github-actions-linux-kernel-ci.md`);
-  proceeding on a dedicated CI branch, not blocking mainline releases.
+- **v0.7.1** is released and tagged (snapshot `v0.7.1-20261223`), closing
+  `BUILD-002`, `DISPLAY-003`, `AUDIO-002`, `VIDEO-001`, `USERLAND-001`,
+  `GPU-004`, `BT-003`, `BT-004`, `POWER-002`, and `POWER-003`.
+- Carried forward to the next cycle (`v0.7.2`):
+  - **GPU-005** — Electron/ANGLE partial rendering in QQ 7.0.6
+    (`in_progress`; `NM_V2_TRACE_UPLOAD=1` `stderr` trace channel landed
+    in `v0.7.1` to capture sandboxed Chromium GPU traces).
+  - Community PR #7 (`DMA4` hardware cursor anti-flicker/anti-stutter)
+    and specialist tracks (Hexagon NPU, USB-Host/DP 4.0, AirDrop
+    throughput, CPU/GPU tuning, charging/sleep tuning).
 
 ## Issue knowledge base
 
 Recorded issues live in per-version snapshot directories with a
-subsystem-numbered scheme `<DOMAIN>-<NNN>-<slug>.md` (domains: boot,
-build, camera, display, gpu, kc, power, usb, bluetooth). The machine
+subsystem-numbered scheme `<DOMAIN>-<NNN>-<slug>.md` (domains: audio,
+bt, boot, build, camera, display, gpu, kc, power, usb, userland,
+video, wifi). The machine
 index is `issues.json`; the template is `templates/issue.md`. Runbooks
 for repeatable procedures are in `runbooks/`.
 

@@ -70,6 +70,7 @@ uint32_t A830Fence::fencePageFlags() const
 
 void A830Fence::publishFenceFlags() const
 {
+    publishStatusPage();
     volatile NativeAdrenoAbiFencePage *page=__atomic_load_n(&fence_page_,__ATOMIC_ACQUIRE);
     if(!page)return;
     uint32_t f=fencePageFlags();
@@ -83,6 +84,8 @@ void A830Fence::publishFenceFlags() const
 
 void A830Fence::publishFencePage(uint32_t seq,bool force) const
 {
+    /* The 'STAT' page follows every retirement even without an 'FN' page. */
+    publishStatusPage();
     volatile NativeAdrenoAbiFencePage *page=__atomic_load_n(&fence_page_,__ATOMIC_ACQUIRE);
     if(!page)return;
     if(force) {
@@ -119,6 +122,74 @@ void A830Fence::setFencePage(volatile NativeAdrenoAbiFencePage *page,const uint3
     }
     __atomic_store_n(&fence_page_,page,__ATOMIC_RELEASE);
     publishFenceFlags();
+}
+
+void A830Fence::publishStatusPage() const
+{
+    volatile NativeAdrenoSharedStatus *page=__atomic_load_n(&status_page_,__ATOMIC_ACQUIRE);
+    if(!page)return;
+    /* The writer flag is a claim token: a contending writer requests a fresh snapshot and returns, leaving the
+     * owner to drain it; the release CAS from 1 to 0 publishes the updated record. IRQ writers never wait. */
+    if(__atomic_exchange_n(&status_writer_,2u,__ATOMIC_ACQ_REL))return;
+    do {
+        __atomic_exchange_n(&status_writer_,1u,__ATOMIC_ACQ_REL);
+        writeStatusSnapshot(page);
+        uint32_t active=1;
+        if(__atomic_compare_exchange_n(&status_writer_,&active,0u,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED))return;
+    } while(true);
+}
+
+void A830Fence::writeStatusSnapshot(volatile NativeAdrenoSharedStatus *page) const
+{
+    /* Lock-free single-writer seqlock: odd seq while the payload is written, even again after (readers retry). */
+    uint32_t seq=__atomic_load_n(&page->seq,__ATOMIC_RELAXED);
+    __atomic_store_n(&page->seq,seq+1u,__ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    const uint32_t flags=fencePageFlags();
+    const bool poisoned=(flags&(NativeAdrenoFenceFlagLost|NativeAdrenoFenceFlagRecovering))!=0;
+    uint32_t status=0;
+    if(!poisoned && irqSeq())status|=NativeAdrenoStatusIrqRetire;
+    if(poisoned)status|=NativeAdrenoStatusPoisoned;
+    const volatile uint32_t *suspends=__atomic_load_n(&status_suspends_,__ATOMIC_ACQUIRE);
+    const volatile uint32_t *recovery=__atomic_load_n(&status_recovery_,__ATOMIC_ACQUIRE);
+    __atomic_store_n(&page->flags,status,__ATOMIC_RELAXED);
+    __atomic_store_n(&page->submitted,lastSubmitted(),__ATOMIC_RELAXED);
+    const uint32_t retired=completed();
+    __atomic_store_n(&page->global_retired,retired,__ATOMIC_RELAXED);
+    __atomic_store_n(&page->ring_retired[0],retired,__ATOMIC_RELAXED);
+    __atomic_store_n(&page->ring_retired[1],0u,__ATOMIC_RELAXED);   /* the second slot stays zero until a second ring exists */
+    __atomic_store_n(&page->fault_epoch,__atomic_load_n(&status_fault_epoch_,__ATOMIC_RELAXED),__ATOMIC_RELAXED);
+    __atomic_store_n(&page->suspends,suspends?__atomic_load_n(suspends,__ATOMIC_RELAXED):0u,__ATOMIC_RELAXED);
+    __atomic_store_n(&page->recovery_epoch,recovery?__atomic_load_n(recovery,__ATOMIC_RELAXED):0u,__ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&page->seq,seq+2u,__ATOMIC_RELEASE);
+}
+
+void A830Fence::setStatusPage(volatile NativeAdrenoSharedStatus *page,const volatile uint32_t *suspends,
+                              const volatile uint32_t *recovery_epoch)
+{
+    __atomic_store_n(&status_suspends_,suspends,__ATOMIC_RELEASE);
+    __atomic_store_n(&status_recovery_,recovery_epoch,__ATOMIC_RELEASE);
+    if(page) {
+        __atomic_store_n(&page->magic,0u,__ATOMIC_RELAXED);
+        __atomic_store_n(&page->version,NativeAdrenoStatusPageVersion,__ATOMIC_RELAXED);
+        __atomic_store_n(&page->seq,0u,__ATOMIC_RELAXED);
+        for(unsigned i=0;i<5;++i)__atomic_store_n(&page->reserved[i],0u,__ATOMIC_RELAXED);
+        __atomic_store_n(&page->magic,NativeAdrenoStatusPageMagic,__ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&status_page_,page,__ATOMIC_RELEASE);
+    publishStatusPage();
+}
+
+void A830Fence::noteStatusFault()
+{
+    __atomic_fetch_add(&status_fault_epoch_,1u,__ATOMIC_RELEASE);
+    publishStatusPage();
+}
+
+void A830Fence::syncSharedStatus() const
+{
+    publishStatusPage();
 }
 
 IOReturn A830Fence::start(const A830FenceConfig &config)
@@ -262,6 +333,7 @@ void A830Fence::markLost()
 {
     __atomic_store_n(&lost_,true,__ATOMIC_RELEASE);
     publishFenceFlags();
+    noteStatusFault();
     stopWatchdog();
     wakeAll();
 }
@@ -281,6 +353,7 @@ void A830Fence::submitted(uint32_t seq)
           !__atomic_compare_exchange_n(&submitted_,&old,seq,true,__ATOMIC_ACQ_REL,__ATOMIC_RELAXED)) {}
     __atomic_store_n(&any_submitted_,true,__ATOMIC_RELEASE);
     armWatchdog();
+    publishStatusPage();
 }
 
 void A830Fence::forceComplete(uint32_t seq)
@@ -291,6 +364,7 @@ void A830Fence::forceComplete(uint32_t seq)
     __atomic_store_n(&config_.memptrs[1],seq,__ATOMIC_RELEASE);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     publishFencePage(seq,true);
+    noteStatusFault();
     wakeAll();
 }
 

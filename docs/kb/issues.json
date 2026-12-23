@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-22",
+  "updated": "2026-12-23",
   "note": "Index of recorded engineering issues. Each path is relative to the repo root and must exist. New issues follow docs/kb/templates/issue.md and land in the current version snapshot directory.",
   "issues": [
     {
@@ -159,9 +159,89 @@
       "id": "BUILD-002",
       "domain": "build",
       "title": "GitHub Actions Linux clean-room kernel build & macOS Metal V2 CI workflow",
-      "status": "in_progress",
+      "status": "resolved",
       "snapshot": "v0.7.0-20261222",
       "path": "docs/kb/v0.7.0-20261222/issues/build/BUILD-002-github-actions-linux-kernel-ci.md"
+    },
+    {
+      "id": "DISPLAY-003",
+      "domain": "display",
+      "title": "Empty DisplayHold fence coverage and full-range backlight",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/display/DISPLAY-003-empty-displayhold-fence-and-full-range-backlight.md"
+    },
+    {
+      "id": "AUDIO-002",
+      "domain": "audio",
+      "title": "Bit-bang I2C retry, SCL recovery, and the PWRCTRL register fix",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/audio/AUDIO-002-bit-bang-i2c-retry-and-pwrctrl-reg-fix.md"
+    },
+    {
+      "id": "VIDEO-001",
+      "domain": "video",
+      "title": "H.264 pocType 1 + avcC handling, and the thermal tick floor",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/video/VIDEO-001-h264-avcc-poctype1-and-thermal-tick-floor.md"
+    },
+    {
+      "id": "USERLAND-001",
+      "domain": "userland",
+      "title": "Out-of-box PianoStatus and bindfs dynamic-island overlay",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/userland/USERLAND-001-out-of-box-pianostatus-and-bindfs-dynamic-island.md"
+    },
+    {
+      "id": "GPU-004",
+      "domain": "gpu",
+      "title": "A830 YCbCr parallel shader work and WS recovery port",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/gpu/GPU-004-a830-ycbcr-parallel-shader-and-ws-recovery.md"
+    },
+    {
+      "id": "GPU-005",
+      "domain": "gpu",
+      "title": "Electron/ANGLE partial rendering in QQ on Metal V2",
+      "status": "in_progress",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/gpu/GPU-005-electron-angle-qq-partial-rendering.md"
+    },
+    {
+      "id": "BT-003",
+      "domain": "bt",
+      "title": "Cold-boot start window and NVM observability",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/bt/BT-003-cold-boot-start-window-and-nvm-observability.md"
+    },
+    {
+      "id": "BT-004",
+      "domain": "bt",
+      "title": "Broadcom MultiAdv-to-Legacy LE Advertising bridge for AirDrop",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/bt/BT-004-broadcom-multiadv-legacy-adv-bridge-airdrop.md"
+    },
+    {
+      "id": "POWER-002",
+      "domain": "power",
+      "title": "SC8541 busocp live-ibus floor guard against 5 A PPS transients",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/power/POWER-002-sc8541-busocp-live-ibus-floor-guard.md"
+    },
+    {
+      "id": "POWER-003",
+      "domain": "power",
+      "title": "UCSI connector-event re-verification grace window",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/power/POWER-003-ucsi-connector-event-reverify-grace.md"
     }
   ]
 }

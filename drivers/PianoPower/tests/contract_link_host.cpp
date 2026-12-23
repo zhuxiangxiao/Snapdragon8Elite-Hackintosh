@@ -140,7 +140,12 @@ static void ownBusWitnesses() {
   p.sourceSeen=true; assert(!ownBus(&c,&p,200)); p.sourceSeen=false;    // contradicted by an Rp: not ours
   c.connected=0; assert(!ownBus(&c,&p,200) && !ownBus(&c,nullptr,200)); // fresh UCSI: nothing connected
   c.connected=1; c.notify_pending=1; assert(ownBus(&c,&p,200) && !ownBus(&c,nullptr,200)); // a change pending: the PMIC decides
-  c.notify_pending=0; assert(!ownBus(&c,nullptr,100+PIANO_CONTRACT_FRESH_MS+1));          // stale: no UCSI witness
+  // connector_event reverify grace (after CCI clears notify_pending): within 500ms UCSI decides; beyond it PMIC sink Rd.
+  c.notify_pending=0; c.connector_event=1; c.notify_ms=150;
+  assert(ownBus(&c,&p,200) && ownBus(&c,nullptr,200));                    // 50ms <= 500: UCSI (provider: connected && !sink)
+  assert(!ownBus(&c,nullptr,700) && ownBus(&c,&p,700));                   // 550ms > 500: grace expired -> PMIC sinkSeen
+  c.connector_event=0; c.notify_ms=0;
+  assert(!ownBus(&c,nullptr,100+PIANO_CONTRACT_FRESH_MS+1));              // stale: no UCSI witness
 }
 
 int main() {

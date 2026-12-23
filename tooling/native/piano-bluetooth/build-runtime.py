@@ -142,6 +142,12 @@ def main():
     mount_entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True,
                                                   'com.apple.private.bindfs-allow': True}))
     sign(mount, 'com.unixnu.piano.bluetooth.mount', mount_entitlements)
+    di_mount = runtime / 'helpers/piano-di-mount'
+    compile_program('mount-di.c', di_mount, sdk=sdk)
+    di_entitlements = build / 'di-mount-entitlements.plist'
+    di_entitlements.write_bytes(plistlib.dumps({'com.apple.private.security.no-container': True,
+                                                  'com.apple.private.bindfs-allow': True}))
+    sign(di_mount, 'com.unixnu.piano-dynamic-island.mount', di_entitlements)
     probe = runtime / 'helpers/piano-bt-probe'
     compile_program('probe.m', probe, sdk=sdk,
                     extra=['-fobjc-arc', '-fblocks', '-framework', 'Foundation', '-framework', 'IOBluetooth', '-framework', 'CoreBluetooth'])
@@ -153,12 +159,13 @@ def main():
                                                   'com.apple.private.tcc.allow': ['kTCCServiceBluetoothAlways']}))
     sign(probe, 'com.unixnu.piano.bluetooth.probe', probe_entitlements)
     for src, dest in (('start-runtime.sh', 'scripts/piano-bluetooth-start'),
-                      ('com.unixnu.piano-bluetooth-path1.plist', 'launchd/com.unixnu.piano-bluetooth-path1.plist')):
+                      ('com.unixnu.piano-bluetooth-path1.plist', 'launchd/com.unixnu.piano-bluetooth-path1.plist'),
+                      ('com.unixnu.piano-dynamic-island.plist', 'launchd/com.unixnu.piano-dynamic-island.plist')):
         target = runtime / dest
         shutil.copyfile(HERE / src, target)
         target.chmod(0o755 if dest.startswith('scripts/') else 0o644)
     code_names = ('bin/bluetoothd', 'bin/BlueTool', 'lib/QcaBTType0.dylib',
-                  'helpers/piano-bt-runtime-mount', 'helpers/piano-bt-probe')
+                  'helpers/piano-bt-runtime-mount', 'helpers/piano-bt-probe', 'helpers/piano-di-mount')
     files = {}
     for name in code_names:
         path = runtime / name
@@ -172,7 +179,8 @@ def main():
     checked = (*code_names[:3], 'bin/PianoBluetooth.runtime')
     (runtime / 'runtime.sha256').write_text(''.join(f'{sha(runtime / n)}  {n}\n' for n in checked))
     for name in ('bin/PianoBluetooth.runtime', 'runtime.sha256', 'scripts/piano-bluetooth-start',
-                 'launchd/com.unixnu.piano-bluetooth-path1.plist'):
+                 'launchd/com.unixnu.piano-bluetooth-path1.plist',
+                 'launchd/com.unixnu.piano-dynamic-island.plist'):
         path = runtime / name
         files[name] = {'sha256': sha(path), 'bytes': path.stat().st_size}
     inputs = {str(p.relative_to(HERE)): sha(p) for p in sorted(HERE.rglob('*'))

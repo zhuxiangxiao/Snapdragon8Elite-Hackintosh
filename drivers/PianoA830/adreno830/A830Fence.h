@@ -83,6 +83,14 @@ class A830Fence final {
     uint32_t submitted_=0;       /* newest seqno handed to the CP */
     uint32_t retired_=0;         /* newest seqno the retire hook was given */
     volatile NativeAdrenoAbiFencePage *fence_page_=nullptr;   /* optional shared read-only retired-fence page */
+    /* The shared 'STAT' status page follows the same retirement path as 'FN': a polling client sees a fence
+     * retire on the IRQ, not on a status tick. The two counters are the shell's optional suspend/recovery epochs. */
+    volatile NativeAdrenoSharedStatus *status_page_=nullptr;   /* optional shared read-only 'STAT' status page */
+    const volatile uint32_t *status_suspends_=nullptr;   /* optional external suspend counter */
+    const volatile uint32_t *status_recovery_=nullptr;   /* optional external recovery epoch counter */
+    uint32_t status_fault_epoch_=0;   /* global faults (markLost/forceComplete), published as fault_epoch */
+    /* 0 idle, 1 publishing, 2 another publication requested. IRQ writers never wait. */
+    mutable uint32_t status_writer_=0;
     const uint32_t *ext_lost_=nullptr;         /* optional external device-lost gate (g.gate.lost) */
     const uint32_t *ext_recovering_=nullptr;   /* optional external recovery gate (g.gate.recovering) */
     bool started_=false,lost_=false,watchdog_armed_=false,watchdog_stopped_=false,any_submitted_=false;
@@ -123,6 +131,8 @@ class A830Fence final {
     void armWatchdog();
     uint32_t fencePageFlags() const;
     void publishFencePage(uint32_t seq,bool force=false) const;
+    void publishStatusPage() const;
+    void writeStatusSnapshot(volatile NativeAdrenoSharedStatus *page) const;
     void publishFenceFlags() const;
     /* One accounting pass (q_busy_ held): queueSkip's seqno first, then every seqno up to the completed fence, in order. */
     void queuePass(uint64_t now);
@@ -198,6 +208,16 @@ public:
                       const uint32_t *ext_recovering=nullptr);
     /* Synchronize completed seqno and current lost/polling/recovering flags into the shared page. */
     void syncFencePage() const;
+    /* Attach an optional 4 KiB read-only 'STAT' status page (only its first 64 B are used), with the shell's
+     * optional suspend/recovery epoch counters; mappable through clientMemoryForType(NativeAdrenoStatusPageType)
+     * alongside 'FN'. */
+    void setStatusPage(volatile NativeAdrenoSharedStatus *page,const volatile uint32_t *suspends=nullptr,
+                       const volatile uint32_t *recovery_epoch=nullptr);
+    /* A submission was poisoned or the device lost: a global fault, so the page's fault epoch moves. */
+    void noteStatusFault();
+    /* Synchronize the status page from the current fence state (called on every 'FN' publication and flag change). */
+    void syncSharedStatus() const;
+    bool publishesStatus() const {return __atomic_load_n(&status_page_,__ATOMIC_ACQUIRE)!=nullptr;}
     /* The device's fence (set by start(); null before): for the publish shell, the submit path and recovery. */
     static A830Fence *instance();
 };

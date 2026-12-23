@@ -50,7 +50,7 @@ inline size_t h4Acl(uint8_t *out, size_t cap, uint16_t handle, uint8_t flags, co
 // counted (resynchronisation); a packet longer than the buffer is skipped whole and counted.
 class H4Decoder {
  public:
-  static constexpr size_t kMax = 4 + 1024;   // the longest header (ACL/ISO: 4) and 1024 payload bytes
+  static constexpr size_t kMax = 4 + 2064;   // header (4) + full-MTU A2DP ACL (PianoBtHciShim::kTxBufBytes)
   struct Stats {
     uint64_t packets = 0, ibs = 0, resyncs = 0, oversized = 0, bytes = 0;
   };
@@ -152,7 +152,7 @@ class H4LeMaskPatcher {
     uint64_t from = 0, to = 0;   // the host's mask and the one sent
   };
   struct Stats {
-    uint64_t masks = 0, patched = 0, resyncs = 0, pawrCleared = 0;
+    uint64_t masks = 0, patched = 0, resyncs = 0;
   };
 
   // Patches data[0..n) in place when enabled. sink(seen) is called once per complete LE Set Event Mask command.
@@ -176,7 +176,6 @@ class H4LeMaskPatcher {
         hdr_[have_++] = b;
         if (have_ < header_) continue;
         remain_ = payloadLength();
-        if (type_ == kH4Command && le16(hdr_) == 0x0c03 && hdr_[2] == 0) resetFeatures();
         if (type_ == kH4Command && le16(hdr_) == kOpcode && hdr_[2] == 8) {
           mask_ = true;
           enabled_ = enabled;
@@ -188,18 +187,9 @@ class H4LeMaskPatcher {
       }
       if (mask_) {
         seen_.from |= uint64_t(b) << (8 * at_);
-        if (at_ == 0) {
-          add_ = enabled_ && (b & 0x01);
-          if (add_ && (!hasLeFeatures_ || (leFeatures_[0] & 0x20u) != 0u)) b = uint8_t(b | kAdd0);
-        } else if (at_ == 1) {
-          if (add_ && (!hasLeFeatures_ || (leFeatures_[1] & 0x09u) != 0u)) b = uint8_t(b | kAdd1);
-        } else if (at_ == 5) {
-          // BT 5.4 PAwR bit 40 crashes/stalls WCN7860 LE ACL RX unless 0x2003 advertises bits 3..4 (0x18).
-          if ((b & 0x01u) && (!hasLeFeatures_ || (leFeatures_[5] & 0x18u) == 0u)) {
-            b = uint8_t(b & ~0x01u);
-            ++stats_.pawrCleared;
-          }
-        }
+        if (at_ == 0) add_ = enabled_ && (b & 0x01);
+        if (add_ && at_ == 0) b = uint8_t(b | kAdd0);
+        if (add_ && at_ == 1) b = uint8_t(b | kAdd1);
         seen_.to |= uint64_t(b) << (8 * at_);
         ++at_;
       }
@@ -213,23 +203,8 @@ class H4LeMaskPatcher {
       }
     }
   }
-  void onEvent(const uint8_t *ev, size_t len)
-  {
-    if (!ev || len < 6 || ev[0] != kEvCommandComplete || size_t(ev[1]) + 2 != len) return;
-    const uint16_t opcode = le16(ev + 3);
-    if (opcode == 0x0c03 && ev[5] == 0x00) {
-      resetFeatures();
-    } else if (opcode == 0x2003 && len >= 14 && ev[1] >= 12 && ev[5] == 0x00) {
-      for (unsigned i = 0; i < 8; ++i) leFeatures_[i] = ev[6 + i];
-      hasLeFeatures_ = true;
-    }
-  }
   const Stats &stats() const { return stats_; }
-  void reset()
-  {
-    type_ = 0;
-    resetFeatures();
-  }
+  void reset() { type_ = 0; }
 
  private:
   static size_t headerLength(uint8_t type)
@@ -257,131 +232,7 @@ class H4LeMaskPatcher {
   size_t header_ = 0, have_ = 0, remain_ = 0;
   bool mask_ = false, enabled_ = false, add_ = false;
   unsigned at_ = 0;
-  void resetFeatures()
-  {
-    hasLeFeatures_ = false;
-    for (unsigned i = 0; i < 8; ++i) leFeatures_[i] = 0;
-  }
   Seen seen_;
-  Stats stats_;
-  bool hasLeFeatures_ = false;
-  uint8_t leFeatures_[8] = {};
-};
-
-// Bluetooth Core Spec Vol 4 Part E 5.4.2: Host-to-Controller ACL on an LE-U link allows only PB=0b00 or 0b01,
-// never PB=0b10. Normalizes PB=0b10 -> 0b00 on tracked LE handles across arbitrary TX buffer splits.
-class H4LeAclPbPatcher {
- public:
-  static constexpr unsigned kMaxHandles = 32;
-  struct Stats {
-    uint64_t patched = 0, resyncs = 0;
-  };
-  void onEvent(const uint8_t *ev, size_t len)
-  {
-    if (!ev || len < 6) return;
-    if (ev[0] == kEvCommandComplete && size_t(ev[1]) + 2 == len && ev[1] >= 4 && le16(ev + 3) == 0x0c03 && ev[5] == 0x00) {
-      handleCount_ = 0;
-      return;
-    }
-    if ((ev[0] == 0x05 && ev[1] == 4 && len == 6 && ev[2] == 0x00) ||
-        (ev[0] == 0x03 && ev[1] == 11 && len == 13 && ev[2] == 0x00) ||
-        (ev[0] == 0x2c && ev[1] == 17 && len == 19 && ev[2] == 0x00)) {
-      removeHandle(le16(ev + 3) & 0x0fffu);
-      return;
-    }
-    if (ev[0] == 0x3e && size_t(ev[1]) + 2 == len && len >= 6 &&
-        (ev[2] == 0x01 || ev[2] == 0x0a || ev[2] == 0x29) && ev[3] == 0x00) {
-      addHandle(le16(ev + 4) & 0x0fffu);
-    }
-  }
-  void patch(uint8_t *bytes, size_t count)
-  {
-    for (size_t i = 0; i < count; ++i) {
-      uint8_t &b = bytes[i];
-      if (!type_) {
-        if (isIbs(b)) continue;
-        const size_t len = headerLength(b);
-        if (!len) {
-          ++stats_.resyncs;
-          continue;
-        }
-        type_ = b;
-        header_ = len;
-        have_ = 0;
-        remain_ = 0;
-        continue;
-      }
-      if (have_ < header_) {
-        if (type_ == kH4Acl && have_ == 1 && (b & 0x30u) == 0x20u) {
-          const uint16_t handle = uint16_t(hdr_[0]) | (uint16_t(b & 0x0fu) << 8);
-          if (hasHandle(handle)) {
-            b = uint8_t(b & ~0x30u);
-            ++stats_.patched;
-          }
-        }
-        hdr_[have_++] = b;
-        if (have_ < header_) continue;
-        if (type_ == kH4Command && le16(hdr_) == 0x0c03 && hdr_[2] == 0) handleCount_ = 0;
-        remain_ = payloadLength();
-        if (!remain_) type_ = 0;
-        continue;
-      }
-      if (--remain_ == 0) type_ = 0;
-    }
-  }
-  const Stats &stats() const { return stats_; }
-  void reset()
-  {
-    type_ = 0;
-    handleCount_ = 0;
-  }
-
- private:
-  static size_t headerLength(uint8_t type)
-  {
-    switch (type) {
-    case kH4Command: return 3;
-    case kH4Acl: return 4;
-    case kH4Sco: return 3;
-    case kH4Iso: return 4;
-    default: return 0;
-    }
-  }
-  size_t payloadLength() const
-  {
-    switch (type_) {
-    case kH4Command: return hdr_[2];
-    case kH4Acl: return le16(hdr_ + 2);
-    case kH4Sco: return hdr_[2];
-    case kH4Iso: return le16(hdr_ + 2) & 0x3fffu;
-    default: return 0;
-    }
-  }
-  bool hasHandle(uint16_t handle) const
-  {
-    for (uint8_t i = 0; i < handleCount_; ++i)
-      if (handles_[i] == handle) return true;
-    return false;
-  }
-  void addHandle(uint16_t handle)
-  {
-    if (hasHandle(handle) || handleCount_ >= kMaxHandles) return;
-    handles_[handleCount_++] = handle;
-  }
-  void removeHandle(uint16_t handle)
-  {
-    for (uint8_t i = 0; i < handleCount_; ++i) {
-      if (handles_[i] == handle) {
-        handles_[i] = handles_[--handleCount_];
-        return;
-      }
-    }
-  }
-  uint8_t hdr_[4] = {};
-  uint8_t type_ = 0;
-  size_t header_ = 0, have_ = 0, remain_ = 0;
-  uint16_t handles_[kMaxHandles] = {};
-  uint8_t handleCount_ = 0;
   Stats stats_;
 };
 

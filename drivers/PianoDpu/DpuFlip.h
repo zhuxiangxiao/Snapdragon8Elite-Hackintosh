@@ -588,8 +588,12 @@ class Flipper {
     // On DPU v12, CTL_FLUSH only clears an SSPP flush bit when that pipe remains active in
     // CTL_PIPE_ACTIVE / CTL_FETCH_PIPE_ACTIVE. Detaching DMA4 (targetLmMask == 0) must flush
     // the LM stages and CTL active mask without waiting on the deactivated DMA4 flush bit.
+    // On a split-LM pair (LM0+LM1), always flush the active LM bits alongside DMA4 so both
+    // mixers latch updated cursor geometry on the exact same VSYNC.
     uint32_t mask = (targetLmMask != 0) ? dmaFlushBit : 0u;
     if (targetLmMask != 0) {
+      for (unsigned l = 0; l < kLmCount; ++l)
+        if ((targetLmMask >> l) & 1u) mask |= 1u << kLmFlushBit[l];
       const uint32_t sizeWord = (uint32_t(next.height) << 16) | next.width;
       const uint32_t srcXyWord = (uint32_t(next.srcY) << 16) | next.srcX;
       const uint32_t dstXyWord = (uint32_t(next.dstY) << 16) | next.dstX;
@@ -1318,7 +1322,10 @@ class Flipper {
         ++st.cursorRefused;
         return r.result = kPianoDpuCursorUnsupported;
       }
-      const uint8_t nextSlot = uint8_t((cursorActiveSlot ^ 1u) & 1u);
+      // Never overwrite the ping-pong slot currently being scanned out by DMA4.
+      const uint8_t nextSlot = cursorCurrent.active
+                                   ? uint8_t((cursorCurrent.slot ^ 1u) & 1u)
+                                   : uint8_t((cursorActiveSlot ^ 1u) & 1u);
       uint8_t *dst = cursorCpu[nextSlot];
       const uint8_t *src = static_cast<const uint8_t *>(r.pixels);
       for (uint32_t y = 0; y < r.glyphH; ++y) {
@@ -1350,13 +1357,10 @@ class Flipper {
     const uint32_t visW = uint32_t(x1 - x0), visH = uint32_t(y1 - y0);
     const uint32_t cropX = uint32_t(x0 - int64_t(r.panelX)), cropY = uint32_t(y0 - int64_t(r.panelY));
     const uint32_t dstX = uint32_t(x0), dstY = uint32_t(y0);
-    uint32_t lmMask = 0;
-    if (path.leftLm >= 0 && path.rightLm >= 0 && path.leftWidth > 0 && path.leftWidth < kPanelWidth) {
-      if (dstX < path.leftWidth) lmMask |= 1u << unsigned(path.leftLm);
-      if (dstX + visW > path.leftWidth) lmMask |= 1u << unsigned(path.rightLm);
-    } else {
-      lmMask = path.lms;
-    }
+    // On a DPU v12 source-split LM pair (LM0+LM1, LM1 RIGHT_MIXER), stage DMA4 symmetrically
+    // on both mixers just like VIG0+VIG1 so moving the cursor across x=leftWidth never mutates
+    // LM FG_SRC_SEL / CTL_PIPE_ACTIVE / CTL_FLUSH_CTL mid-scanout.
+    const uint32_t lmMask = path.lms;
     CursorHwProg next{};
     next.active = lmMask != 0;
     next.slot = cursorActiveSlot;

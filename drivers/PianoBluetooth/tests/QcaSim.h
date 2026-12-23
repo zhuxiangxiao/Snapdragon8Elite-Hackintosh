@@ -59,6 +59,7 @@ struct Sim {
   unsigned periFrames = 0, wakeInds = 0, sleeps = 0, flowOffBaud = 0, resets = 0;
   // Faults.
   bool deafAfterBaud = false, hwErrorInPatch = false, resetFails = false, badVersion = false, noBoardId = false;
+  uint16_t boardIdReply = 0x002e;
   bool romIgnoresReset = false;   // no answer to HCI_Reset before the rampatch
   bool forgetsAddress = false;    // an HCI_Reset after an address write brings back the NVM's default (once)
   bool addressWritten = false;
@@ -119,7 +120,7 @@ struct Sim {
       }
       case kEdlBoardId:
         phase = kNvm;
-        if (!noBoardId) reply(op, {0x00, 0x23, 0x02, 0x00, 0x2e});
+        if (!noBoardId) reply(op, {0x00, 0x23, 0x02, uint8_t(boardIdReply >> 8), uint8_t(boardIdReply)});
         else reply(op, {0x01});
         break;
       case kEdlBuildInfo: reply(op, {0x00, 0x20, 0x05, 'B', 'T', 'F', 'W', '1'}); break;

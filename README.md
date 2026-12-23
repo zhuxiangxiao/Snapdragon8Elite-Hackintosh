@@ -127,6 +127,24 @@ fastboot boot boot-piano-macos-ram-<variant>.img
 
 `build.sh`、`verify.sh` 与容器化构建仍在进行中，见 [docs/reproducible-build/PLAN.md](docs/reproducible-build/PLAN.md)。
 
+### AI Agent 机械执行清单（零 SSH 假设）
+
+AI Agent 在本仓做机械执行时的零 SSH 假设清单：
+
+1. **工作区干净 + 3 锁定 pin 零漂移检查**：`git status --porcelain` 为空；三把硬锁 pin 零漂移。
+2. **5 项门禁命令全 RC=0**：
+
+   ```bash
+   python3 -m unittest discover -s tools/tests -q
+   python3 tools/check-oss-parity.py
+   python3 tools/repro-check.py --public
+   python3 scripts/ci/privacy-scan.py
+   python3 tools/check-oss-buildability.py --ref HEAD
+   ```
+
+3. **构建入口与目标机落盘**：构建后在目标机执行 `sudo ./tooling/userland/sync-runtime.sh --apply …` 落盘。
+4. **安全红线**：先 `fastboot boot` RAM 验证（禁 `fastboot flash` boot_a/b）；禁写 misc/BCB；禁 bindfs+TrustCache 双写；禁入库 Apple 专有二进制。
+
 ## 仓库结构
 
 | 路径 | 内容 |

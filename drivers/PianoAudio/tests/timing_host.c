@@ -88,6 +88,7 @@ int main(void)
     CHECK(!memcmp(dst, src, a->periodFrames * sizeof *src));
     piano_audio_zero_ring(ring, a->ringFrames, first, a->periodFrames, 1);
     for (uint32_t i = 0; i < a->ringFrames; ++i) CHECK(!ring[i]);
+    if (!checks) return 1;
     puts("PianoAudio HAL-ring contract and restart replay passed");
     return 0;
 }

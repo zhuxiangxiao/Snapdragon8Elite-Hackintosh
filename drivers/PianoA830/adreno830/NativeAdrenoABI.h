@@ -30,6 +30,12 @@ enum {
     NativeAdrenoMethodBoCpuUnmap = 14,
     NativeAdrenoMethodGetDeviceInfo = 15,
     NativeAdrenoMethodBoImport = 16,
+    /* 17..20: reserved numbers of ABI v2 (design attribution: the minimal subset of deanu/onepluspad-2pro-macos@617f786);
+     * this driver carries no wire record for them yet and the user client refuses them explicitly. */
+    NativeAdrenoMethodSetPriority = 17,
+    NativeAdrenoMethodNote = 18,
+    NativeAdrenoMethodSubmitManifest = 19,
+    NativeAdrenoMethodGetSurfaceGen = 20,
     NativeAdrenoAbiMetadataBytes = 64,
     NativeAdrenoAbiMaxQueues = 8
 };
@@ -42,7 +48,8 @@ struct NativeAdrenoAbiParams {
 };
 enum {
     NativeAdrenoParamsHostImport = 1, /* BoImport pins the caller's own pages (an IOSurface's) as a BO */
-    NativeAdrenoParamsGpuPrivate = 4  /* a qualified R1 tier accepts GPU-private BoAlloc requests */
+    NativeAdrenoParamsGpuPrivate = 4, /* a qualified R1 tier accepts GPU-private BoAlloc requests */
+    NativeAdrenoParamsStatusPage = 32 /* the read-only 'STAT' status page maps through clientMemoryForType */
 };
 enum { NativeAdrenoBoAllocGpuPrivate = 4 };
 struct NativeAdrenoAbiBoAlloc {
@@ -171,6 +178,20 @@ struct NativeAdrenoAbiFencePage {
     uint32_t reserved;    /* zero */
 };
 #endif
+/* The read-only shared 'STAT' status page: a separate clientMemoryForType selector ('STAT' vs 'FN'), mapped with
+ * kIOMapReadOnly; design attribution: the minimal shared-status subset of deanu/onepluspad-2pro-macos@617f786 (MIT).
+ * Readers check magic/version at connect time and fall back to WaitFence whenever the page is absent or poisoned. */
+#ifndef NATIVE_ADRENO_STATUS_PAGE_ABI
+#define NATIVE_ADRENO_STATUS_PAGE_ABI 1
+enum {
+    NativeAdrenoStatusPageType = 0x53544154u,  /* 'STAT' clientMemoryForType selector */
+    NativeAdrenoStatusPageMagic = 0x41445253u,  /* 'ADRS' */
+    NativeAdrenoStatusPageVersion = 1u,
+    NativeAdrenoStatusIrqRetire = 1u << 0,   /* the IRQ retire path is alive: not poisoned, interrupts seen */
+    NativeAdrenoStatusPoisoned = 1u << 1,    /* lost or recovering: fall back to WaitFence */
+    NativeAdrenoStatusPreemption = 1u << 2   /* reserved: preemption is not in this ABI yet; always 0 */
+};
+#endif
 #if defined(__cplusplus)
 static_assert(sizeof(NativeAdrenoAbiFencePage) == 24, "ABI fence page layout");
 static_assert(sizeof(NativeAdrenoAbiDeviceInfo) == 64, "ABI device info layout");
@@ -189,5 +210,22 @@ static_assert(sizeof(NativeAdrenoAbiMetadata) == 80, "ABI metadata layout");
 static_assert(sizeof(NativeAdrenoAbiWaitFence) == 16, "ABI wait layout");
 static_assert(sizeof(NativeAdrenoAbiTimestamp) == 8, "ABI timestamp layout");
 static_assert(sizeof(NativeAdrenoAbiStatus) == 16, "ABI status layout");
+#endif
+/* The shared 'STAT' status page (64 B of fixed-width integers; NativeAdrenoStatusPageType maps it read-only). */
+struct NativeAdrenoSharedStatus {
+    uint32_t magic;               /* +0x00 NativeAdrenoStatusPageMagic ('ADRS'), stored last with release semantics */
+    uint32_t version;             /* +0x04 NativeAdrenoStatusPageVersion */
+    uint32_t seq;                 /* +0x08 seqlock: even stable, odd while a writer updates */
+    uint32_t flags;               /* +0x0C NativeAdrenoStatus* (the Preemption bit is always 0 in this subset) */
+    uint32_t submitted;           /* +0x10 latest issued fence */
+    uint32_t global_retired;      /* +0x14 max fence with zero active jobs */
+    uint32_t ring_retired[2];     /* +0x18 per-ring (the second slot stays 0 until a second ring exists) */
+    uint32_t fault_epoch;         /* +0x20 any global or per-context fault */
+    uint32_t suspends;            /* +0x24 monotonic suspend count (0 without a board counter) */
+    uint32_t recovery_epoch;      /* +0x28 monotonic recovery epoch (0 without a shell counter) */
+    uint32_t reserved[5];         /* +0x2C..0x3F zero, pad to 64 B */
+};
+#ifdef __cplusplus
+static_assert(sizeof(NativeAdrenoSharedStatus) == 64, "ABI shared 'STAT' status layout");
 #endif
 #endif

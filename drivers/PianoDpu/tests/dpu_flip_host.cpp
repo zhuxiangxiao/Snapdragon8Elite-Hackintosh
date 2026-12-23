@@ -1741,7 +1741,7 @@ int main(int argc, char **argv)
     CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmFgSrcSel] == kLmSrcDma4Rect0);
     CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmBlendOp] == kLmBlendOpPremultiV12);
     CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmConstAlpha] == kLmConstAlphaOpaqueV12);
-    CHECK(r.dpu.active[kMdp + kLmBase + kLmStride + lmStage(1) + kLmFgSrcSel] == kLmSrcNone);
+    CHECK(r.dpu.active[kMdp + kLmBase + kLmStride + lmStage(1) + kLmFgSrcSel] == kLmSrcDma4Rect0);
     CHECK((r.dpu.active[kMdp + kCtlBase + kCtlPipeActive] & (1u << kPipes[kCursorPipeIndex].activeBit)) != 0);
     CHECK(!(r.dpu.status & (1u << 26)) && (r.smmu.rd(r.f.plan.cb + sm::kFsr) & sm::kFsrFaults) == 0);
 
@@ -1756,11 +1756,11 @@ int main(int argc, char **argv)
     CHECK(r.dpu.active[kMdp + kLmBase + kLmStride + lmStage(1) + kLmFgSrcSel] == kLmSrcDma4Rect0);
     CHECK(r.dpu.act(kCursorPipeIndex, kOutXy) == ((300u << 16) | 1580u));
 
-    // 3. Move fully onto right half (LM1 only, LM0 unstaged) and then negative top-left edge clip (-20, -10).
+    // 3. Move fully onto right half (both LM0 and LM1 remain symmetrically staged, matching VIG0+VIG1) and negative top-left edge clip (-20, -10).
     cr.panelX = 1900;
     cr.panelY = 400;
     CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown && r.f.st.cursorMoves == 2);
-    CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmFgSrcSel] == kLmSrcNone);
+    CHECK(r.dpu.active[kMdp + kLmBase + lmStage(1) + kLmFgSrcSel] == kLmSrcDma4Rect0);
     CHECK(r.dpu.active[kMdp + kLmBase + kLmStride + lmStage(1) + kLmFgSrcSel] == kLmSrcDma4Rect0);
 
     cr.panelX = -20;
@@ -1782,6 +1782,19 @@ int main(int argc, char **argv)
     cr.panelY = 260;
     CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown && r.f.st.cursorUploads == 2);
     CHECK(r.dpu.act(kCursorPipeIndex, kSrc0Addr) == sm::cursorSlotIova(0));
+
+    // Replacing a deferred glyph twice must never upload into live slot 0.
+    cr.flags = kPianoDpuCursorFlagDeferFlush;
+    for (uint64_t key : {0x3333ull, 0x4444ull}) {
+      cr.surfaceKey = key;
+      CHECK(r.f.cursorRequest(cr) == kPianoDpuCursorShown);
+      CHECK(r.f.cursorHasStaged && r.f.cursorStaged.slot == 1);
+      CHECK(r.dpu.act(kCursorPipeIndex, kSrc0Addr) == sm::cursorSlotIova(0));
+    }
+    fq = req(&mainA);
+    CHECK(r.f.request(fq) == kPianoDpuFlipShown);
+    CHECK(r.dpu.act(kCursorPipeIndex, kSrc0Addr) == sm::cursorSlotIova(1));
+    cr.flags = 0;
 
     // 5. External 2-pipe DP yield and piano-dpu-hwcursor=0 (Guardrail B) both park DMA4 cleanly.
     static bool sDpHold = false;

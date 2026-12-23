@@ -402,6 +402,45 @@ class Scripts(unittest.TestCase):
         self.assertIn(f'would fetch the k27 tree -> {research / "k27-tree"} @ '
                       f'{pins["k27"]["commit"][:10]} + {pins["k27"]["patches"]}', got.stdout)
 
+    def test_ipsw_members_accepts_intermixed_fetch_args(self):
+        spec = importlib.util.spec_from_file_location('ipsw_members', D / 'tooling/k273/ipsw-members.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fetched = []
+
+        class FakeZip:
+            size = 1024
+            server_sha256 = '0' * 64
+            entries = {'kernelcache.release.mac17j': {'csize': 123}}
+
+            def __init__(self, url):
+                self.url = url
+
+            def read(self, name):
+                self.assert_name = name
+                return mod.plistlib.dumps({
+                    'ProductVersion': '27.3',
+                    'ProductBuildVersion': '26C5035r',
+                    'BuildIdentities': [{
+                        'ApChipID': '0x6041',
+                        'ApBoardID': '0x10',
+                        'Info': {'DeviceClass': 'k114cap', 'RestoreBehavior': 'Erase'},
+                        'Manifest': {'KernelCache': {'Info': {'Path': 'kernelcache.release.mac17j'}}},
+                    }],
+                })
+
+        saved_zip, saved_fetch, saved_argv = mod.Zip, mod.fetch, sys.argv
+        mod.Zip = FakeZip
+        mod.fetch = lambda z, name, out: fetched.append((name, out))
+        try:
+            with tempfile.TemporaryDirectory() as t, redirect_stdout(io.StringIO()):
+                sys.argv = ['ipsw-members.py', 'fetch', '--out', t, 'KernelCache']
+                mod.main()
+                self.assertEqual(fetched, [('kernelcache.release.mac17j', Path(t))])
+                self.assertTrue((Path(t) / 'BuildManifest.plist').is_file())
+        finally:
+            mod.Zip, mod.fetch, sys.argv = saved_zip, saved_fetch, saved_argv
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)

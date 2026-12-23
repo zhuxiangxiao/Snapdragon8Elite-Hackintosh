@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-22",
+  "updated": "2026-12-23",
   "note": "Version history of the project. Each release keeps an immutable snapshot directory under docs/kb/<tag>/ holding current-state.md, state.json, and the issues recorded at that point. The live working state is docs/kb/current-state.md.",
   "versions": [
     {
@@ -16,10 +16,17 @@
       "snapshot": "v0.6.0-20261221"
     },
     {
-      "tag": "v0.7.0-rc",
+      "tag": "v0.7.0",
       "date": "2026-12-22",
-      "summary": "Current release candidate: on-demand 4 KiB camera SMMU arena, status-bar panel agent, trust-cache v2 header fix, clang 24 compatibility, display and power policy refinements.",
-      "snapshot": "v0.7.0-20261222"
+      "summary": "Release: on-demand 4 KiB camera SMMU arena, status-bar panel agent, trust-cache v2 header fix, clang 24 compatibility, display and power policy refinements. Tagged and pushed at 34c4f77.",
+      "snapshot": "v0.7.0-20261222",
+      "commit": "34c4f77"
+    },
+    {
+      "tag": "v0.7.1",
+      "date": "2026-12-23",
+      "summary": "Release: PR #6 display/audio/video/thermal fixes + BitI2c parity, out-of-box PianoStatus & bindfs dynamic-island overlay, A830 YCbCr/STAT/descriptor & upload trace updates, SC8541 live-ibus floor guard + UCSI connector-event grace, Bluetooth cold-boot KeepAlive + IRQ UART + MultiAdv-to-Legacy AirDrop bridge, pure-Linux build docs & GitHub Actions Linux kernel CI.",
+      "snapshot": "v0.7.1-20261223"
     }
   ]
 }

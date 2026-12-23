@@ -45,6 +45,7 @@
 #define PIANO_CONTRACT_WRITE 0x12u
 #define PIANO_CONTRACT_NOTIFY 0x13u
 #define PIANO_CONTRACT_FRESH_MS 15000u
+#define PIANO_CONTRACT_REVERIFY_MS 500u
 
 enum {PIANO_CONTRACT_NONE = 0, PIANO_CONTRACT_FIXED = 1, PIANO_CONTRACT_PPS = 2};
 enum {
@@ -128,7 +129,7 @@ typedef struct {
     uint64_t updated_ms;
     int32_t last_error;
     /* Diagnostic transport state. in_flight is 0, READ=0x11, or WRITE=0x12. */
-    uint8_t in_flight, linked, quarantined, stage, next_stage, wire, wanted, polls;
+    uint8_t in_flight, linked, quarantined, stage, next_stage, wire, wanted, polls, verify_retries;
     uint8_t notify_pending;          /* unknown notification; last snapshot cannot authorize more current */
     uint8_t initialized, timeout_layer; /* 1 transport, 2 command, 3 notification, 4 reset */
     uint8_t connector_event, stage_connected, stage_sink, stage_pd, stage_pdos;
@@ -244,20 +245,20 @@ static inline void piano_contract_offer_pdos(PianoChargeContract *c, const uint3
     c->wanted = 1;
 }
 static inline int piano_contract_fresh(const PianoChargeContract *c, uint64_t now_ms) {
-    return c->valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
+    return c->valid && !c->notify_pending && (!c->connector_event || (c->notify_ms && now_ms >= c->notify_ms && now_ms - c->notify_ms <= PIANO_CONTRACT_REVERIFY_MS)) && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
 }
 static inline int piano_contract_display_fresh(const PianoChargeContract *c, uint64_t now_ms) {
-    return c->valid && !c->connector_event && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
+    return c->valid && (!c->connector_event || (c->notify_ms && now_ms >= c->notify_ms && now_ms - c->notify_ms <= PIANO_CONTRACT_REVERIFY_MS)) && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
 }
 static inline int piano_contract_status_fresh(const PianoChargeContract *c, uint64_t now_ms) {
-    return c->status_valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
+    return c->status_valid && !c->notify_pending && (!c->connector_event || (c->notify_ms && now_ms >= c->notify_ms && now_ms - c->notify_ms <= PIANO_CONTRACT_REVERIFY_MS)) && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
 }
 static inline int piano_contract_status_display_fresh(const PianoChargeContract *c, uint64_t now_ms) {
-    return c->status_valid && !c->connector_event && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
+    return c->status_valid && (!c->connector_event || (c->notify_ms && now_ms >= c->notify_ms && now_ms - c->notify_ms <= PIANO_CONTRACT_REVERIFY_MS)) && now_ms >= c->updated_ms && now_ms - c->updated_ms <= PIANO_CONTRACT_FRESH_MS;
 }
 static inline void piano_contract_fail(PianoChargeContract *c, int error, int quarantine) {
     piano_contract_invalidate(c, error, 0); ++c->failures;
-    c->in_flight = c->wire = c->wanted = c->notify_pending = 0; c->stage = PianoContractIdle;
+    c->in_flight = c->wire = c->wanted = c->notify_pending = c->connector_event = c->verify_retries = 0; c->notify_ms = 0; c->stage = PianoContractIdle;
     if (quarantine) c->quarantined = 1;
 }
 static inline void piano_contract_timeout(PianoChargeContract *c, uint64_t now_ms) {
@@ -330,7 +331,7 @@ static inline uint32_t piano_contract_next(PianoChargeContract *c, uint64_t now_
     }
     if (c->stage == PianoContractIdle) {
         if (!c->wanted) return 0;
-        c->wanted = 0; c->stage = c->last_error ? PianoContractProbe : PianoContractStatus;
+        c->wanted = 0; c->verify_retries = 0; c->stage = c->last_error ? PianoContractProbe : PianoContractStatus;
         if (!c->version) c->stage = PianoContractProbe;
         c->stage_pdos = 0; c->wire = 0;
     }
@@ -398,7 +399,7 @@ static inline void piano_contract_publish(PianoChargeContract *c, uint64_t now_m
     c->protocol = valid ? d.protocol : 0; c->object = valid ? d.object : 0;
     c->mv = valid ? d.mv : 0; c->ma = valid ? d.ma : 0; c->source_ma = valid ? d.source_ma : 0;
     c->last_error = valid || !c->stage_pd ? PIANO_CONTRACT_OK : PIANO_CONTRACT_RDO;
-    c->updated_ms = now_ms; ++c->seq; c->stage = PianoContractIdle; c->wire = 0;
+    c->updated_ms = now_ms; ++c->seq; c->stage = PianoContractIdle; c->wire = 0; c->verify_retries = 0; c->connector_event = c->notify_pending = 0; c->notify_ms = 0;
 }
 /* Return 0 not this owner/unexpected late transport ACK; 1 consumed; 2 new
  * complete snapshot or resolved notification; -1 invalidated. Notify only schedules CCI reading: the
@@ -473,16 +474,20 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
         c->wire = 2; c->poll_ms = now_ms + 200; return 1;
     }
     payload = (cci >> 8) & 255u;
-    /* This tablet has one connector. Never acknowledge an event for a
-     * connector whose status/source PDOs we did not query. */
-    if (((cci >> 1) & 127u) && ((cci >> 1) & 127u) != c->connector) {
-        piano_contract_fail(c, PIANO_CONTRACT_CCI, 0); return -1;
-    }
-    if (((cci >> 1) & 127u) && !c->connector_event) {
-        c->connector_event = 1; piano_contract_invalidate(c, PIANO_CONTRACT_CHANGED, 1);
+    /* This tablet has one connector. An event for another connector is not
+     * ours: ignore it rather than fail, so an unrelated port event never
+     * invalidates this contract. */
+    if (((cci >> 1) & 127u) && ((cci >> 1) & 127u) == c->connector && !c->connector_event) {
+        c->connector_event = 1;
+        if (!c->status_valid) {
+            piano_contract_invalidate(c, PIANO_CONTRACT_CHANGED, 1);
+        } else if (!c->notify_ms) {
+            c->notify_ms = now_ms ? now_ms : 1u;
+        }
     }
     notify_resolved = c->notify_pending;
     c->notify_pending = 0;
+    if (!c->connector_event) c->notify_ms = 0;
     if (c->stage == PianoContractNotifyRead) {
         if (cci & ((1u << 25) | (1u << 26) | (1u << 27) | (1u << 30))) {
             piano_contract_fail(c, PIANO_CONTRACT_CCI, 0); return -1;
@@ -550,11 +555,27 @@ static inline int piano_contract_receive(PianoChargeContract *c, uint64_t now_ms
         if (payload < 9 || payload > (bytes == 48 ? 16u : 19u)) { piano_contract_fail(c, PIANO_CONTRACT_PAYLOAD, 0); return -1; }
         flags = piano_contract_u32(message); rdo = piano_contract_u32(message + 4);
         if (c->stage == PianoContractVerify) {
-            if ((flags & 0xffff0000u) != (c->stage_flags & 0xffff0000u) || rdo != c->stage_rdo) {
+            if (rdo != c->stage_rdo ||
+                (uint8_t)((flags >> 19) & 1u) != c->stage_connected ||
+                (uint8_t)(!(flags & (1u << 20))) != c->stage_sink ||
+                (uint8_t)(((flags >> 16) & 7u) == 3u) != c->stage_pd) {
                 piano_contract_invalidate(c, PIANO_CONTRACT_CHANGED, 1);
                 piano_contract_fail(c, PIANO_CONTRACT_CHANGED, 0); return -1;
             }
-            next = PianoContractCommit;
+            if ((flags & 0xffff0000u) != (c->stage_flags & 0xffff0000u)) {
+                if (c->verify_retries < 2 &&
+                    (!c->notify_pending || (c->notify_ms && now_ms >= c->notify_ms && now_ms - c->notify_ms <= PIANO_CONTRACT_REVERIFY_MS))) {
+                    ++c->verify_retries;
+                    next = PianoContractStatus;
+                } else if (c->verify_retries >= 2) {
+                    piano_contract_invalidate(c, PIANO_CONTRACT_CHANGED, 1);
+                    piano_contract_fail(c, PIANO_CONTRACT_CHANGED, 0); return -1;
+                } else {
+                    next = PianoContractCommit;
+                }
+            } else {
+                next = PianoContractCommit;
+            }
         } else {
             /* A new connection or PD session needs a list read after it. */
             if (c->status_valid && (c->connected != ((flags >> 19) & 1u) || c->pd != (((flags >> 16) & 7u) == 3u)))

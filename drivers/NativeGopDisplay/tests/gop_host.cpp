@@ -2637,6 +2637,61 @@ static void testHwCursorAndMultiSwapCoalesce()
     CHECK(adOff.hadJob && adOff.waitSerial == j.serial && !offCursorSlot.coalescing);
   }
 
+  // Many pointer-only updates may overlap one in-flight move, never an in-flight main.
+  {
+    Slot pending;
+    Job first = cj;
+    first.serial = 100;
+    Job displaced, running;
+    CHECK(offer(pending, first, &displaced) == Offer::Taken);
+    Busy worker;
+    CHECK(takeJob(pending, worker, &running) && worker.cursorMove);
+    LayerChange move{};
+    move.overlay = true;
+    Job next = first;
+    for (int n = 1; n <= 128; ++n) {
+      next.serial++;
+      next.x1 = 300 + n;
+      Admission a = admitSwap(pending, worker, next, move, kDeferAlways, false, true, A);
+      CHECK(a.waitSerial == 0 && pending.job.x1 == 300 + n);
+    }
+    Job main = fj;
+    main.serial = next.serial + 1;
+    main.base = B;
+    main.overlay = K1;
+    main.x1 = next.x1;
+    main.fenced = true;
+    main.fence = 42;
+    LayerChange frame{};
+    frame.base = true;
+    frame.released[0] = A;
+    Admission joined = admitSwap(pending, worker, main, frame, kDeferAlways, false, false, A);
+    CHECK(joined.waitSerial == main.serial && pending.job.kind == Job::kFull);
+    CHECK(pending.job.base == B && pending.job.x1 == 428 && pending.job.fenced && pending.job.fence == 42);
+    auto mustWait = [&](Job j, LayerChange ch, const void *live, bool enabled) {
+      Slot q;
+      CHECK(admitSwap(q, worker, j, ch, kDeferAlways, false, enabled, live).waitSerial == j.serial);
+    };
+    mustWait(next, move, B, true);
+    mustWait(next, move, A, false);
+    Job changed = next;
+    changed.overlay = K2;
+    mustWait(changed, move, A, true);
+    changed = next;
+    changed.fenced = true;
+    mustWait(changed, move, A, true);
+    changed = next;
+    changed.holdWatermark = 1;
+    mustWait(changed, move, A, true);
+    LayerChange release = move;
+    release.released[1] = K1;
+    mustWait(next, release, A, true);
+    uint64_t done = 0;
+    CHECK(!finishJob(worker, &done, joined.waitSerial) && !worker.cursorMove);
+    CHECK(takeJob(pending, worker, &running) && !worker.cursorMove);
+    CHECK(finishJob(worker, &done, joined.waitSerial) && done == main.serial);
+  }
+
   // Superseded main-frame burst: Main B1 (dirty [0,0,100,100]) -> Main B2 (dirty [100,0,100,100]).
   // Main B1 coalesces and holds slot.coalescing=true; a cursor-only swap must never coalesce or
   // fast-complete ahead of a pending kFull job in slot; Main B2 clears coalescing and unites dirty rects.
