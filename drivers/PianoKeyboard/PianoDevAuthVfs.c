@@ -50,7 +50,7 @@ int piano_devauth_vfs_read(const char *path, uint8_t **out, size_t *out_size, si
         error = vn_rdwr(UIO_READ, vp, (caddr_t)(buf + off), want, (off_t)off, UIO_SYSSPACE, IO_NOAUTH,
                         vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
         if (error) break;
-        if (resid == want) {
+        if (resid < 0 || resid >= want) {
             error = EIO;
             break;
         }

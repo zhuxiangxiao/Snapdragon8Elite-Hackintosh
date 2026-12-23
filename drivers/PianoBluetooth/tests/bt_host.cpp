@@ -1092,6 +1092,135 @@ static void testPawrAndLeAclPbAndErhaiShim()
       return uint32_t(n);
     });
     CHECK(maskAct == 1 && shim.pawrCleared == 1 && (shim.lastLeMaskTo & (1ULL << 40)) == 0 && (shim.txBuf[9] & 0x01u) == 0);
+
+    // 3b. Oversized RX ACL/ISO frames (> kMaxRxFrameBytes) drain payload via rxFramer.skip without
+    // misinterpreting embedded 0x04/0x05 look-alike bytes or injecting queued events mid-frame.
+    {
+      ErhaiBtHciShim s2;
+      s2.resetController();
+      const uint8_t conn41[] = {
+        0x04, 0x3e, 0x13, 0x01, 0x00, 0x41, 0x00, 0x00, 0x01, 1, 2, 3, 4, 5, 6, 0x18, 0, 0, 0, 0x2a, 0, 0x00,
+      };
+      s2.forwardRealRx(conn41, sizeof conn41, [](const uint8_t *, size_t l) { return l; });
+      CHECK(s2.isLeHandle(0x0041) && s2.rxAtBoundary());
+
+      // Oversized ACL frame: payload = 2100 B (total 2105 > 2069), containing a fake Disconnection Complete for 0x0041.
+      std::vector<uint8_t> bigAcl(5 + 2100, 0xaa);
+      bigAcl[0] = 0x02; bigAcl[1] = 0x41; bigAcl[2] = 0x00;
+      bigAcl[3] = uint8_t(2100 & 0xff); bigAcl[4] = uint8_t(2100 >> 8);
+      const uint8_t fakeDisc[] = {0x04, 0x05, 0x04, 0x00, 0x41, 0x00, 0x13};
+      std::memcpy(bigAcl.data() + 5, fakeDisc, sizeof fakeDisc);
+      std::memcpy(bigAcl.data() + 1024, fakeDisc, sizeof fakeDisc);
+
+      // Feed first 600 bytes -> mid-skip, NOT at boundary, handle 0x0041 MUST stay active!
+      std::vector<uint8_t> forwarded;
+      s2.forwardRealRx(bigAcl.data(), 600, [&](const uint8_t *b, size_t l) {
+        forwarded.insert(forwarded.end(), b, b + l);
+        return l;
+      });
+      CHECK(!s2.rxAtBoundary() && s2.rxFramer.skip == 2100 - 595 && s2.isLeHandle(0x0041));
+
+      // Append a real Disconnection Complete right after the 2100-byte payload.
+      std::vector<uint8_t> rest(bigAcl.begin() + 600, bigAcl.end());
+      rest.insert(rest.end(), fakeDisc, fakeDisc + sizeof fakeDisc);
+      s2.forwardRealRx(rest.data(), rest.size(), [&](const uint8_t *b, size_t l) {
+        forwarded.insert(forwarded.end(), b, b + l);
+        return l;
+      });
+      CHECK(s2.rxAtBoundary() && !s2.isLeHandle(0x0041) && forwarded.size() == bigAcl.size() + sizeof fakeDisc);
+
+      // Oversized ISO frame (0x05, length 2200 in bits 0..13 with flags in bits 14..15) also drains cleanly.
+      s2.addLeHandle(0x0042);
+      std::vector<uint8_t> bigIso(5 + 2200, 0x55);
+      bigIso[0] = 0x05; bigIso[1] = 0x42; bigIso[2] = 0x00;
+      const uint16_t isoHdrLen = uint16_t(2200 | 0x8000u);
+      bigIso[3] = uint8_t(isoHdrLen & 0xff); bigIso[4] = uint8_t(isoHdrLen >> 8);
+      const uint8_t fakeDisc42[] = {0x04, 0x05, 0x04, 0x00, 0x42, 0x00, 0x13};
+      std::memcpy(bigIso.data() + 12, fakeDisc42, sizeof fakeDisc42);
+      s2.forwardRealRx(bigIso.data(), bigIso.size(), [](const uint8_t *, size_t l) { return l; });
+      CHECK(s2.rxAtBoundary() && s2.isLeHandle(0x0042));
+    }
+
+    // 3c. Enhanced SCO path normalization (0x043d / 0x043e), random Own_Address_Type stripping, and enableLeMaskPatch vs enableLeReadyEvents.
+    {
+      ErhaiBtHciShim s3;
+      s3.resetController();
+      auto feedTx = [&](const std::vector<uint8_t> &pkt) {
+        size_t p = 0;
+        const int act = s3.pullFrame([&](uint8_t *dst, uint32_t max) -> uint32_t {
+          const size_t n = (pkt.size() - p < max) ? (pkt.size() - p) : size_t(max);
+          if (n) std::memcpy(dst, pkt.data() + p, n);
+          p += n;
+          return uint32_t(n);
+        });
+        CHECK(act == 1 && s3.txHave == pkt.size());
+        std::vector<uint8_t> out(s3.txBuf, s3.txBuf + s3.txHave);
+        s3.consumeForwarded();
+        return out;
+      };
+
+      // 0x043d (59 B params): inPath=0x01 (PCM) -> forced to 0x00 + fmt/msb/unit cleared; outPath=0xff (test) preserved.
+      std::vector<uint8_t> sco59(4 + 59, 0);
+      sco59[0] = 0x01; sco59[1] = 0x3d; sco59[2] = 0x04; sco59[3] = 59;
+      sco59[4 + 46] = 0xaa; sco59[4 + 48] = 0xbb; sco59[4 + 50] = 0x01; sco59[4 + 52] = 0x08;
+      sco59[4 + 47] = 0xcc; sco59[4 + 49] = 0xdd; sco59[4 + 51] = 0xff; sco59[4 + 53] = 0x09;
+      auto out59 = feedTx(sco59);
+      CHECK(out59[4 + 50] == 0x00 && out59[4 + 52] == 0x00 && out59[4 + 46] == 0x00 && out59[4 + 48] == 0x00);
+      CHECK(out59[4 + 51] == 0xff && out59[4 + 53] == 0x09 && out59[4 + 47] == 0xcc);
+
+      // 0x043e (63 B params, base=4): both paths PCM -> normalized to HCI 0x00.
+      std::vector<uint8_t> sco63(4 + 63, 0);
+      sco63[0] = 0x01; sco63[1] = 0x3e; sco63[2] = 0x04; sco63[3] = 63;
+      sco63[4 + 4 + 50] = 0x02; sco63[4 + 4 + 52] = 0x10;
+      sco63[4 + 4 + 51] = 0x00; sco63[4 + 4 + 53] = 0x10;
+      auto out63 = feedTx(sco63);
+      CHECK(out63[4 + 4 + 50] == 0x00 && out63[4 + 4 + 52] == 0x00 && out63[4 + 4 + 51] == 0x00 && out63[4 + 4 + 53] == 0x00);
+
+      // Random address stripping before 0x2005 / 0x2035, then preserved once programmed, and 0x200c boolean clamping.
+      std::vector<uint8_t> scan7 = {0x01, 0x0b, 0x20, 7, 0x01, 0x10, 0x00, 0x10, 0x00, 0x01, 0x00};
+      CHECK(feedTx(scan7)[4 + 5] == 0x00);
+      std::vector<uint8_t> extAdv25(4 + 25, 0);
+      extAdv25[0] = 0x01; extAdv25[1] = 0x36; extAdv25[2] = 0x20; extAdv25[3] = 25;
+      extAdv25[4 + 0] = 2; extAdv25[4 + 10] = 0x03;  // handle 2, RPA-or-random 0x03 -> stripped to 0x02
+      CHECK(feedTx(extAdv25)[4 + 10] == 0x02);
+      // Program per-set random address for handle 2 (0x2035), verify preserved, then remove set (0x203c) -> stripped again.
+      std::vector<uint8_t> setAdvRand = {0x01, 0x35, 0x20, 7, 2, 0x11, 0x22, 0x33, 0x44, 0x55, 0xc6};
+      (void)feedTx(setAdvRand);
+      CHECK(feedTx(extAdv25)[4 + 10] == 0x03);
+      (void)feedTx({0x01, 0x3c, 0x20, 1, 2});
+      CHECK(feedTx(extAdv25)[4 + 10] == 0x02);
+      // Program global LE random address (0x2005) -> 0x200b/0x2041/0x2043 keep random bit; 0x200c clamps >1 to 1.
+      (void)feedTx({0x01, 0x05, 0x20, 6, 1, 2, 3, 4, 5, 0xc0});
+      CHECK(feedTx(scan7)[4 + 5] == 0x01);
+      auto clamped = feedTx({0x01, 0x0c, 0x20, 2, 0x05, 0x09});
+      CHECK(clamped[4] == 1 && clamped[5] == 1);
+
+      // Decoupled enableLeMaskPatch vs enableLeReadyEvents:
+      s3.resetController();
+      s3.enableLeMaskPatch = false;
+      s3.enableLeReadyEvents = true;
+      auto maskNoPatch = feedTx({0x01, 0x01, 0x20, 8, 0x1f, 0x00, 0, 0, 0, 0x01, 0, 0});
+      // PAwR bit 40 is still stripped, while DLE (0x40) and PHY (0x08 in byte 1) are NOT forced in when enableLeMaskPatch=false!
+      CHECK(maskNoPatch[4] == 0x1f && maskNoPatch[5] == 0x00 && (maskNoPatch[9] & 0x01u) == 0);
+    }
+
+    // 3d. H4LeAclPbPatcher removes reused BR/EDR (0x03) & SCO (0x2c) handles and skips inter-packet IBS bytes without resyncs.
+    {
+      H4LeAclPbPatcher pb2;
+      const uint8_t leConn[] = {0x3e, 0x05, 0x01, 0x00, 0x12, 0x00, 0x00};
+      pb2.onEvent(leConn, sizeof leConn);
+      const uint8_t brConn[] = {0x03, 11, 0x00, 0x12, 0x00, 1, 2, 3, 4, 5, 6, 0x01, 0x00};
+      pb2.onEvent(brConn, sizeof brConn);  // Handle 0x0012 reused by BR/EDR!
+      uint8_t txWithIbs[] = {kIbsWakeInd, kIbsWakeAck, kH4Acl, 0x12, 0x20, 0x01, 0x00, 0x99, kIbsSleepInd};
+      pb2.patch(txWithIbs, sizeof txWithIbs);
+      CHECK(txWithIbs[4] == 0x20 && pb2.stats().patched == 0 && pb2.stats().resyncs == 0);
+
+      pb2.onEvent(leConn, sizeof leConn);
+      const uint8_t scoConn[] = {0x2c, 17, 0x00, 0x12, 0x00, 1, 2, 3, 4, 5, 6, 0x02, 0, 0, 0, 0, 0, 0, 0};
+      pb2.onEvent(scoConn, sizeof scoConn);
+      pb2.patch(txWithIbs, sizeof txWithIbs);
+      CHECK(txWithIbs[4] == 0x20 && pb2.stats().patched == 0 && pb2.stats().resyncs == 0);
+    }
   }
   // 4. boardIdOverride selects board-specific NVM (.b2e) when hardware board id is absent/zero, with .bin fallback.
   {

@@ -2242,7 +2242,8 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     // Independent power evidence keeps AC connected while charge is stopped,
     // even if this round's Type-C observer did not answer.
     const uint64_t now = nowMs();
-    const bool ucsiPower = piano_contract_status_fresh(&fContract, now) &&
+    const bool ucsiPower = (piano_contract_status_fresh(&fContract, now) ||
+                            piano_contract_status_display_fresh(&fContract, now)) &&
                            fContract.connected && fContract.sink;
     const bool busPower = piano_mca_has(&fMca, McaBusVoltage) && fMca.value[McaBusVoltage] >= 4000000;
     if (!ownBusNow && (ucsiPower || busPower)) v.external = v.chargeCapable = true;
@@ -3346,7 +3347,7 @@ void PianoPower::stepPolicy(uint64_t now)
       fContractRefresh = now;
     }
     publishCharge(now, v.board);
-    if (gArgs.ps && !fLink.st.notify_holds) publishBattery((now - fStartMs) / 1000, v.port);
+    if (gArgs.ps) publishBattery((now - fStartMs) / 1000, v.port);
   }
   if (o.decided || o.waitingPd || o.waitingBoard || o.refused || o.full) logPolicy(o, now);
   if (o.resync) relinkMca(now, o.events & PIANO_CHG_EV_WAKE ? "after the wake" : "the firmware lost the source (#18)");

@@ -20,15 +20,36 @@ namespace {
 
 void testGeometryAndArena()
 {
-  // Reject invalid dimensions (too small, too large, odd).
+  // Reject uninitialized geometry, out-of-range/odd dimensions, and invalid bit-depth combinations.
   EncGeometry g;
+  { Layout uninit; assert(!populateEncLayout(uninit, g)); }
   assert(!g.configure(0, 0));
   assert(!g.configure(126, 128));
+  assert(!g.configure(127, 128));
   assert(!g.configure(128, 126));
+  assert(!g.configure(128, 127));
   assert(!g.configure(129, 128));
   assert(!g.configure(128, 129));
+  assert(!g.configure(3841, 2160));
   assert(!g.configure(3842, 2160));
+  assert(!g.configure(3840, 2161));
   assert(!g.configure(3840, 2162));
+  assert(!g.configure(UINT32_MAX, UINT32_MAX));
+  for (uint32_t badDepth : {0u, 7u, 9u, 11u, 12u, 16u}) {
+    assert(!g.configure(1920, 1080, false, false, false, badDepth));
+    assert(!g.configure(1920, 1080, false, false, true, badDepth));
+  }
+  // 10-bit is valid only for HEVC Main10, never AVC; verify HDR10 LUT delta and 4K10 2-slot input cap.
+  assert(!g.configure(1920, 1080, false, false, false, 10));
+  {
+    EncGeometry h8, h10, k8, k10;
+    assert(h8.configure(1920, 1080, false, false, true, 8) && h8.inputSlots == 4);
+    assert(h10.configure(1920, 1080, false, false, true, 10) && h10.inputSlots == 4);
+    assert(h10.nonComv == h8.nonComv + EncGeometry::kHdr10LutBytes && h10.nonComv == 353792u);
+    assert(k8.configure(3840, 2160, false, false, true, 8) && k8.inputSlots == 4);
+    assert(k10.configure(3840, 2160, false, false, true, 10) && k10.inputSlots == 2);
+    assert(k10.nonComv == k8.nonComv + EncGeometry::kHdr10LutBytes && k10.nonComv == 551168u);
+  }
 
   struct Case {
     uint32_t w, h;

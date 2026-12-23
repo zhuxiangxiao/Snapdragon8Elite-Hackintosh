@@ -3,13 +3,14 @@
 // against a model of the charger firmware (it takes or refuses writes and reads them back as the real one does: the input limit
 // as requested, the float voltage as 2 mV - 3600, the charge current not at all) and of the PD source (9 V when asked, if it
 // offers it). Every planned write is checked against the policy's allowlist and the owner's ceilings. Build and run:
-//   cc -std=c11 -Wall -Wextra -Werror -c package/PianoPower/ChargePolicy.c -o /tmp/ChargePolicy.o
+//   cc -std=c11 -Wall -Wextra -Werror -c drivers/PianoPower/ChargePolicy.c -o /tmp/ChargePolicy.o
 //   c++ -std=c++20 -Wall -Wextra -Werror -I drivers/PianoPower drivers/PianoPower/tests/policy_host.cpp /tmp/ChargePolicy.o -o /tmp/policy_host && /tmp/policy_host
 // (tooling/k27/build-native-piano-power.sh runs it before the kext; the wiring into PianoPower is tested in power_host.cpp.)
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <tuple>
 #include <vector>
 #include "ChargePolicy.h"
 #include "PianoMca.h"
@@ -2541,9 +2542,59 @@ static void testOwnBus()
   }
 }
 
+static void testHvOscillationCooldown()
+{
+  // Rapid 9 V <-> 5 V source PDO oscillation + ICL readback drift stays bounded (hv_icl_relocks <= 3)
+  // and recovers cleanly after a physical >= 10 s detach/re-attach.
+  StrictSim s;
+  s.cfg.hv = 1; s.cfg.rp = s.cfg.ramp = 1; s.cfg.rp_cap_ma = 3000;
+  s.cfg.hv_order = s.cfg.hv_caps = s.cfg.qc = s.cfg.fv_hot = 1;
+  s.boardValid = PIANO_CHG_IN_CONN1 | PIANO_CHG_IN_CONN2;
+  s.loadMa = 3200; s.soc = 40;
+
+  s.pd({{5000, 5000, 3000}, {9000, 9000, 3000}});
+  s.fixed9 = 3000; s.pps9 = 0;
+  for (unsigned i = 0; i < 40 && s.busMv != 9000; ++i) s.step();
+  s.contractMa = 3000;
+  s.run(4);
+  CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500);
+
+  // Oscillate source to 5V-only and back without unplugging: policy settles safely on 5V without runaway writes.
+  for (int cyc = 0; cyc < 4; ++cyc) {
+    s.pd({{5000, 5000, 3000}});
+    s.fixed9 = 0; s.busMv = 5000; s.contractMv = 5000; s.contractMa = 3000;
+    s.run(3);
+    CHECK(s.st.hv != PIANO_CHG_HV_ON && s.icl <= 3000 && s.st.hv_icl_relocks <= 3);
+
+    s.pd({{5000, 5000, 3000}, {9000, 9000, 3000}});
+    s.fixed9 = 3000;
+    s.run(3);
+    CHECK(s.st.hv_icl_relocks <= 3);
+  }
+
+  // Physical unplug >= 15 s resets session cleanly; new attach generation re-establishes 9 V 2500 mA.
+  s.contractValid = s.sourceValid = false; s.typecSource = false; s.type = PIANO_CHG_T_UNKNOWN;
+  s.busMv = 0; s.pdos.clear();
+  s.step(15000);
+  CHECK(!s.st.attached);
+  ++s.contractGen;
+  s.contractValid = s.sourceValid = true;
+  s.typecSource = true; s.type = PIANO_CHG_T_PD; s.busMv = 5000; s.contractMv = 5000; s.contractMa = 3000;
+  s.pd({{5000, 5000, 3000}, {9000, 9000, 3000}});
+  s.fixed9 = 3000;
+  for (unsigned i = 0; i < 40 && s.busMv != 9000; ++i) {
+    s.step();
+    if (s.busMv == 9000) s.contractMv = 9000;
+  }
+  s.contractMv = 9000; s.contractMa = 3000;
+  s.run(6);
+  CHECK(s.busMv == 9000 && s.st.hv == PIANO_CHG_HV_ON && s.icl == 2500 && s.fcc == 3500);
+}
+
 int main()
 {
   testOwnBus();
+  testHvOscillationCooldown();
   testT14FiveVoltMax();
   testT14NineVolt();
   testT14NotifyCycle();

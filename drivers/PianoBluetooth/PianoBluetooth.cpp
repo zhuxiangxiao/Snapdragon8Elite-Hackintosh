@@ -1325,7 +1325,7 @@ void PianoBluetooth::pumpShim()
     }
   };
   auto drainShimRx = [&]() {
-    if (fShim->rxFramer.pos != 0 || !fShim->rxAvailable()) return;
+    if (!fShim->rxAtBoundary() || !fShim->rxAvailable()) return;
     (void)fShim->drainRx([](const uint8_t *buf, size_t len) -> size_t {
       return qbt_transport_receive(buf, uint32_t(len));
     });
@@ -1352,7 +1352,7 @@ void PianoBluetooth::pumpShim()
       });
       fObserved = p.rawHave;
     }
-    while (p.rawHave && !(fShim->rxFramer.pos == 0 && fShim->rxAvailable())) {
+    while (p.rawHave && !(fShim->rxAtBoundary() && fShim->rxAvailable())) {
       const size_t taken = fShim->forwardRealRx(gStream, p.rawHave, [](const uint8_t *buf, size_t len) -> size_t {
         return qbt_transport_receive(buf, uint32_t(len));
       });
@@ -1364,7 +1364,8 @@ void PianoBluetooth::pumpShim()
     }
   };
   const bool lemask = qbt_bt_lemask == 1;
-  fShim->enableLeReadyEvents = lemask;
+  fShim->enableLeMaskPatch = lemask;
+  fShim->enableLeReadyEvents = lemask || (qbt_bt_lerdy == 1);
   flush();
   (void)portPoll(p);
   traceRx();

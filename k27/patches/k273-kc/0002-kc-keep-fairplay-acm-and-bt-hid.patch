@@ -1,0 +1,16 @@
+diff --git a/configs/kc-keep.txt b/configs/kc-keep.txt
+index 625aaa3..cc7f1e5 100644
+--- a/configs/kc-keep.txt
++++ b/configs/kc-keep.txt
+@@ -13,4 +13,10 @@ com.apple.plugin.IOgPTPPlugin
+ com.apple.driver.AppleDiskImages2
+ com.apple.filesystems.hfs.kext
+ com.apple.driver.AppleMultitouchDriver
+- com.apple.driver.driverkit.serial
++com.apple.driver.driverkit.serial
++com.apple.driver.AppleCredentialManager
++com.apple.driver.FairPlayIOKit
++com.apple.driver.AppleBluetoothMultitouch
++com.apple.driver.AppleTopCaseHIDEventDriver
++com.apple.driver.AppleActuatorDriver
++com.apple.driver.IOBluetoothHIDDriver

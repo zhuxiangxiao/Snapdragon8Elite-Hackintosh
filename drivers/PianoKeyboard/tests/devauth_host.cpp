@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests for QcomTeeMsg, PianoRpmb, PianoDevAuthSession, and PianoErofsSuper.
+// Build: cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -c ../QcomTeeMsg.c -o "${devauth_objs:=$(mktemp -d "${TMPDIR:-/tmp}/devauth.XXXXXXXX")}/QcomTeeMsg.o" && trap 'rm -rf "$devauth_objs"' EXIT && cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -c ../PianoRpmb.c -o "$devauth_objs/PianoRpmb.o" && cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -c ../PianoQteeFs.c -o "$devauth_objs/PianoQteeFs.o" && cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -c ../PianoDevAuthSession.c -o "$devauth_objs/PianoDevAuthSession.o" && cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -c ../../PianoPower/QcomMdt.c -o "$devauth_objs/QcomMdt.o" && c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I../../PianoPower devauth_host.cpp "$devauth_objs"/*.o -o /tmp/devauth_host && /tmp/devauth_host
 #include "QcomTeeMsg.h"
 #include "PianoRpmb.h"
 #include "PianoQteeFs.h"
@@ -759,6 +760,45 @@ static void testErofsAndSuper() {
     wr32(bd + 12288 + 44, 0);
     wr32(bd + 12288 + 4096 + 44, 0);
     CHECK(piano_erofs::lpFindPartition(vecRead, &badDisk, badDisk.disk.size(), hAlloc, hFree, nullptr, "vendor_a", &bp) == -2);
+
+    // Direct erofsReadInode / erofsReadFile / erofsLookup underflow & partition-end boundary hardening checks:
+    piano_erofs::ErofsVolume underflowVol = vol;
+    underflowVol.metaOffset = underflowVol.part.totalBytes + 32;
+    CHECK(piano_erofs::erofsReadInode(underflowVol, 0, &in) == -22);
+
+    // Extended 64-byte inode placed 32 bytes before partition end -> rejected (-5) without reading past totalBytes.
+    VecMem edgeDisk = mem;
+    piano_erofs::Partition edgePart{};
+    CHECK(piano_erofs::lpFindPartition(vecRead, &edgeDisk, edgeDisk.disk.size(), hAlloc, hFree, nullptr, "vendor_a", &edgePart) == 0);
+    piano_erofs::ErofsVolume edgeVol{};
+    CHECK(piano_erofs::erofsMount(edgePart, scratch, sizeof(scratch), &edgeVol) == 0);
+    const uint64_t last32Nid = (edgeVol.part.totalBytes - edgeVol.metaOffset - 32u) / 32u;
+    // Logical offset of last32Nid in vendor_a is 65536 - 32 = block 15 + 4064 -> physical 0x60000 + 7*4096 + 4064.
+    uint8_t *lastIno = edgeDisk.disk.data() + 0x60000 + 7 * 4096u + 4064u;
+    wr16(lastIno + 0, 0x0001u);  // ext=1 (64-byte header), flat plain layout=0
+    CHECK(piano_erofs::erofsReadInode(edgeVol, last32Nid, &in) == -5);
+    // Compact 32-byte inode at last slot with nonzero xattr icount -> xattrBytes crosses totalBytes -> rejected (-5).
+    wr16(lastIno + 0, 0x0000u);  // compact 32-byte header
+    wr16(lastIno + 2, 4u);       // xattr icount = 4 -> 24 B past partition end
+    CHECK(piano_erofs::erofsReadInode(edgeVol, last32Nid, &in) == -5);
+
+    // erofsReadFile inline tail overflow / out-of-bounds guard:
+    piano_erofs::ErofsInode badTail{};
+    badTail.size = 12;
+    badTail.layout = piano_erofs::kErofsLayoutFlatInline;
+    badTail.inoOffset = edgeVol.part.totalBytes - 16u;
+    badTail.inlineOffset = 12u;  // only 4 bytes left before totalBytes, reading 12 B must fail (-5)
+    uint8_t tmpOut[16]{};
+    CHECK(piano_erofs::erofsReadFile(edgeVol, badTail, 0, tmpOut, 12) == -5);
+
+    // Corrupt directory entry offsets (nameoff0 not multiple of 12, or eoff < noff) rejected with -5.
+    VecMem dirBad = mem;
+    wr16(dirBad.disk.data() + 0x20000 + 2 * 4096u + 8, 14u);  // root dir block 2 nameoff0 = 14 (% 12 != 0)
+    piano_erofs::Partition dirPart{};
+    CHECK(piano_erofs::lpFindPartition(vecRead, &dirBad, dirBad.disk.size(), hAlloc, hFree, nullptr, "vendor_a", &dirPart) == 0);
+    piano_erofs::ErofsVolume dirVol{};
+    CHECK(piano_erofs::erofsMount(dirPart, scratch, sizeof(scratch), &dirVol) == 0);
+    CHECK(piano_erofs::erofsLookup(dirVol, "firmware/devauth.mbn", &in) == -5);
   }
 }
 

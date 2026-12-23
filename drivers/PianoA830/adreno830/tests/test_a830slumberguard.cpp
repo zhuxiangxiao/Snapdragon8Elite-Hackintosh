@@ -437,8 +437,41 @@ int main()
     for(size_t at=text.find("accessBegin(false)");at!=std::string::npos;at=text.find("accessBegin(false)",at+1))++gates;
     CHECK(gates>=4);   /* the tick, the reap, the close and the inner gate each carry one */
 
+    /* 10. Close-race abort & fence-wake ordering contract (closing_ atomic latch before lock acquisition). */
+    {
+        volatile uint32_t closingLatch=0;
+        unsigned fenceWakes=0;
+        auto closeBegin=[&]()->bool {
+            if(__atomic_exchange_n(&closingLatch,1u,__ATOMIC_ACQ_REL))return false;
+            ++fenceWakes;
+            return true;
+        };
+        auto mapView=[&](bool live)->IOReturn {
+            if(__atomic_load_n(&closingLatch,__ATOMIC_ACQUIRE)!=0 || !live)return kIOReturnAborted;
+            return kIOReturnSuccess;
+        };
+        CHECK(mapView(true)==kIOReturnSuccess);
+        CHECK(closeBegin() && fenceWakes==1);
+        CHECK(!closeBegin() && fenceWakes==1);   /* idempotent second close */
+        CHECK(mapView(true)==kIOReturnAborted);
+
+        const size_t closeFn=text.find("IOReturn AGXDeviceUserClient::clientClose()");
+        CHECK(closeFn!=std::string::npos);
+        if(closeFn!=std::string::npos) {
+            const size_t exchAt=text.find("__atomic_exchange_n(&closing_,1u,__ATOMIC_ACQ_REL)",closeFn);
+            const size_t wakeAt=text.find("fence->wakeAll()",closeFn);
+            const size_t lockAt=text.find("IOLockLock(g.lock)",closeFn);
+            CHECK(exchAt!=std::string::npos && wakeAt!=std::string::npos && lockAt!=std::string::npos);
+            CHECK(exchAt<wakeAt && wakeAt<lockAt);   /* closing_ latched and fence waiters woken BEFORE taking g.lock */
+        }
+        CHECK(text.find("box->core.setAllocationCancel(&closing_);")!=std::string::npos);
+        CHECK(text.find("if(closing())return kIOReturnAborted;")!=std::string::npos);
+        CHECK(text.find("if(closing() || !live_) {IOLockUnlock(lock_);return kIOReturnAborted;}")!=std::string::npos);
+        CHECK(text.find("(render_server && owner && owner->closing())")!=std::string::npos);
+    }
+
     std::printf("PASS: %u slumber-guard checks (tick trim / orphan reap / BoMap-BoFree acquire + "
-                "inner gate / client-close park / mount wake-aware reap + admission re-check, drain "
+                "inner gate / client-close park + close-race abort / mount wake-aware reap + admission re-check, drain "
                 "semantics, lost and stuck-power paths, static source patterns)\n",gChecks);
     return 0;
 }

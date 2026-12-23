@@ -8,7 +8,7 @@ can never ship again:
   2. /  mlb-serial-number      == $PIANO_MLB
   3. /chosen mac-address-wifi0 == $PIANO_WIFI0_MAC
   4. /chosen owner-systemos-uuid == 00000000-0000-0000-0000-000000000000
-  5. /chosen root-matching contains 54F9EA64-FF63-466F-B480-8406EF108E21
+  5. /chosen root-matching contains $PIANO_ROOT_UUID (or default legacy/ADR-001 root UUIDs)
 
 Identity expectations (1-3) come from the environment (config/machine.env
 loaded by the caller, or PIANO_SERIAL / PIANO_MLB / PIANO_WIFI0_MAC).
@@ -35,7 +35,11 @@ EXPECTED_WIFI0_MAC = (
     bytes.fromhex(_wifi0_mac.replace(":", "")) if _wifi0_mac else None
 )
 EXPECTED_OWNER_SYSOS_UUID = "00000000-0000-0000-0000-000000000000"
-EXPECTED_ROOT_UUID = "54F9EA64-FF63-466F-B480-8406EF108E21"
+EXPECTED_ROOT_UUIDS = (
+    "54F9EA64-FF63-466F-B480-8406EF108E21",  # legacy partition root
+    "44862903-2EB4-4C18-9221-7F2DA976B285",  # ADR-001 macos-vg APFS volume group root
+)
+EXPECTED_ROOT_UUID = os.environ.get("PIANO_ROOT_UUID") or EXPECTED_ROOT_UUIDS[0]
 
 
 def parse_adt_node(buf: bytes, offset: int = 0, depth: int = 0):
@@ -147,9 +151,12 @@ def check_invariants(path: Path) -> int:
         failures.append(
             f"/chosen owner-systemos-uuid={owner_uuid!r} (expected {EXPECTED_OWNER_SYSOS_UUID!r})"
         )
-    if EXPECTED_ROOT_UUID not in root_matching:
+    env_root = os.environ.get("PIANO_ROOT_UUID")
+    expected_roots = (env_root,) if env_root else EXPECTED_ROOT_UUIDS
+    matched_root = next((u for u in expected_roots if u in root_matching), None)
+    if matched_root is None:
         failures.append(
-            f"/chosen root-matching={root_matching!r} (missing {EXPECTED_ROOT_UUID!r})"
+            f"/chosen root-matching={root_matching!r} (expected one of {expected_roots!r})"
         )
 
     loc = "standalone" if offset == 0 else f"offset {hex(offset)}"
@@ -159,10 +166,11 @@ def check_invariants(path: Path) -> int:
             print(f"  - {f}")
         return 1
 
+    wifi_str = wifi_mac.hex() if wifi_mac is not None else "<missing>"
     print(
         f"PASS [{path}] ({loc}, adt_bytes={len(adt_bytes)}, adt_sha256={adt_sha}): "
-        f"serial={serial} mlb={mlb} wifi0={wifi_mac.hex()} "
-        f"owner-systemos-uuid={owner_uuid} root-uuid={EXPECTED_ROOT_UUID}"
+        f"serial={serial} mlb={mlb} wifi0={wifi_str} "
+        f"owner-systemos-uuid={owner_uuid} root-uuid={matched_root}"
     )
     return 0
 

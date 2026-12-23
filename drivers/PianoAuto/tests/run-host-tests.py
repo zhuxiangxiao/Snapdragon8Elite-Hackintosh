@@ -145,7 +145,9 @@ def main():
             daemon_check(out)
             shell_bootargs(out)
         if 'kernel' in want:
-            kernel_checks(out, c_files=[PKG / n for n in C_FILES], headers=['TouchRotation.h'], cpp_headers=['AmbientBacklight.h'])
+            kernel_checks(out, c_files=[PKG / n for n in C_FILES],
+                          headers=['TouchRotation.h', 'AndroidBrightness.h'],
+                          cpp_headers=['AmbientBacklight.h'])
     print('PASS PianoAuto host tests')
 
 

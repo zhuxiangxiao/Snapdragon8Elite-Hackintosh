@@ -10,6 +10,7 @@
 #include "AudioPins.h"
 #include "AudioAmps.h"
 #include "AudioLog.h"
+#include "BitI2c.h"
 #include "SmmuStream.h"
 #include <cstdio>
 #include <cstring>
@@ -276,9 +277,225 @@ static void testSpeakerProbeOptIn()
   CHECK(piano_audio_spk_probe_enabled("piano-audio-spk-probe=0 piano-audio-spk-probe=1"));
 }
 
+struct MockI2cTarget {
+  uint8_t address = 0x34;
+  bool sdaLow = false, sclLow = false;
+  bool mSda = true, mScl = true;
+  bool lastSda = true, lastScl = true;
+  enum State { kIdle, kAddr, kAckAddr, kWr, kAckWr, kRd, kRdAck, kIgnore } st = kIdle;
+  int bits = 0;
+  uint8_t shift = 0;
+  bool reading = false;
+  int nackWriteByte = -1;  // 1-based data byte index to NACK
+  int writtenInFrame = 0;
+  int stretchBudgetUs = 0, stretchLeftUs = 0;
+  int stuckLowClocks = 0;  // >0: hold sdaLow until N falling SCL edges
+  unsigned starts = 0, stops = 0;
+  std::vector<bool> readMasterAcks;
+  std::vector<uint8_t> curWrite;
+  std::vector<std::vector<uint8_t>> writes;
+  std::vector<uint8_t> txData;
+  size_t txPos = 0;
+
+  bool sda() const { return mSda && !sdaLow; }
+  bool scl() const { return mScl && !sclLow; }
+
+  void flushWrite() {
+    if (!curWrite.empty()) { writes.push_back(curWrite); curWrite.clear(); }
+  }
+
+  void step() {
+    const bool curSda = sda(), curScl = scl();
+    if (lastScl && curScl && lastSda != curSda) {
+      if (!curSda) {  // START or repeated START
+        flushWrite();
+        ++starts;
+        st = kAddr;
+        bits = 0;
+        shift = 0;
+        sdaLow = (stuckLowClocks > 0);
+      } else {        // STOP
+        flushWrite();
+        ++stops;
+        st = kIdle;
+        sdaLow = (stuckLowClocks > 0);
+      }
+    } else if (!lastScl && curScl) {  // rising SCL
+      if (st == kAddr || st == kWr) {
+        shift = uint8_t((shift << 1) | (curSda ? 1 : 0));
+        ++bits;
+      } else if (st == kRdAck) {
+        const bool ack = !curSda;
+        readMasterAcks.push_back(ack);
+        if (ack) {
+          st = kRd;
+          bits = 0;
+          shift = txPos < txData.size() ? txData[txPos++] : 0xffu;
+        } else {
+          st = kIgnore;
+        }
+      }
+    } else if (lastScl && !curScl) {  // falling SCL
+      if (stuckLowClocks > 0) {
+        if (--stuckLowClocks == 0) sdaLow = false;
+        else sdaLow = true;
+      }
+      if (stretchBudgetUs > 0 && st != kIdle) {
+        sclLow = true;
+        stretchLeftUs = stretchBudgetUs;
+      }
+      if (st == kAddr && bits == 8) {
+        reading = (shift & 1u) != 0;
+        if ((shift >> 1) == address) {
+          st = kAckAddr;
+          sdaLow = true;
+          writtenInFrame = 0;
+        } else {
+          st = kIgnore;
+          sdaLow = false;
+        }
+      } else if (st == kAckAddr) {
+        if (reading) {
+          st = kRd;
+          bits = 0;
+          shift = txPos < txData.size() ? txData[txPos++] : 0xffu;
+          sdaLow = ((shift & 0x80u) == 0);
+          shift = uint8_t(shift << 1);
+          bits = 1;
+        } else {
+          st = kWr;
+          bits = 0;
+          shift = 0;
+          sdaLow = false;
+        }
+      } else if (st == kWr && bits == 8) {
+        ++writtenInFrame;
+        if (nackWriteByte == writtenInFrame) {
+          st = kIgnore;
+          sdaLow = false;
+        } else {
+          curWrite.push_back(shift);
+          st = kAckWr;
+          sdaLow = true;
+        }
+      } else if (st == kAckWr) {
+        st = kWr;
+        bits = 0;
+        shift = 0;
+        sdaLow = false;
+      } else if (st == kRd) {
+        if (bits < 8) {
+          sdaLow = ((shift & 0x80u) == 0);
+          shift = uint8_t(shift << 1);
+          ++bits;
+        } else {
+          st = kRdAck;
+          sdaLow = false;  // release SDA for master ACK/NACK
+        }
+      }
+    }
+    lastSda = sda();
+    lastScl = scl();
+  }
+
+  LineIo io() {
+    return {
+      this,
+      [](void *c, bool r) { auto *t = static_cast<MockI2cTarget *>(c); t->mSda = r; t->step(); },
+      [](void *c, bool r) { auto *t = static_cast<MockI2cTarget *>(c); t->mScl = r; t->step(); },
+      [](void *c) { return static_cast<MockI2cTarget *>(c)->sda(); },
+      [](void *c) { return static_cast<MockI2cTarget *>(c)->scl(); },
+      [](void *c, unsigned us) {
+        auto *t = static_cast<MockI2cTarget *>(c);
+        if (t->sclLow) {
+          if (int(us) >= t->stretchLeftUs) {
+            t->stretchLeftUs = 0;
+            t->sclLow = false;
+            t->step();
+          } else {
+            t->stretchLeftUs -= int(us);
+          }
+        }
+      }
+    };
+  }
+};
+
+static void testBitI2c()
+{
+  // 1. Multi-byte write + repeated-START writeRead with intermediate ACK and final NACK.
+  {
+    MockI2cTarget tgt;
+    tgt.txData = {0x19, 0x88, 0x5a};
+    BitI2c bus;
+    bus.configure(tgt.io(), 5, 200);
+    const uint8_t wbuf[] = {0x04, 0xc0, 0x01};
+    CHECK(bus.write(0x34, wbuf, sizeof wbuf) == I2c::ok && bus.failedByte == 0);
+    CHECK(tgt.writes.size() == 1 && tgt.writes[0].size() == 3 && tgt.writes[0][0] == 0x04 && tgt.writes[0][2] == 0x01);
+
+    const uint8_t reg = 0x00;
+    uint8_t rbuf[3] = {};
+    CHECK(bus.writeRead(0x34, &reg, 1, rbuf, sizeof rbuf) == I2c::ok);
+    CHECK(rbuf[0] == 0x19 && rbuf[1] == 0x88 && rbuf[2] == 0x5a);
+    CHECK(tgt.starts == 3 && tgt.stops == 2);
+    CHECK(tgt.readMasterAcks.size() == 3 && tgt.readMasterAcks[0] && tgt.readMasterAcks[1] && !tgt.readMasterAcks[2]);
+  }
+
+  // 2. Address NACK and mid-payload data NACK (failedByte tracking + clean STOP).
+  {
+    MockI2cTarget tgt;
+    BitI2c bus;
+    bus.configure(tgt.io(), 5, 200);
+    const uint8_t wbuf[] = {0x10, 0x20, 0x30};
+    CHECK(bus.write(0x37, wbuf, sizeof wbuf) == I2c::nackAddress && bus.failedByte == 0 && tgt.stops == 1);
+
+    tgt.nackWriteByte = 2;
+    CHECK(bus.write(0x34, wbuf, sizeof wbuf) == I2c::nackData && bus.failedByte == 2 && tgt.stops == 2);
+  }
+
+  // 3. Clock stretching within timeout succeeds; exceeding stretchUs returns I2c::stretchTimeout.
+  {
+    MockI2cTarget tgt;
+    tgt.stretchBudgetUs = 25;
+    BitI2c okBus;
+    okBus.configure(tgt.io(), 5, 100);
+    const uint8_t b = 0xa5;
+    CHECK(okBus.write(0x34, &b, 1) == I2c::ok);
+
+    MockI2cTarget slowTgt;
+    slowTgt.stretchBudgetUs = 500;
+    BitI2c shortBus;
+    shortBus.configure(slowTgt.io(), 5, 30);
+    CHECK(shortBus.write(0x34, &b, 1) == I2c::stretchTimeout);
+  }
+
+  // 4. Stuck-low SDA reports I2c::busBusy (>9 clocks), 9-clock recover() clears released line, and fails if shorted.
+  {
+    MockI2cTarget tgt;
+    tgt.sdaLow = true;
+    tgt.stuckLowClocks = 14;  // exceeds single 9-clock auto-recover inside run()
+    BitI2c bus;
+    bus.configure(tgt.io(), 5, 200);
+    const uint8_t b = 0x01;
+    CHECK(bus.write(0x34, &b, 1) == I2c::busBusy);
+    tgt.sdaLow = true;
+    tgt.stuckLowClocks = 4;
+    CHECK(bus.recover() && tgt.sda());
+    CHECK(bus.write(0x34, &b, 1) == I2c::ok);
+
+    MockI2cTarget shorted;
+    shorted.sdaLow = true;
+    shorted.stuckLowClocks = 100;  // never releases within 9 clocks
+    BitI2c deadBus;
+    deadBus.configure(shorted.io(), 5, 200);
+    CHECK(!deadBus.recover());
+  }
+}
+
 int main()
 {
   testSpeakerProbeOptIn();
+  testBitI2c();
   testTables();
   testLoads();
   testDecode();

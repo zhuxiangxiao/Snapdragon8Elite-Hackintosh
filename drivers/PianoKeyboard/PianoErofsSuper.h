@@ -200,8 +200,9 @@ inline int erofsMount(const Partition &part, uint8_t *scratch, size_t scratchCap
 }
 
 inline int erofsReadInode(const ErofsVolume &v, uint64_t nid, ErofsInode *out) {
-  if (!out || nid > (v.part.totalBytes - v.metaOffset) / 32) return -22;
+  if (!out || v.metaOffset > v.part.totalBytes || nid > (v.part.totalBytes - v.metaOffset) / 32) return -22;
   const uint64_t off = v.metaOffset + nid * 32ULL;
+  if (v.part.totalBytes - off < 32u) return -5;
   uint8_t raw[64];
   if (v.part.read(off, raw, 32) != 0) return -5;
   const uint16_t fmt = rd16(raw);
@@ -209,10 +210,11 @@ inline int erofsReadInode(const ErofsVolume &v, uint64_t nid, ErofsInode *out) {
   const uint8_t layout = static_cast<uint8_t>((fmt >> 1) & 7u);
   if (layout != kErofsLayoutFlatPlain && layout != kErofsLayoutFlatInline) return -45;   // ENOTSUP (compressed / chunk)
   const uint32_t hdrLen = ext ? 64u : 32u;
+  if (v.part.totalBytes - off < hdrLen) return -5;
   if (ext && v.part.read(off, raw, 64) != 0) return -5;
   const uint16_t icount = rd16(raw + 2);
   const uint32_t xattrBytes = icount ? (12u + (static_cast<uint32_t>(icount) - 1u) * 4u) : 0u;
-  if (off + hdrLen + xattrBytes > v.part.totalBytes) return -5;
+  if (v.part.totalBytes - off - hdrLen < xattrBytes) return -5;
   out->size = ext ? rd64(raw + 8) : static_cast<uint64_t>(rd32(raw + 8));
   out->inoOffset = off;
   out->rawBlkaddr = rd32(raw + 16);
@@ -233,7 +235,8 @@ inline int erofsReadFile(const ErofsVolume &v, const ErofsInode &in, uint64_t of
   const uint64_t basePhys = static_cast<uint64_t>(in.rawBlkaddr) * v.blkSize;
   while (rem && pos < fullEnd) {
     const size_t chunk = (rem < fullEnd - pos) ? rem : static_cast<size_t>(fullEnd - pos);
-    if (basePhys > v.part.totalBytes || pos > v.part.totalBytes - basePhys) return -5;
+    if (basePhys > v.part.totalBytes || pos > v.part.totalBytes - basePhys ||
+        chunk > v.part.totalBytes - basePhys - pos) return -5;
     const uint64_t phys = basePhys + pos;
     if (v.part.read(phys, out, chunk) != 0) return -5;
     out += chunk;
@@ -241,7 +244,11 @@ inline int erofsReadFile(const ErofsVolume &v, const ErofsInode &in, uint64_t of
     rem -= chunk;
   }
   if (rem) {
-    const uint64_t tailAt = in.inoOffset + in.inlineOffset + (pos - fullEnd);
+    if (in.inoOffset > v.part.totalBytes || in.inlineOffset > v.part.totalBytes - in.inoOffset) return -5;
+    const uint64_t inlineBase = in.inoOffset + in.inlineOffset;
+    const uint64_t tailDelta = pos - fullEnd;
+    if (tailDelta > v.part.totalBytes - inlineBase || rem > v.part.totalBytes - inlineBase - tailDelta) return -5;
+    const uint64_t tailAt = inlineBase + tailDelta;
     if (v.part.read(tailAt, out, rem) != 0) return -5;
   }
   return 0;

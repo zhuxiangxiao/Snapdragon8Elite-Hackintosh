@@ -905,26 +905,29 @@ void testEcosystemAllowlistHomeKitAndSidp()
     assert(service->intProps["AksOpenedEco"] == 0);
 
     // 2. Ecosystem daemon allowlist (16 daemons + 16-char MAXCOMLEN truncations; ctkd moved to SoftAKS) -> AksOpenedEco, strict RO, sel=84 op=0x1a.
-    struct EcoCase { const char *name; MockTask *task; uid_t uid; };
+    // Entitled identityservices/identityservicesd additionally receive narrow kCapRefKey on sel=43 (ML-KEM / SoftAKS RefKey),
+    // while unentitled identityservicesd and all other ecosystem daemons (even when entitled) stay blocked on sel=43.
+    struct EcoCase { const char *name; MockTask *task; uid_t uid; bool expectRefKey; };
     EcoCase cases[] = {
-        {"akd", &entitledUser, 501},
-        {"apsd", &plainRoot, 0},
-        {"cloudd", &plainUser, 501},
-        {"bird", &plainUser, 501},
-        {"identityservices", &entitledUser, 501},
-        {"identityservicesd", &plainUser, 501},
-        {"imagent", &plainUser, 501},
-        {"sharingd", &plainUser, 501},
-        {"rapportd", &plainUser, 501},
-        {"findmydeviced", &plainRoot, 0},
-        {"searchpartyd", &plainRoot, 0},
-        {"trustd", &plainRoot, 0},
-        {"fairplayd", &plainRoot, 0},
-        {"fairplaydeviceid", &plainRoot, 0},
-        {"fairplaydeviceidentityd", &plainRoot, 0},
-        {"adid", &plainRoot, 0},
-        {"accountsd", &plainUser, 501},
-        {"cdpd", &plainUser, 501},
+        {"akd", &entitledUser, 501, false},
+        {"apsd", &plainRoot, 0, false},
+        {"cloudd", &plainUser, 501, false},
+        {"bird", &plainUser, 501, false},
+        {"identityservices", &entitledUser, 501, true},
+        {"identityservicesd", &entitledUser, 501, true},
+        {"identityservicesd", &plainUser, 501, false},
+        {"imagent", &plainUser, 501, false},
+        {"sharingd", &plainUser, 501, false},
+        {"rapportd", &plainUser, 501, false},
+        {"findmydeviced", &plainRoot, 0, false},
+        {"searchpartyd", &plainRoot, 0, false},
+        {"trustd", &plainRoot, 0, false},
+        {"fairplayd", &plainRoot, 0, false},
+        {"fairplaydeviceid", &plainRoot, 0, false},
+        {"fairplaydeviceidentityd", &plainRoot, 0, false},
+        {"adid", &plainRoot, 0, false},
+        {"accountsd", &plainUser, 501, false},
+        {"cdpd", &plainUser, 501, false},
     };
     const uint64_t uiBefore = service->intProps["AksOpenedUi"];
     uint64_t expectedEco = 0;
@@ -957,12 +960,55 @@ void testEcosystemAllowlistHomeKitAndSidp()
         std::map<std::string, int64_t> dec;
         assert(decodeDerState(buf, ds501.structureOutputSize, dec) && dec["sls"] == 0 && dec["bh"] == -501);
 
-        // Key ops remain blocked with kAksUnsupported.
+        // Bag mutations, wrap/unwrap, and device/FV mutations remain strictly blocked in dispatchReadOnlyMethod.
         uint64_t wIn[2] = {h501, 7}, wOut = 0;
         IOExternalMethodArguments w{wIn, 2, &wOut, 1, buf, sizeof(buf), nullptr, 0, "abc", 3};
         assert(c->externalMethod(10, &w) == kAksUnsupported);
+        assert(c->externalMethod(11, &w) == kAksUnsupported);
+        for (uint32_t bagSel : {2u, 3u, 4u, 5u, 6u, 12u, 13u}) {
+            IOExternalMethodArguments bagArg{&h501, 1, &wOut, 1, buf, sizeof(buf)};
+            assert(c->externalMethod(bagSel, &bagArg) == kAksUnsupported);
+        }
+        for (uint32_t permSel : {8u, 9u, 30u, 32u, 74u, 75u, 76u, 77u, 78u, 85u}) {
+            IOExternalMethodArguments permArg{&h501, 1, &wOut, 1, buf, sizeof(buf)};
+            assert(c->externalMethod(permSel, &permArg) == kIOReturnNotPermitted);
+        }
+
         IOExternalMethodArguments rk{&h501, 1, nullptr, 0, buf, sizeof(buf), nullptr, 0, "abc", 3};
-        assert(c->externalMethod(43, &rk) == kAksUnsupported);
+        if (ec.expectRefKey) {
+            assert(c->externalMethod(43, &rk) == kIOReturnBadArgument);
+            auto reqKem = makeDerDict({{"o", derUtf8("oc")}, {"bc", derInt(4)}, {"kt", derInt(14)}});
+            std::vector<uint8_t> kemOut(4096, 0);
+            IOExternalMethodArguments aKem{&h501, 1, nullptr, 0, kemOut.data(), static_cast<uint32_t>(kemOut.size()),
+                                           nullptr, 0, reqKem.data(), static_cast<uint32_t>(reqKem.size())};
+            assert(c->externalMethod(43, &aKem) == kIOReturnSuccess && aKem.structureOutputSize > 1568);
+            DerTlv rkSet, ekTlv;
+            assert(findDerDictValue(kemOut.data(), aKem.structureOutputSize, "rk", rkSet) && rkSet.tag == 0x31);
+            assert(findDerDictValue(rkSet.hdr, static_cast<size_t>(rkSet.next - rkSet.hdr), "pub", ekTlv) &&
+                   ekTlv.valLen == 1568);
+            auto reqEnc = makeDerDict({{"o", derUtf8("oke")}, {"kt", derInt(14)},
+                                       {"pub", std::vector<uint8_t>(ekTlv.hdr, ekTlv.next)}});
+            std::vector<uint8_t> encOut(4096, 0);
+            IOExternalMethodArguments aEnc{&h501, 1, nullptr, 0, encOut.data(), static_cast<uint32_t>(encOut.size()),
+                                           nullptr, 0, reqEnc.data(), static_cast<uint32_t>(reqEnc.size())};
+            assert(c->externalMethod(43, &aEnc) == kIOReturnSuccess);
+            DerTlv ctTlv, ssTlv;
+            assert(findDerDictValue(encOut.data(), aEnc.structureOutputSize, "d", ctTlv) && ctTlv.valLen == 1568);
+            assert(findDerDictValue(encOut.data(), aEnc.structureOutputSize, "ock", ssTlv) && ssTlv.valLen == 32);
+            auto reqDec = makeDerDict({{"o", derUtf8("okd")}, {"ro", derInt(1)},
+                                       {"rk", std::vector<uint8_t>(kemOut.data(), kemOut.data() + aKem.structureOutputSize)},
+                                       {"d", std::vector<uint8_t>(ctTlv.hdr, ctTlv.next)}});
+            uint8_t ssDec[32]{};
+            IOExternalMethodArguments aDec{&h501, 1, nullptr, 0, ssDec, sizeof(ssDec), nullptr, 0,
+                                           reqDec.data(), static_cast<uint32_t>(reqDec.size())};
+            assert(c->externalMethod(43, &aDec) == kIOReturnSuccess && std::memcmp(ssDec, ssTlv.val, 32) == 0);
+            auto reqSik = makeDerDict({{"o", derUtf8("oskc2")}, {"bc", derInt(4)}, {"kt", derInt(1)}});
+            IOExternalMethodArguments aSik{&h501, 1, nullptr, 0, buf, sizeof(buf), nullptr, 0,
+                                           reqSik.data(), static_cast<uint32_t>(reqSik.size())};
+            assert(c->externalMethod(43, &aSik) == kAksUnsupported);
+        } else {
+            assert(c->externalMethod(43, &rk) == kAksUnsupported);
+        }
         c->release();
     }
 
@@ -1268,6 +1314,37 @@ void verifySoftAksKemAllVariants(IOUserClient *client, uint64_t bagHandle)
         IOExternalMethodArguments aOkd3{&bagHandle, 1, nullptr, 0, ss3, sizeof(ss3), nullptr, 0,
                                         reqOkd3.data(), static_cast<uint32_t>(reqOkd3.size())};
         assert(client->externalMethod(43, &aOkd3) == kIOReturnSuccess && std::memcmp(ss3, ssEncap.data(), 32) == 0);
+
+        // Negative ML-KEM checks: FIPS 203 modulus check (ek coeff >= 3329), bad lengths, tampered ct implicit rejection, tampered rk tag.
+        std::vector<uint8_t> badEk = ekBytes;
+        badEk[0] = 0xff;
+        badEk[1] = static_cast<uint8_t>((badEk[1] & 0xf0u) | 0x0fu);  // coeff0 = 4095 >= 3329
+        auto reqBadEk = makeDerDict({{"o", derUtf8("oke")}, {"kt", derInt(tc.kt)}, {"pub", octetOf(badEk)}});
+        std::vector<uint8_t> badOut(4096, 0);
+        IOExternalMethodArguments aBadEk{&bagHandle, 1, nullptr, 0, badOut.data(), static_cast<uint32_t>(badOut.size()),
+                                         nullptr, 0, reqBadEk.data(), static_cast<uint32_t>(reqBadEk.size())};
+        assert(client->externalMethod(43, &aBadEk) == kAksError);
+
+        std::vector<uint8_t> shortEk(ekBytes.begin(), ekBytes.end() - 1);
+        auto reqShortEk = makeDerDict({{"o", derUtf8("oke")}, {"kt", derInt(tc.kt)}, {"pub", octetOf(shortEk)}});
+        IOExternalMethodArguments aShortEk{&bagHandle, 1, nullptr, 0, badOut.data(), static_cast<uint32_t>(badOut.size()),
+                                           nullptr, 0, reqShortEk.data(), static_cast<uint32_t>(reqShortEk.size())};
+        assert(client->externalMethod(43, &aShortEk) == kIOReturnBadArgument);
+
+        std::vector<uint8_t> tamperedCt = ctBytes;
+        tamperedCt[0] ^= 0x01;
+        auto reqTamperedCt = makeDerDict({{"o", derUtf8("okd")}, {"ro", derInt(1)}, {"rk", blobRaw}, {"d", octetOf(tamperedCt)}});
+        uint8_t ssImplicit[32]{};
+        IOExternalMethodArguments aTamperedCt{&bagHandle, 1, nullptr, 0, ssImplicit, sizeof(ssImplicit), nullptr, 0,
+                                              reqTamperedCt.data(), static_cast<uint32_t>(reqTamperedCt.size())};
+        assert(client->externalMethod(43, &aTamperedCt) == kIOReturnSuccess && std::memcmp(ssImplicit, ssEncap.data(), 32) != 0);
+
+        std::vector<uint8_t> tamperedRk = blobRaw;
+        tamperedRk.back() ^= 0x80;
+        auto reqTamperedRk = makeDerDict({{"o", derUtf8("okd")}, {"ro", derInt(1)}, {"rk", tamperedRk}, {"d", octetOf(ctBytes)}});
+        IOExternalMethodArguments aTamperedRk{&bagHandle, 1, nullptr, 0, ssImplicit, sizeof(ssImplicit), nullptr, 0,
+                                              reqTamperedRk.data(), static_cast<uint32_t>(reqTamperedRk.size())};
+        assert(client->externalMethod(43, &aTamperedRk) == kAksError);
 
 #ifdef __APPLE__
         // 5. Bidirectional cross-verification with Apple's live libcorecrypto.dylib (exact identityservicesd/ctkd wire contract).

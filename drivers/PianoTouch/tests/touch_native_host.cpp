@@ -20,6 +20,7 @@
 #include "TouchInject.h"
 #include "TouchTrack.h"
 #include "TouchPower.h"
+#include "PianoTouchRecovery.h"
 #include "../../PianoAuto/TouchRotation.h"
 #include <cmath>
 #include <cstdio>
@@ -651,9 +652,42 @@ static void testUuid()
   CHECK(!screenUuidValid("01234567-89AB-CDEF-0123-456789abcdeg"));    // not hex
 }
 
+static void testRecoveryTimers()
+{
+  uint64_t elapsed = 999;
+  // 5000 ms display-off unmute baseline reset boundaries.
+  CHECK(!unmuteNeedsBaselineReset(true, true, true, 0, 10000, &elapsed));
+  CHECK(!unmuteNeedsBaselineReset(false, true, true, 1000, 7000, &elapsed));   // PowerStep::resume
+  CHECK(!unmuteNeedsBaselineReset(true, false, true, 1000, 7000, &elapsed));   // controller failed restart
+  CHECK(!unmuteNeedsBaselineReset(true, true, false, 1000, 7000, &elapsed));   // no reference yet
+  CHECK(!unmuteNeedsBaselineReset(true, true, true, 5000, 4999, &elapsed));    // backward clock skew
+  CHECK(!unmuteNeedsBaselineReset(true, true, true, 1000, 5999, &elapsed));    // 4999 ms (< 5000 ms)
+  CHECK(elapsed == 999);
+  CHECK(unmuteNeedsBaselineReset(true, true, true, 1000, 6000, &elapsed) && elapsed == 5000);
+  CHECK(unmuteNeedsBaselineReset(true, true, true, 1000, 12500, &elapsed) && elapsed == 11500);
+
+  // 3000 ms sticky palm / native blocked lockout recovery boundaries.
+  uint64_t since = 0;
+  elapsed = 0;
+  CHECK(!stepPalmLockout(false, true, since, 1000, &elapsed) && since == 0);   // muted/not reporting
+  CHECK(!stepPalmLockout(true, false, since, 1000, &elapsed) && since == 0);   // clear
+  CHECK(!stepPalmLockout(true, true, since, 1000, &elapsed) && since == 1000); // latch start
+  CHECK(!stepPalmLockout(true, true, since, 3999, &elapsed) && since == 1000); // 2999 ms (< 3000 ms)
+  CHECK(!stepPalmLockout(true, true, since, 900, &elapsed) && since == 900);   // clock rollback re-anchors
+  CHECK(!stepPalmLockout(true, true, since, 3899, &elapsed) && since == 900);
+  CHECK(stepPalmLockout(true, true, since, 3900, &elapsed) && since == 0 && elapsed == 3000);
+
+  // Intermittent release clears timer so normal < 3 s palm rests never reset baseline.
+  CHECK(!stepPalmLockout(true, true, since, 5000, &elapsed) && since == 5000);
+  CHECK(!stepPalmLockout(true, false, since, 7500, &elapsed) && since == 0);
+  CHECK(!stepPalmLockout(true, true, since, 8000, &elapsed) && since == 8000);
+  CHECK(!stepPalmLockout(false, true, since, 11500, &elapsed) && since == 0);
+}
+
 int main()
 {
   testUuid();
+  testRecoveryTimers();
   testDescriptor();
   testDriverModel();
   testTap();

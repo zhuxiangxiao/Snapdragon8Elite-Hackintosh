@@ -2996,6 +2996,12 @@ bool isSeTokenProcess(const char *who)
             (who[15] == '\0' || strcmp(who + 15, "en") == 0));
 }
 
+bool isIdentityServicesProcess(const char *who)
+{
+    return who && strncmp(who, "identityservices", 16) == 0 &&
+           (who[16] == '\0' || strcmp(who + 16, "d") == 0);
+}
+
 bool isEcosystemServiceProcess(const char *who)
 {
     if (!who || !who[0] || isAuthOrKeybagProcess(who))
@@ -3005,7 +3011,7 @@ bool isEcosystemServiceProcess(const char *who)
            strcmp(who, "apsd") == 0 ||
            strcmp(who, "cloudd") == 0 ||
            strcmp(who, "bird") == 0 ||
-           (strncmp(who, "identityservices", 16) == 0 && (who[16] == '\0' || strcmp(who + 16, "d") == 0)) ||
+           isIdentityServicesProcess(who) ||
            strcmp(who, "imagent") == 0 ||
            strcmp(who, "sharingd") == 0 ||
            strcmp(who, "rapportd") == 0 ||
@@ -3821,6 +3827,8 @@ class AppleKeyStoreUserClient final : public IOUserClient {
             return kIOReturnSuccess;
         case kSelFvSetProtection:
             return handleFvSetProtection(args);
+        case kSelRefKeyOp:
+            return hasCap(kCapRefKey) ? handleRefKeyOp(args, true) : kAksUnsupported;
         default:
             return kAksUnsupported;
         }
@@ -4174,7 +4182,7 @@ class AppleKeyStore final : public IOService {
                 return refuseOpen(kIOReturnNotReady, who, isAdmin, canAccessKeys);
             }
         } else if (fUiReadOnly && isEcosystemServiceProcess(who)) {
-            caps = kCapState;
+            caps = kCapState | ((canAccessKeys && isIdentityServicesProcess(who)) ? kCapRefKey : 0u);
             readOnlyState = true;
             allowUidState = true;
             ecoReadOnly = true;

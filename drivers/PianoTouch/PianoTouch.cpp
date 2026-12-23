@@ -133,6 +133,7 @@
 #include "PianoTouchCalibration.h"   // generated (tooling/k27/gen-touch-calibration.py) into the ignored out/ tree
 #include "SmmuStream.h"
 #include "TouchPace.h"
+#include "PianoTouchRecovery.h"
 #include "TouchPower.h"
 #include "PianoTouchClient.h"   // "PianoTouchContact": the last frame with a finger, for PianoKeyboard's tap veto
 #include "../common/PianoIrq.h"
@@ -2151,10 +2152,11 @@ bool PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
   case PowerStep::unmute: {
     const uint64_t t0 = nowMs();
     const bool back = restart(s == PowerStep::resume, mc);
-    if (s == PowerStep::unmute && back && fMatrix->haveReference && fMutedSinceMs &&
-        now >= fMutedSinceMs && now - fMutedSinceMs >= 5000) {
+    uint64_t mutedElapsedMs = 0;
+    if (unmuteNeedsBaselineReset(s == PowerStep::unmute, back, fMatrix->haveReference,
+                                 fMutedSinceMs, now, &mutedElapsedMs)) {
       matrixReset(*fMatrix, mc);
-      note("display on: baseline reset after %llu ms off", (unsigned long long)(now - fMutedSinceMs));
+      note("display on: baseline reset after %llu ms off", (unsigned long long)mutedElapsedMs);
     }
     fMutedSinceMs = 0;
     note("%s: %s after %llu ms%s", s == PowerStep::resume ? "power: system on" : "display on",
@@ -2443,21 +2445,17 @@ void PianoTouch::serve()
     bool hasPalm = false;
     for (const Track &t : fTracker.t)
       if (t.state == TrackState::active && t.palm) { hasPalm = true; break; }
-    if (fPower.reporting() && (fNative.blocked || hasPalm)) {
-      if (!fPalmLockSinceMs || pass < fPalmLockSinceMs) fPalmLockSinceMs = pass;
-      else if (pass - fPalmLockSinceMs >= 3000) {
-        ++fPalmLockResets;
-        if (fPalmLockResets <= 10 || fPalmLockResets % 20 == 0) {
-          note("native: palm/blocked lockout for %llu ms (blocked=%u, downs=%u/%u, reset=%u): resetting baseline and unblocking",
-               (unsigned long long)(pass - fPalmLockSinceMs), fNative.blocked ? 1u : 0u,
-               fNative.downs, fTracker.downs, fPalmLockResets);
-        }
-        lost(pass);
-        matrixReset(*fMatrix, mc);
-        fPalmLockSinceMs = 0;
+    uint64_t palmLockElapsedMs = 0;
+    if (stepPalmLockout(fPower.reporting(), fNative.blocked || hasPalm,
+                        fPalmLockSinceMs, pass, &palmLockElapsedMs)) {
+      ++fPalmLockResets;
+      if (fPalmLockResets <= 10 || fPalmLockResets % 20 == 0) {
+        note("native: palm/blocked lockout for %llu ms (blocked=%u, downs=%u/%u, reset=%u): resetting baseline and unblocking",
+             (unsigned long long)palmLockElapsedMs, fNative.blocked ? 1u : 0u,
+             fNative.downs, fTracker.downs, fPalmLockResets);
       }
-    } else {
-      fPalmLockSinceMs = 0;
+      lost(pass);
+      matrixReset(*fMatrix, mc);
     }
     // The controller quiet (TouchPace.h Quiet): it idles. Under the default rules it is then read only when it announces a frame;
     // a reference still being learned is formed from the frames so far (TouchMatrix.h matrixSettle).

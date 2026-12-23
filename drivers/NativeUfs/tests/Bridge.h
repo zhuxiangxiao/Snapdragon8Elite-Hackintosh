@@ -113,6 +113,7 @@ static void ufs_test_reset (Callback cb, uint64_t physical)
   memset (memory, 0, sizeof (memory));
   gHost = { memory, physical, true, false, 0x1000, nullptr };
   gRootDiagnostic = UfsRootDiagnostics {};
+  gRpmbDiagnostic = UfsRootDiagnostics {};
   gStoreOpen = gLogOpen = false;
   gStoreFirst = gStoreBlocks = gLogFirst = gLogBlocks = 0;
   hostSlotGeometryRegionA (kRegionSlots);

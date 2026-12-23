@@ -283,7 +283,9 @@ class H4LeAclPbPatcher {
       handleCount_ = 0;
       return;
     }
-    if (ev[0] == 0x05 && ev[1] == 4 && len == 6 && ev[2] == 0x00) {
+    if ((ev[0] == 0x05 && ev[1] == 4 && len == 6 && ev[2] == 0x00) ||
+        (ev[0] == 0x03 && ev[1] == 11 && len == 13 && ev[2] == 0x00) ||
+        (ev[0] == 0x2c && ev[1] == 17 && len == 19 && ev[2] == 0x00)) {
       removeHandle(le16(ev + 3) & 0x0fffu);
       return;
     }
@@ -297,6 +299,7 @@ class H4LeAclPbPatcher {
     for (size_t i = 0; i < count; ++i) {
       uint8_t &b = bytes[i];
       if (!type_) {
+        if (isIbs(b)) continue;
         const size_t len = headerLength(b);
         if (!len) {
           ++stats_.resyncs;

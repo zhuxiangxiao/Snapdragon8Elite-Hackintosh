@@ -189,6 +189,11 @@ int main ()
   {
     reset ();
     gRpmbState = 0;
+    assert (hostRead4k (0, 7, 1, out.data ()) == kIOReturnSuccess);
+    const uint32_t rootCmdBefore = gRootDiagnostic.command;
+    const uint32_t rootLunBefore = gRootDiagnostic.lun;
+    const uint32_t rootOpBefore = gRootDiagnostic.opcode;
+    const uint32_t rootResBefore = gRootDiagnostic.result;
     uint32_t sectors = 0, rel = 0;
     m.rpmbAttentionOnce = 1;
     assert (hostRpmbInfo (&sectors, &rel) == kIOReturnSuccess && sectors == 4096 && rel == 32 && gRpmbState == 0);
@@ -203,19 +208,33 @@ int main ()
     assert (hostRpmbTransfer (true, tx.data (), 1) == kIOReturnSuccess && m.written.size () == 512 && m.written[0] == 0xaa && m.written[511] == 0x55);
     m.rpmbAttentionOnce = 1;
     assert (hostRpmbTransfer (false, rx.data (), 1) == kIOReturnSuccess && rx[0] == 0x5a && rx[511] == 0xa5 && gRpmbState == 0);
-    // Descriptor / protocol / check-condition faults never poison the root host.
+    assert (gRootDiagnostic.command == rootCmdBefore && gRootDiagnostic.lun == rootLunBefore &&
+            gRootDiagnostic.opcode == rootOpBefore && gRootDiagnostic.result == rootResBefore);
+    assert (gRpmbDiagnostic.command > 0 && gRpmbDiagnostic.lun == kRpmbLun && gRpmbDiagnostic.result == kIOReturnSuccess);
+    // Descriptor / protocol / check-condition faults never poison the root host or overwrite gRootDiagnostic.
     reset ();
     gRpmbState = 0;
+    assert (hostRead4k (0, 3, 1, out.data ()) == kIOReturnSuccess);
+    const uint32_t snapCmd = gRootDiagnostic.command;
     m.queryRefused = 1ULL << 0x02;
     assert (hostRpmbInfo (&sectors, &rel) != kIOReturnSuccess && !gHost.poisoned && gHost.ready && gRpmbState == 0);
+    assert (gRootDiagnostic.command == snapCmd && gRootDiagnostic.result == kIOReturnSuccess && gRootDiagnostic.lun == 0);
+    assert (gRpmbDiagnostic.result == kIOReturnError);
     assert (hostRead4k (0, 1, 1, out.data ()) == kIOReturnSuccess);
-    reset (Fault::CheckCondition);
+    reset ();
+    assert (hostRead4k (0, 5, 1, out.data ()) == kIOReturnSuccess);
+    const uint32_t snapCmd2 = gRootDiagnostic.command;
+    m.fault = Fault::CheckCondition;
     gRpmbState = 0;
     assert (hostRpmbTransfer (false, rx.data (), 1) == kIOReturnNotReady && !gHost.poisoned && gHost.ready && gRpmbState == 0);
-    // A timed-out RPMB command keeps only its stuck slot out via gRpmbState == 2, without poisoning gHost.
-    reset (Fault::Timeout);
+    assert (gRootDiagnostic.command == snapCmd2 && gRootDiagnostic.sense == 0 && gRootDiagnostic.result == kIOReturnSuccess);
+    assert (gRpmbDiagnostic.result == kIOReturnNotReady && gRpmbDiagnostic.sense == 0x062900);
+    // A timed-out RPMB command keeps only its stuck slot out via gRpmbState == 2, without poisoning gHost or gRootDiagnostic.
+    m.fault = Fault::Timeout;
     gRpmbState = 0;
     assert (hostRpmbTransfer (false, rx.data (), 1) == kIOReturnTimeout && !gHost.poisoned && gHost.ready && gRpmbState == 2);
+    assert (gRootDiagnostic.command == snapCmd2 && gRootDiagnostic.result == kIOReturnSuccess);
+    assert (gRpmbDiagnostic.result == kIOReturnTimeout);
     assert (hostRpmbInfo (&sectors, &rel) == kIOReturnNotReady);
     m.fault = Fault::None;
     assert (hostRead4k (0, 1, 1, out.data ()) == kIOReturnSuccess);

@@ -299,37 +299,60 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
   }
   if (inputOffset > input->getLength() || bytes > input->getLength() - inputOffset ||
       outputOffset > output->getLength() || bytes > output->getLength() - outputOffset) return kIOReturnBadArgument;
-  unsigned char *buffer = static_cast<unsigned char *>(IOMalloc(4096));
+  const bool forwardOverlap = (input == output) && (outputOffset > inputOffset) &&
+                              (outputOffset - inputOffset < bytes) && (bytes > 4096);
+  static constexpr unsigned long long kMaxOverlapStageBytes = 16ULL << 20;
+  if (forwardOverlap && bytes > kMaxOverlapStageBytes) return kIOReturnNoMemory;
+  const vm_size_t bufBytes = forwardOverlap ? static_cast<vm_size_t>(bytes) : 4096;
+  unsigned char *buffer = static_cast<unsigned char *>(IOMalloc(bufBytes));
   if (!buffer) return kIOReturnNoMemory;
   IOReturn result = input->prepare();
   if (result) {
-    IOFree(buffer, 4096);
+    IOFree(buffer, bufBytes);
     return result;
   }
   result = output->prepare();
   if (result) {
     input->complete();
-    IOFree(buffer, 4096);
+    IOFree(buffer, bufBytes);
     return result;
   }
   unsigned char chaining[16];
   memcpy(chaining, iv->bytes, 16);
-  for (unsigned long long done = 0; done < bytes; ) {
-    size_t count = static_cast<size_t>(bytes - done > 4096 ? 4096 : bytes - done);
-    if (input->readBytes(inputOffset + done, buffer, count) != count ||
-        cbc(buffer, buffer, count, chaining, *key, operation) ||
-        output->writeBytes(outputOffset + done, buffer, count) != count) {
+  if (forwardOverlap) {
+    if (input->readBytes(inputOffset, buffer, bufBytes) != bufBytes) {
       result = kIOReturnIOError;
-      break;
+    } else {
+      for (size_t done = 0; done < bufBytes; ) {
+        const size_t count = (bufBytes - done > 4096) ? 4096 : (bufBytes - done);
+        if (cbc(buffer + done, buffer + done, count, chaining, *key, operation)) {
+          result = kIOReturnIOError;
+          break;
+        }
+        done += count;
+      }
+      if (!result && output->writeBytes(outputOffset, buffer, bufBytes) != bufBytes) {
+        result = kIOReturnIOError;
+      }
     }
-    done += count;
+  } else {
+    for (unsigned long long done = 0; done < bytes; ) {
+      size_t count = static_cast<size_t>(bytes - done > 4096 ? 4096 : bytes - done);
+      if (input->readBytes(inputOffset + done, buffer, count) != count ||
+          cbc(buffer, buffer, count, chaining, *key, operation) ||
+          output->writeBytes(outputOffset + done, buffer, count) != count) {
+        result = kIOReturnIOError;
+        break;
+      }
+      done += count;
+    }
   }
   if (!result) {
     memcpy(iv->bytes, chaining, 16);
     __atomic_fetch_add(&native_aes_completed, 1, __ATOMIC_RELAXED);
   }
-  cc_clear(4096, buffer);
-  IOFree(buffer, 4096);
+  cc_clear(bufBytes, buffer);
+  IOFree(buffer, bufBytes);
   cc_clear(sizeof(chaining), chaining);
   output->complete();
   input->complete();
@@ -345,10 +368,24 @@ IOReturn NativeAES::performAES(void *input, void *output, task_t task, unsigned 
                               IOAESCompletion callback, void *refcon)
 {
   if (!task || !input || !output || !bytes) return kIOReturnBadArgument;
+  const mach_vm_address_t inAddr = reinterpret_cast<mach_vm_address_t>(input);
+  const mach_vm_address_t outAddr = reinterpret_cast<mach_vm_address_t>(output);
+  if (bytes > ~mach_vm_address_t(0) - inAddr || bytes > ~mach_vm_address_t(0) - outAddr)
+    return kIOReturnBadArgument;
+  if (inAddr < outAddr + bytes && outAddr < inAddr + bytes) {
+    const mach_vm_address_t lo = inAddr < outAddr ? inAddr : outAddr;
+    const mach_vm_address_t hi = (inAddr + bytes > outAddr + bytes) ? (inAddr + bytes) : (outAddr + bytes);
+    IOMemoryDescriptor *shared = IOMemoryDescriptor::withAddressRange(lo, hi - lo, kIODirectionInOut, task);
+    if (!shared) return kIOReturnNoMemory;
+    IOReturn result = performAES(shared, shared, bytes, iv, operation, key,
+                                 inAddr - lo, outAddr - lo, callback, refcon);
+    shared->release();
+    return result;
+  }
   IOMemoryDescriptor *source = IOMemoryDescriptor::withAddressRange(
-      reinterpret_cast<mach_vm_address_t>(input), bytes, kIODirectionOut, task);
+      inAddr, bytes, kIODirectionOut, task);
   IOMemoryDescriptor *destination = IOMemoryDescriptor::withAddressRange(
-      reinterpret_cast<mach_vm_address_t>(output), bytes, kIODirectionIn, task);
+      outAddr, bytes, kIODirectionIn, task);
   if (!source || !destination) {
     if (source) source->release();
     if (destination) destination->release();

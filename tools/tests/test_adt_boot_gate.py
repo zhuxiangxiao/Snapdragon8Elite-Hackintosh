@@ -463,5 +463,154 @@ class Fat32AndAdtBounds(unittest.TestCase):
             gates.adt_properties(b"\x01\x00\x00\x00")
 
 
+class PianoAdtInvariantsAndPatch0020(unittest.TestCase):
+    def _build_device_tree_adt(self, root_uuid: str, owner_uuid: str = "00000000-0000-0000-0000-000000000000",
+                               include_wifi: bool = True) -> bytes:
+        chosen_props = [
+            ("name", b"chosen\0"),
+            ("owner-systemos-uuid", owner_uuid.encode("ascii") + b"\0"),
+            ("root-matching", f"<dict><string>{root_uuid}</string></dict>\0".encode("ascii")),
+        ]
+        if include_wifi:
+            chosen_props.append(("mac-address-wifi0", bytes.fromhex("020011223344")))
+        root_props = [
+            ("name", b"device-tree\0"),
+            ("serial-number", b"SYNTHSERIAL01\0"),
+            ("mlb-serial-number", b"SYNTHMLB012345678\0"),
+        ]
+        return pack((root_props, [(chosen_props, [])]))
+
+    def test_adt_invariants_legacy_and_adr001_and_env_override(self):
+        import os
+        inv = load_module("check_piano_adt_invariants_test", TOOLS / "check-piano-adt-invariants.py")
+        old_env = os.environ.get("PIANO_ROOT_UUID")
+        try:
+            os.environ.pop("PIANO_ROOT_UUID", None)
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                legacy_p = td_path / "legacy.adt"
+                legacy_p.write_bytes(self._build_device_tree_adt("54F9EA64-FF63-466F-B480-8406EF108E21"))
+                self.assertEqual(inv.check_invariants(legacy_p), 0)
+
+                # Packed boot image with ADR-001 macos-vg UUID at non-zero 4-byte aligned offset and missing wifi_mac.
+                vg_adt = self._build_device_tree_adt("44862903-2EB4-4C18-9221-7F2DA976B285", include_wifi=False)
+                packed_p = td_path / "boot-packed.img"
+                packed_p.write_bytes(b"\xaa" * 512 + vg_adt + b"\x55" * 128)
+                self.assertEqual(inv.check_invariants(packed_p), 0)
+
+                # Unknown root UUID fails.
+                bad_p = td_path / "bad.adt"
+                bad_p.write_bytes(self._build_device_tree_adt("11111111-2222-3333-4444-555555555555"))
+                self.assertEqual(inv.check_invariants(bad_p), 1)
+
+                # Explicit PIANO_ROOT_UUID override enforces custom UUID and rejects default UUIDs.
+                custom_uuid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+                os.environ["PIANO_ROOT_UUID"] = custom_uuid
+                self.assertEqual(inv.check_invariants(legacy_p), 1)
+                custom_p = td_path / "custom.adt"
+                custom_p.write_bytes(self._build_device_tree_adt(custom_uuid))
+                self.assertEqual(inv.check_invariants(custom_p), 0)
+        finally:
+            if old_env is None:
+                os.environ.pop("PIANO_ROOT_UUID", None)
+            else:
+                os.environ["PIANO_ROOT_UUID"] = old_env
+
+    def test_patch_0020_applies_and_trims_whitespace_with_maxcomlen(self):
+        import shutil
+        import subprocess
+        patch_path = REPO / "k27" / "patches" / "k273" / "0020-k273-native-sandbox-grant-list-and-all.patch"
+        self.assertTrue(patch_path.is_file())
+        pre_fn = (
+            "static bool\n"
+            "native_sandbox_grant(IOService * service)\n"
+            "{\n"
+            "\tOSString * process = OSDynamicCast(OSString, service->getProperty(\"NativeSandboxGrantProcess\"));\n"
+            "\tchar name[17] = {};\n"
+            "\tif (!process) {\n"
+            "\t\treturn false;\n"
+            "\t}\n"
+            "\tproc_selfname(name, sizeof(name));\n"
+            "\treturn 0 == strncmp(name, process->getCStringNoCopy(), sizeof(name) - 1);\n"
+            "}\n"
+            "\n"
+            "kern_return_t\n"
+        )
+        cxx = shutil.which("c++") or shutil.which("clang++")
+        patch_bin = shutil.which("patch")
+        self.assertIsNotNone(cxx)
+        self.assertIsNotNone(patch_bin)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            target = td_path / "iokit" / "Kernel" / "IOUserClient.cpp"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(pre_fn)
+            subprocess.run([patch_bin, "-p1", "--silent", "-i", str(patch_path)], cwd=td, check=True)
+            patched_body = target.read_text()
+            # Drop trailing `kern_return_t` stub line and compile with a standalone test harness.
+            patched_fn = patched_body[:patched_body.rindex("kern_return_t")]
+            harness = td_path / "test_0020.cpp"
+            harness.write_text(
+                "#include <cassert>\n"
+                "#include <cstring>\n"
+                "#include <string>\n"
+                "static std::string gSelfName;\n"
+                "extern \"C\" void proc_selfname(char *buf, int size) {\n"
+                "  if (size <= 0) return;\n"
+                "  std::strncpy(buf, gSelfName.c_str(), static_cast<size_t>(size - 1));\n"
+                "  buf[size - 1] = '\\0';\n"
+                "}\n"
+                "struct OSObject { virtual ~OSObject() = default; };\n"
+                "struct OSBoolean : OSObject { bool v; explicit OSBoolean(bool b) : v(b) {} };\n"
+                "static OSBoolean gTrue(true), gFalse(false);\n"
+                "static OSBoolean *const kOSBooleanTrue = &gTrue;\n"
+                "struct OSString : OSObject {\n"
+                "  std::string s;\n"
+                "  explicit OSString(const char *c) : s(c ? c : \"\") {}\n"
+                "  bool isEqualTo(const char *c) const { return s == (c ? c : \"\"); }\n"
+                "  const char *getCStringNoCopy() const { return s.c_str(); }\n"
+                "};\n"
+                "struct IOService {\n"
+                "  bool grantAll = false;\n"
+                "  bool hasProc = false;\n"
+                "  OSString proc{\"\"};\n"
+                "  OSObject *getProperty(const char *k) {\n"
+                "    if (std::strcmp(k, \"NativeSandboxGrantAll\") == 0) return grantAll ? &gTrue : &gFalse;\n"
+                "    if (std::strcmp(k, \"NativeSandboxGrantProcess\") == 0 && hasProc) return &proc;\n"
+                "    return nullptr;\n"
+                "  }\n"
+                "};\n"
+                "#define OSDynamicCast(T, expr) dynamic_cast<T *>(expr)\n"
+                + patched_fn +
+                "int main() {\n"
+                "  IOService svc;\n"
+                "  gSelfName = \"WindowServer\";\n"
+                "  assert(!native_sandbox_grant(&svc));\n"
+                "  svc.grantAll = true;\n"
+                "  assert(native_sandbox_grant(&svc));\n"
+                "  svc.grantAll = false; svc.hasProc = true;\n"
+                "  svc.proc.s = \"*\";\n"
+                "  assert(native_sandbox_grant(&svc));\n"
+                "  svc.proc.s = \"foo, * , bar\";\n"
+                "  assert(native_sandbox_grant(&svc));\n"
+                "  svc.proc.s = \" bluetoothd , \\tWindowServer\\t , PerfPowerServices \";\n"
+                "  assert(native_sandbox_grant(&svc));\n"
+                "  gSelfName = \"Window\";\n"
+                "  assert(!native_sandbox_grant(&svc));\n"
+                "  gSelfName = \"WindowServerX\";\n"
+                "  assert(!native_sandbox_grant(&svc));\n"
+                "  // MAXCOMLEN (16 chars): 17+ char token matches 16-char truncated proc_selfname.\n"
+                "  gSelfName = \"PerfPowerService\";\n"
+                "  assert(native_sandbox_grant(&svc));\n"
+                "  svc.proc.s = \" , \\t , \";\n"
+                "  assert(!native_sandbox_grant(&svc));\n"
+                "  return 0;\n"
+                "}\n"
+            )
+            exe = td_path / "test_0020_bin"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(harness), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

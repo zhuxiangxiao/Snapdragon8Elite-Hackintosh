@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index e92c3a1..24004a0 100644
 --- a/iokit/Kernel/IOUserClient.cpp
 +++ b/iokit/Kernel/IOUserClient.cpp
-@@ -4456,13 +4456,37 @@ extern "C" void proc_selfname(char * buf, int size);
+@@ -4456,13 +4456,49 @@ extern "C" void proc_selfname(char * buf, int size);
  static bool
  native_sandbox_grant(IOService * service)
  {
@@ -26,17 +26,29 @@ index e92c3a1..24004a0 100644
 +	}
 +	const size_t max_len = sizeof(name) - 1;
 +	for (const char * at = list; *at;) {
-+		size_t len = 0;
-+		while (at[len] && at[len] != ',') {
-+			++len;
++		size_t raw_len = 0;
++		while (at[raw_len] && at[raw_len] != ',') {
++			++raw_len;
++		}
++		const char * tok = at;
++		size_t len = raw_len;
++		while (len > 0 && (*tok == ' ' || *tok == '\t')) {
++			++tok;
++			--len;
++		}
++		while (len > 0 && (tok[len - 1] == ' ' || tok[len - 1] == '\t')) {
++			--len;
++		}
++		if (len == 1 && tok[0] == '*') {
++			return true;
 +		}
 +		if (len > 0) {
 +			const size_t cmp = len < max_len ? len : max_len;
-+			if (0 == strncmp(name, at, cmp) && (len >= max_len || name[len] == '\0')) {
++			if (0 == strncmp(name, tok, cmp) && (len >= max_len || name[len] == '\0')) {
 +				return true;
 +			}
 +		}
-+		at += len + (at[len] == ',' ? 1 : 0);
++		at += raw_len + (at[raw_len] == ',' ? 1 : 0);
 +	}
 +	return false;
  }

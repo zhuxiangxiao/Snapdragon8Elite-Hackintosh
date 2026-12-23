@@ -52,6 +52,7 @@ struct ErhaiBtHciShim {
     uint8_t leMeta[16] = {};
     size_t pos = 0;
     size_t total = 0;
+    size_t skip = 0;
     bool patchCmdMask = false;
     bool watchBufSize = false;
     bool watchLeFeat = false;
@@ -59,6 +60,7 @@ struct ErhaiBtHciShim {
     bool stopAfterFrame = false;
   } rxFramer;
 
+  bool enableLeMaskPatch = true;
   bool enableLeReadyEvents = true;
   bool sawLeMaskThisFrame = false;
   bool hasRandomAddress = false;
@@ -103,6 +105,7 @@ struct ErhaiBtHciShim {
   {
     resetSession();
     rxFramer = RxFramer{};
+    enableLeMaskPatch = true;
     enableLeReadyEvents = true;
     resetControllerState();
   }
@@ -150,6 +153,7 @@ struct ErhaiBtHciShim {
 
   bool txPending() const { return txReady || txHave != 0 || txDiscard != 0; }
   size_t rxAvailable() const { return rxLen; }
+  bool rxAtBoundary() const { return rxFramer.pos == 0 && rxFramer.skip == 0; }
 
   static void stripRandomOwnAddr(uint8_t &oat, bool haveRand)
   {
@@ -220,7 +224,7 @@ struct ErhaiBtHciShim {
         if (params[5] & 0x01u) ++pawrCleared;
         params[5] = uint8_t(params[5] & ~0x01u);
       }
-      if (enableLeReadyEvents && (params[0] & 0x01u)) {
+      if (enableLeMaskPatch && (params[0] & 0x01u)) {
         if (!hasLeFeatures || (leFeatures[0] & 0x20u) != 0u) params[0] = uint8_t(params[0] | 0x40u);
         if (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) params[1] = uint8_t(params[1] | 0x08u);
       }
@@ -282,11 +286,15 @@ struct ErhaiBtHciShim {
 
   // Tracks active LE handles, local LE features (0x2003), SCO MTU (0x1005), and LE link-ready events
   // across trial/commit passes (state mutates only when self != nullptr; trial sets stopAfterFrame at 0x3e/0x04).
-  // When a corrupt ACL/ISO RX header exceeds kMaxRxFrameBytes, immediately reset RxFramer rather than
-  // swallowing up to 65 KiB so subsequent connection/disconnection events stay framed.
+  // When an oversized ACL/ISO RX header exceeds kMaxRxFrameBytes, drain its declared payload bytes
+  // via f.skip without interpreting payload bytes as H4 indicators or injecting events mid-frame.
   static uint8_t filterRxByte(RxFramer &f, uint8_t b, ErhaiBtHciShim *self = nullptr)
   {
     if (f.pos == 0) {
+      if (f.skip > 0) {
+        --f.skip;
+        return b;
+      }
       f.hdr[0] = b;
       f.patchCmdMask = false;
       f.watchBufSize = false;
@@ -310,6 +318,7 @@ struct ErhaiBtHciShim {
     } else if (f.hdr[0] == 0x02u && f.pos == 4) {
       f.total = 5u + (size_t(f.hdr[3]) | (size_t(b) << 8));
       if (f.total > kMaxRxFrameBytes) {
+        f.skip = f.total - 5u;
         f.pos = 0;
         f.total = 0;
         return b;
@@ -317,6 +326,7 @@ struct ErhaiBtHciShim {
     } else if (f.hdr[0] == 0x05u && f.pos == 4) {
       f.total = 5u + ((size_t(f.hdr[3]) | (size_t(b) << 8)) & 0x3fffu);
       if (f.total > kMaxRxFrameBytes) {
+        f.skip = f.total - 5u;
         f.pos = 0;
         f.total = 0;
         return b;
@@ -391,7 +401,7 @@ struct ErhaiBtHciShim {
   {
     size_t totalAccepted = 0;
     while (totalAccepted < n) {
-      if (rxLen != 0 && rxFramer.pos == 0) break;
+      if (rxLen != 0 && rxAtBoundary()) break;
       uint8_t tmp[256];
       const size_t rem = n - totalAccepted;
       const size_t limit = rem < sizeof(tmp) ? rem : sizeof(tmp);
@@ -400,7 +410,7 @@ struct ErhaiBtHciShim {
       trial.stopAfterFrame = false;
       for (size_t i = 0; i < limit; ++i) {
         tmp[i] = filterRxByte(trial, p[totalAccepted + i]);
-        if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0)) {
+        if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0 && trial.skip == 0)) {
           chunk = i + 1u;
           break;
         }

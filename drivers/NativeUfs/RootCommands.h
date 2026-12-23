@@ -98,6 +98,15 @@ struct UfsPrd { uint64_t addr; uint32_t bytes; };
 static constexpr unsigned kMaxPrds = (kUcdStride - kPrdtOffset) / 16;
 static constexpr uint32_t kXferMax = 1U << 20, kPrdMax = 256U << 10;
 static bool gZeroCopy = true;
+static UfsRootDiagnostics gRpmbDiagnostic;
+
+static IOReturn recordCommandTransport (bool poison, IOReturn result, uint32_t ocs)
+{
+  if (poison) return recordTransport (result, ocs);
+  gRpmbDiagnostic.result = static_cast<uint32_t> (result);
+  gRpmbDiagnostic.ocs = ocs;
+  return result;
+}
 
 // UniXNU-piano: dataSynced (native-ufs-direct's reads, hostReadPrd only): the PRDT names physical pages the caller cleans before and
 // invalidates after the command itself (they have no single kernel address), so the data's cache maintenance here is skipped.
@@ -116,24 +125,25 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
       gHost.poisoned = true;
       gHost.ready = false;
     }
-    return recordTransport (kIOReturnBusy, *ocs);
+    return recordCommandTransport (poison, kIOReturnBusy, *ocs);
   }
   if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
     if (poison) {
       gHost.poisoned = true;
       gHost.ready = false;
     }
-    return recordTransport (kIOReturnIOError, *ocs);
+    return recordCommandTransport (poison, kIOReturnIOError, *ocs);
   }
-  gRootDiagnostic.command.increment ();
-  gRootDiagnostic.type = slot.ucd[0];
-  gRootDiagnostic.lun = slot.ucd[2];
-  gRootDiagnostic.opcode = slot.ucd[slot.ucd[0] == 1 ? 16 : 12];
-  gRootDiagnostic.scsi = 0xffff;
-  gRootDiagnostic.response = 0;
-  gRootDiagnostic.protocol = 0;
-  gRootDiagnostic.residual = 0;
-  gRootDiagnostic.sense = 0;
+  UfsRootDiagnostics &diag = poison ? gRootDiagnostic : gRpmbDiagnostic;
+  diag.command.increment ();
+  diag.type = slot.ucd[0];
+  diag.lun = slot.ucd[2];
+  diag.opcode = slot.ucd[slot.ucd[0] == 1 ? 16 : 12];
+  diag.scsi = 0xffff;
+  diag.response = 0;
+  diag.protocol = 0;
+  diag.residual = 0;
+  diag.sense = 0;
   uint8_t *utrd = slot.utrd;
   uint64_t ucdPhys = slot.ucdPhys;
   uint32_t *words = reinterpret_cast<uint32_t *> (utrd);
@@ -190,9 +200,10 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
   hostPerfDepth (-1);
   hostPerfSpan (kUfsPerfDevice, deviceStart, dataBytes);
   if (end == UfsTransferEnd::Completed) __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);
-  gRootDiagnostic.polls = state.polls;
-  gRootDiagnostic.dbSeen = state.doorbellSeen;
-  gRootDiagnostic.isSeen = state.interruptSeen;
+  UfsRootDiagnostics &diag = poison ? gRootDiagnostic : gRpmbDiagnostic;
+  diag.polls = state.polls;
+  diag.dbSeen = state.doorbellSeen;
+  diag.isSeen = state.interruptSeen;
   *ocs = state.ocs;
   if (end != UfsTransferEnd::Completed) {
     // No cancel/reset/retry: the controller may still own the buffer, even
@@ -202,7 +213,7 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
       gHost.poisoned = true;
       gHost.ready = false;
     }
-    return recordTransport (end == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, *ocs);
+    return recordCommandTransport (poison, end == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, *ocs);
   }
   cacheInvalidate (slot.ucd, kPrdtOffset);
   if (dataBytes && !dataSynced) {
@@ -210,8 +221,8 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
     cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
     hostPerfSpan (kUfsPerfInval, invalidateStart, dataBytes);
   }
-  gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
-  return recordTransport (*ocs == 0 ? kIOReturnSuccess : kIOReturnIOError, *ocs);
+  diag.response = loadBe32 (slot.ucd + kRspOffset);
+  return recordCommandTransport (poison, *ocs == 0 ? kIOReturnSuccess : kIOReturnIOError, *ocs);
 }
 
 static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint32_t *ocs)
@@ -230,7 +241,7 @@ static bool hostClearUcd (const UfsSlot &slot, bool poison = true)
       gHost.poisoned = true;
       gHost.ready = false;
     }
-    recordTransport (kIOReturnBusy, 15);
+    recordCommandTransport (poison, kIOReturnBusy, 15);
     return false;
   }
   if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
@@ -238,7 +249,7 @@ static bool hostClearUcd (const UfsSlot &slot, bool poison = true)
       gHost.poisoned = true;
       gHost.ready = false;
     }
-    recordTransport (kIOReturnIOError, 15);
+    recordCommandTransport (poison, kIOReturnIOError, 15);
     return false;
   }
   uint32_t *words = reinterpret_cast<uint32_t *> (slot.ucd);
@@ -796,8 +807,8 @@ static uint32_t rpmbHeaderFault (const uint8_t *rsp, uint8_t type, uint8_t lun, 
 
 static IOReturn rpmbReject (uint32_t reason)
 {
-  gRootDiagnostic.protocol = reason;
-  return recordTransport (kIOReturnIOError, gRootDiagnostic.ocs);
+  gRpmbDiagnostic.protocol = reason;
+  return recordCommandTransport (false, kIOReturnIOError, gRpmbDiagnostic.ocs);
 }
 
 static IOReturn rpmbDescriptor (const UfsSlot &slot, uint8_t idn, uint8_t index, unsigned need, const uint8_t **desc)
@@ -821,7 +832,7 @@ static IOReturn rpmbDescriptor (const UfsSlot &slot, uint8_t idn, uint8_t index,
   if (uint32_t reason = rpmbHeaderFault (rsp, 0x36, 0, tag)) return rpmbReject (reason);
   if (rsp[12] != 0x01 || rsp[13] != idn || rsp[14] != index || rsp[15]) return rpmbReject (5);
   if (rsp[6]) {
-    gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnError);
+    gRpmbDiagnostic.result = static_cast<uint32_t> (kIOReturnError);
     return kIOReturnError;
   }
   const unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
@@ -845,8 +856,8 @@ static IOReturn rpmbScsiOnce (const UfsSlot &slot, const uint8_t *cdb, unsigned 
   const uint8_t *rsp = slot.ucd + kRspOffset;
   if (uint32_t reason = rpmbHeaderFault (rsp, 0x21, kRpmbLun, static_cast<uint8_t> (slot.entry))) return rpmbReject (reason);
   scsi = (uint32_t (rsp[6]) << 8) | rsp[7];
-  gRootDiagnostic.scsi = scsi;
-  gRootDiagnostic.residual = loadBe32 (rsp + 12);
+  gRpmbDiagnostic.scsi = scsi;
+  gRpmbDiagnostic.residual = loadBe32 (rsp + 12);
   unsigned key = 0;
   const unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
   if (length) {
@@ -855,16 +866,16 @@ static IOReturn rpmbScsiOnce (const UfsSlot &slot, const uint8_t *cdb, unsigned 
     const uint8_t *sense = rsp + 34;
     if (senseLength >= 14 && ((sense[0] & 0x7f) == 0x70 || (sense[0] & 0x7f) == 0x71)) {
       key = static_cast<unsigned> (sense[2] & 15);
-      gRootDiagnostic.sense = (uint32_t (key) << 16) | (uint32_t (sense[12]) << 8) | sense[13];
+      gRpmbDiagnostic.sense = (uint32_t (key) << 16) | (uint32_t (sense[12]) << 8) | sense[13];
     } else if (senseLength >= 4 && ((sense[0] & 0x7f) == 0x72 || (sense[0] & 0x7f) == 0x73)) {
       key = static_cast<unsigned> (sense[1] & 15);
-      gRootDiagnostic.sense = (uint32_t (key) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
+      gRpmbDiagnostic.sense = (uint32_t (key) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
     }
   }
-  if (!scsi && ((rsp[1] & 0x60) || gRootDiagnostic.residual)) return rpmbReject (6);
+  if (!scsi && ((rsp[1] & 0x60) || gRpmbDiagnostic.residual)) return rpmbReject (6);
   if (!scsi) return kIOReturnSuccess;
   *attention = scsi == 0x02 && key == 6;
-  gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
+  gRpmbDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
   return kIOReturnNotReady;
 }
 

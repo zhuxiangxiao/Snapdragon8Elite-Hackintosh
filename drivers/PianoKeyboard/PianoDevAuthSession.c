@@ -279,13 +279,19 @@ void piano_devauth_request(const uint8_t uid[16], const uint8_t challenge[16], u
     memcpy(req + 52, challenge, 16);
 }
 
+static void wipe_bytes(void *p, size_t n)
+{
+    volatile uint8_t *v = (volatile uint8_t *)p;
+    while (n--) *v++ = 0;
+}
+
 static void wipe_cmd_buffers(struct piano_devauth *d)
 {
-    memset(request, 0, sizeof request);
-    memset(rsp_in, 0, sizeof rsp_in);
-    memset(request_out, 0, sizeof request_out);
-    memset(response_out, 0, sizeof response_out);
-    if (d->qtee.in) memset(d->qtee.in, 0, d->qtee.in_size);
+    wipe_bytes(request, sizeof request);
+    wipe_bytes(rsp_in, sizeof rsp_in);
+    wipe_bytes(request_out, sizeof request_out);
+    wipe_bytes(response_out, sizeof response_out);
+    if (d->qtee.in) wipe_bytes(d->qtee.in, d->qtee.in_size);
 }
 
 static int send_ta_cmd(struct piano_devauth *d, uint32_t cmd, int *err_out, int32_t *res_out, uint32_t *status_out,
