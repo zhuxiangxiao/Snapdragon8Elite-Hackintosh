@@ -281,9 +281,9 @@
         "PianoA830": "f64c87a33dc6f31acd12bfe321fb0d59ee8f8d294514f87f2ee9794a0da6fa59",
         "PianoBacklight": "27117e242fe73361edfd722776ccc59d229a9b7bf5fac3825bb7325c29c80ba6",
         "PianoDpu": "4b983131a8d09f86e67cc34a34d1150a7f11b74b5b358e26798dccde19efb02b",
-        "PianoDwc3": "6bf22810677782ed4bac11a766b324d82ae1f183fe054c1e985912211b4118c3",
+        "PianoDwc3": "29a46ca3b74f974f3d53ff1b8156c917bb6093ffbe21412a99495a6ffdd9d591",
         "PianoInput": "e8dda4455def9464d6cb5b39b136be6fc47af464fb41499224f465580ff0aa4d",
-        "PianoKeyboard": "d2eb51662b50f445db40708807100dbef0cbbe64a0072e24627e63e9d95bf476",
+        "PianoKeyboard": "53947e32f7c863d8f57768903d0bf9af23677db58779755635f89e7dc681bbfc",
         "PianoNullEthernet": "01634914c26fc4a2ba3e3ab688f9412a79a01564374da338f35881eead557774",
         "PianoPower": "3533caf4d567bb154489544ac54086f74a50c18184fe6ee73531b5793ea6b5cc",
         "PianoTorch": "f8541b799296125f1fce12e2507d6dcb69d8332c5ee3828757514ea89b634223",
@@ -292,9 +292,9 @@
         "PianoThermal": "3ccb14a5a21f250ebb901fce579325081ecdf5624744a9b0972f1eaab5f4fdf4",
         "PianoTouch": "d1e8abdffca0b8886ff84eac2d4adf5ac40318872a158379f77eaaf61f826b9a",
         "PianoWifi": "cdcf23357d835a69b64449e4248201b4270d6b602ef99a84572c7bda36148b03",
-        "PianoWifiEthernet": "9cbceeea2db78458b5e640231e245e861f7a4c2740b92c07b36970693c0bbeac",
+        "PianoWifiEthernet": "6c54df36c046f1403aa62fe9fc70dbb15d0471a56be4999ef8dcbac8798a7eae",
         "PianoAudio": "374db47c561a05c1c0cfdbe6fd01526074e681f3fb3b82dd5732acfa568acb74",
-        "PianoUsbHost": "e3678792caa5aa1e5a1ef0437e10d6b4adbfaa4805abdc5462dab2ee269d8e40",
+        "PianoUsbHost": "5ec4fefe335df067a683c3e96a3493d4d3ad0592ef40483d3c6d8ac5496e4a31",
         "PianoVideo": "6bc777f9e16a6147a58f80a7d39e818a4a4a14fdcfcbf851e7317093eb879327",
         "PianoSensors": "59bfd07cc1a318748663a5cc805175b09af9c6236a89d14428c39b7efb66bb4a",
         "PianoDp": "83f1cf3eb591d99d88085f43872357058ad3f1edc1ee84ed3d54167dc8f01624",
@@ -1619,7 +1619,7 @@
     {
       "path": "drivers/PianoKeyboard/tests/keyboard_host.cpp",
       "old_sha256": "4896bdc3d1cb819991ccc1a8fca57072b4bc8b8cd951e507829e22f538916be8",
-      "new_sha256": "41237f2a6394190a034cc69585ef1060dd2ced90ac1f59b7d71896c341949e58",
+      "new_sha256": "61e21f57bb040b47cf62346a6ea548ebb5346c88c2506ef3b2cfdd292d285d30",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1795,7 +1795,7 @@
     {
       "path": "tooling/k27/build-native-piano-a830.sh",
       "old_sha256": "f7a6ac3f07a5019e43ee0b44137c3b4deaedd472eb8dfab390c5bf016e1e43f9",
-      "new_sha256": "b3806278248ed374fdb681234645c87a00fa188a7cec75185209c2412ab041fe",
+      "new_sha256": "7ca77263f3b344e6f86f969864a82734bb302b78bf66c16176db66db3e73aed5",
       "source": "fix/oss-linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -1851,7 +1851,7 @@
     {
       "path": "tooling/k27/build-native-piano-dwc3.sh",
       "old_sha256": "50c5490b957b96005e833c6031661f0756b413334135a047344d3d982f556707",
-      "new_sha256": "38c91bcb289231f90cd62051444112e3aa909f4586155bf7393898005bf6a26d",
+      "new_sha256": "bd8aff40a8ccf16513ca99276c31a358cf2eb00eddc5c9bedcde71d250dc958f",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1875,7 +1875,7 @@
     {
       "path": "tooling/k27/build-native-piano-keyboard.sh",
       "old_sha256": "4f6cc9a35921e89c34f932dace76095eb354b1767463593394dca8410d39f460",
-      "new_sha256": "0ed6424985a8bbbe6dbfeb6c7d95531039b880ca5db744151293b9f08b7dfad0",
+      "new_sha256": "68b65a70108f3af70b2cfe780690ccf644d2f4298c5f078f08a6bf99eb74c888",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1891,7 +1891,7 @@
     {
       "path": "tooling/k27/build-native-piano-power.sh",
       "old_sha256": "7465e637389ce702117e1d727c69c35be50c23937df2c5fc1dc8158f41a73487",
-      "new_sha256": "e4955dc82e762a06941729a90a3d46010d77ad515f898676906944395e326dc9",
+      "new_sha256": "472b0dd4480766f88ca23b316f499ae715017f8f0a82c43dd781e92e10aee1b6",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1931,7 +1931,7 @@
     {
       "path": "tooling/k27/build-native-piano-usbhost.sh",
       "old_sha256": "ebbe5db2181b101d582bd9fbf7563357cde178cdee3e03fcf7479002ed36fbc0",
-      "new_sha256": "6b5655555cd7398922fc60f84db1505c031bb0bd6769a8adc35eb3484bc28505",
+      "new_sha256": "d483489c34a78b078297fb8847f819b58a5c87964998ac7be5e09b7e34685dce",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1939,7 +1939,7 @@
     {
       "path": "tooling/k27/build-native-piano-video.sh",
       "old_sha256": "5a3192b85c177312d11024c8e5b7b5c09a760949c2f62577d4260d054be5c155",
-      "new_sha256": "c658655cd7f38b0cccf5fe4e3575bfd9a49c627293f2c34719e222baff39e679",
+      "new_sha256": "e415b4c472ad670bacf424f0f94c143c6d54b2eb971db10da291f40601d77b08",
       "source": "fix/oss-linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -2523,7 +2523,7 @@
     {
       "path": "k27/patches/k273/README.md",
       "old_sha256": "f1c41dad3fd86fc3c00d118417d61919c7a29253d7633f82ff60e8afcfd04828",
-      "new_sha256": "8cccc5068b849ce5dc58bb3776b6a47297106e994391aba8543cfd16d8b99ce4",
+      "new_sha256": "8f036cf20668fcb10707ca597791916eea06191e5d408215aac3847db9018dc3",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2594,8 +2594,8 @@
     },
     {
       "path": "tools/tests/test_adt_boot_gate.py",
-      "old_sha256": null,
-      "new_sha256": "e49abed7037cdff5495a7fa02ecfdb35e9179423fa49fddef747a16cec727ef8",
+      "old_sha256": "e49abed7037cdff5495a7fa02ecfdb35e9179423fa49fddef747a16cec727ef8",
+      "new_sha256": "a33afa0fbd14e9e7daf24625126be540bf1da5f4c03f7943673141b4af5a2d63",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2723,7 +2723,7 @@
     {
       "path": "drivers/PianoA830/adreno830/NativeAdrenoPublish.cpp",
       "old_sha256": "502958ec766a9b565091537f08cad9bd1f0426df050c4b0a37454dd9788ba394",
-      "new_sha256": "1d4d9fc9fb299cd3de2d8dfb317eb1fbb5f4735d59d6ef8d47c3bce0f37edec3",
+      "new_sha256": "6395112b72754bcd590025b8545197fe9ef145b5b0f65111f6a85bd69c76ff0d",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2829,6 +2829,470 @@
       "old_sha256": "e33d4620ba8030399cc49ab58246a51b8374aa38701c8c8310d7a440a0d8edf8",
       "new_sha256": "af901b32766ad917a570517e614f1311f8bfb29f746a9c4e18d6c04cb5d61299",
       "source": "public-main",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/ARMPlatformStandIn/KeyStoreStandIn.cpp",
+      "old_sha256": "0402616d59ba9d7ffcbfd37c3721193797506e2023fb7f65282c925a253d0183",
+      "new_sha256": "bf00b2ad18a64925ee865668dbd15fdcbbe4fdcf83be9dcc6fa069e9a5d4299d",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/ARMPlatformStandIn/SoftAksKem.h",
+      "old_sha256": null,
+      "new_sha256": "76a5187a399ed049903c3d8a4bcbcc252a52629e5a0c918bbd3236fb2e4885be",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/ARMPlatformStandIn/tests/keystore_test.cpp",
+      "old_sha256": "2339c5c054abc37af454e6e18315ea0da6ba84b24f029c84339aba8a12f60e1b",
+      "new_sha256": "3c48e97f1e8af7838a883e78dd673f9e989e43681392e6e86f47fce507031a01",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/ARMPlatformStandIn/tests/run-keystore-host.sh",
+      "old_sha256": "a209ad6d422eb17ba8483d5354068ee845fa9116f1a3e7c82c43833d6d1e98d1",
+      "new_sha256": "a97d9c3e0fcadb117ac7319b90a4b5453c830bebb9e0f8eb2635758801663d6b",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/ARMPlatformStandIn/tests/stubs/sys/errno.h",
+      "old_sha256": "5125b92b0c1688e8ef8d4d28034a1439ee8fa8cafcc3dbc0cf862f3f86d9fd52",
+      "new_sha256": "e932432915c31fdf08aafaee6821a70261ce1b6276eef302c020d13643c243c4",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/NativeUfs/NativeUfs.cpp",
+      "old_sha256": "e269513c8aab95f63c892d295fce189fb45395e08c3d11fcd92aee05e678235d",
+      "new_sha256": "73a9602c58a3bc5859c748bb31b08754295002a7c5663ba6d77bcfcde8ad0b45",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/NativeUfs/RootCommands.h",
+      "old_sha256": "daf3973efe305225ea5f3dba464f91e78ea0a1f6208ee7fe9597f9e350121e5f",
+      "new_sha256": "c228fe9d713e98aa07f1feec88dad2906afc64395a4aad0592910610a6a4ecf6",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/NativeUfs/tests/Bridge.h",
+      "old_sha256": "205bda05eb2e6f65f273a32214f5a6d06423af26204d72b38a9d743aa62da581",
+      "new_sha256": "57beb77ac6114fda4c8422d008478dbfd24b73064fcc0653c636309d18fd0e47",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/NativeUfs/tests/RootCommands.cpp",
+      "old_sha256": "127912407ac7165ccf8105a20ca282b4c85e31f49f9188fd349e08f1864222b8",
+      "new_sha256": "d2908503abd918d0530cc7cb4c87f214e77ca1dde554f04cb82c3e4a6c4f72c5",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/NativeUfs/tests/UfsModel.h",
+      "old_sha256": "60b6c5b988b7bb6abe06fa8550154fc23df8af9c6313867fb8499000f74ee80f",
+      "new_sha256": "3b4f49c84ce302f019113c7b0c0e55ddd3f91f03bb68e01d9fa80603974da9dc",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoA830/adreno830/tests/test_a830slumberguard.cpp",
+      "old_sha256": "980c66b8035c0d2154692f1ee2f40c2c0ffe22ab600c4b8a8c3e1c61c2cc790d",
+      "new_sha256": "0f7d199a370aaaeea9a57e66e5f662065cb1f5cd5b9042b8a5eb3aba96a0130c",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoAudio/tests/audio_host.cpp",
+      "old_sha256": "5d7201c1a2cb34f7d5d9a73b2d864a666b471cad4e7b65a2822729f9d43f3597",
+      "new_sha256": "4940f4b55edc93b14ea5ee17158e626a5636c1b60ae54ba697ca53a4cee4eae8",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoAuto/tests/ambient_host.cpp",
+      "old_sha256": "648c637b6e5a8dca39ecd73b3298452b4b6f88bcff5e1f53b54a016ced8997c1",
+      "new_sha256": "3c8b3efad3ad54f8189ac47dc2776cdfe114520743e752308beec5bd8d3cd218",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoAuto/tests/run-host-tests.py",
+      "old_sha256": "0b4d02b95ff4e6c91748317c856b5128cad4a3a04d402b39a41fd7fced7dbab2",
+      "new_sha256": "cd13edbbe13df687ef5937b8f5b47c94efaa80b1b59deba54271dfd4d4579bfa",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoDpu/DpuCursorYield.h",
+      "old_sha256": "1dcd280e315387c2f18b76ee48d673bc3afa03f0d705e0d0c6a558895bc5a3a4",
+      "new_sha256": "ac1624e0b3003250261af3ce5295486c59f92627c622a77a0d8b184b21315bec",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoDpu/tests/dpu_cursor_yield_host.cpp",
+      "old_sha256": "2b0b9ca2d5422e8c3cb3b7473aca2cf8947733662cb0b5ff1c4168ad4615bd7b",
+      "new_sha256": "62c03666fe90bf5915ee84708bfa26bab1b149ada5cf687a7516961ac30a0c6d",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoClickpad.h",
+      "old_sha256": "8eaeca53941d5f9f5548e22e698f0135eecbbf9678fc8c9894948ae48d344a62",
+      "new_sha256": "2d153417205984afad665b435452e8c3c77550b30ed86f2ba7624eee22ac1544",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoDevAuth.cpp",
+      "old_sha256": null,
+      "new_sha256": "845ba00a300091feec732b0996edc6db8ea0a4a512c1223a54d71b2f07d1d348",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoDevAuth.h",
+      "old_sha256": null,
+      "new_sha256": "2c47e7bce376e4ab1f345fb0e711b6a4d800af9fbc19e5af36235422bc103c32",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoDevAuthSession.c",
+      "old_sha256": null,
+      "new_sha256": "8e54ca47b076e35505f2caddf5aac4d3ef18571534c73dc940a930e4e74a5e38",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoDevAuthSession.h",
+      "old_sha256": null,
+      "new_sha256": "bf2ed537ad0d56e2bc8ce346544b63f24c6765f219b5b2a486b9ea164903e13e",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoDevAuthVfs.c",
+      "old_sha256": null,
+      "new_sha256": "81dd1aff77e1b372dd88d57a143b69ecedb3883f23d0f12aef40ec6fb6d9c01e",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoErofsSuper.h",
+      "old_sha256": null,
+      "new_sha256": "1910b8128976f91bd4c6acfcf5e4249ad0d433cd15241584153e6e4e05897249",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoKeyboard.cpp",
+      "old_sha256": "d8aad954fdb1c73f50111619e9d299221f880613fbf3e8af1e0d81ba9d2ff23e",
+      "new_sha256": "d325efc6be204c97dc942b15643cc1284b06dbd2659b3f2547c2d5a32331cd7f",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoMt2.h",
+      "old_sha256": "b5056ebebf319010436a587515debe6b2f5e7281d2bf30274c17d6e49c618c43",
+      "new_sha256": "171027fa080cead786cee0c9e2567946d7300dbaca0201e3afdf0173c36516f7",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoQteeFs.c",
+      "old_sha256": null,
+      "new_sha256": "b7cd59ee0a512f4ddbfacce2aa8e729a5adf4ef1c756dd4f926483b86eefe555",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoQteeFs.h",
+      "old_sha256": null,
+      "new_sha256": "460d3128e1e8c91d1c6e5067bb5175fc9c82e7b42afa7dea88ada43d8d276f4d",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoRpmb.c",
+      "old_sha256": null,
+      "new_sha256": "dc06fc5bc5fd82ef5e7e6ec983fe6684cd6849183b77b4a4e963c4d634017e68",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoRpmb.h",
+      "old_sha256": null,
+      "new_sha256": "5f10b18c931f1aafb08bbf83485abd8c20e28d1e8df8e588baddedeba34073e0",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/QcomTeeMsg.c",
+      "old_sha256": null,
+      "new_sha256": "8da35b3becffd36b95a3b4b66297c1a6cda68a416ae9f1b7ce89435ab07c3e13",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/QcomTeeMsg.h",
+      "old_sha256": null,
+      "new_sha256": "030da27dfab1923dabe97a980ef7acb0f8d94443985f00bb3c8c1afb47264986",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/UPSTREAM",
+      "old_sha256": "c918eac08932eb74f8f9906d52d1c7aec5caaa7992970ee7d5b86896f609f24c",
+      "new_sha256": "9418a79fe3d61fca42602dfdb7bf308bf3013802a8c11cb8e8b4b812d15ecbc6",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/Wn8030Piano.h",
+      "old_sha256": "5ba949731486c17b8340596f8c078b81cfa670f4d3779b41844610d73689083b",
+      "new_sha256": "84838ad38134edd0ce28f9fbc403add676545c7e32e44a259da825437f74696b",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/tests/devauth_host.cpp",
+      "old_sha256": null,
+      "new_sha256": "6fc7bd7de0727b4187cd590e2b9e261121ae6da8f06d0f13c53c361a251d88c6",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoPower/BatteryHealthData.h",
+      "old_sha256": "e7b7c4edd30b5acd35e44dfb0fabad4504967884a2c6fb7fbe47711437469ca0",
+      "new_sha256": "5e647930e2032e1b188327b85804e3acc030acd1e7b4cb8e3cbe256a81e46b62",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoPower/ChargeContract.h",
+      "old_sha256": "669b7611897366041edb34526850eac5b9a8e65dc105e380861d9a2ef286b36d",
+      "new_sha256": "006d3ccb90dc7f78b7d9be66e250d9d94fa5afc5a30daf2c1e09ead06141f6ce",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoPower/ChargePolicy.c",
+      "old_sha256": "5821ba2aa222250209a14a0d92e36d98e65e7b9b7b14c637336d40799e1f6587",
+      "new_sha256": "d7e9efb3df6fd91d2981616e7b07e476241bff3ab17cb378aa69ab2d7e1e56a4",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoPower/PianoBattery.cpp",
+      "old_sha256": "a18ffebc414bde5e8c72713af59d0d906f1d6f0e46478e23601f25c604d9fad8",
+      "new_sha256": "650893d00df6c3a99181dc039385aeb97e4d7dbb3ea3d08869de95375b54ee40",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoPower/PianoPower.cpp",
+      "old_sha256": "1d7e61f038a1652c310a0e3000c292ad3eb616f5dcc733cd93c661ea7f174c2f",
+      "new_sha256": "6ee227ea2aa1456ccec12f0b4bda32b7a206a8d6dd41b77a239ff1b621caffb1",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoPower/tests/battery_health_host.cpp",
+      "old_sha256": "5ea1ec4942eb3f76f46470eb13345fb23a9e81de08263fa69355556309c7cfad",
+      "new_sha256": "6215a10b4b44f902c14fe0b765edaf791fa76568b238574151d4671ea948b311",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoPower/tests/contract_host.cpp",
+      "old_sha256": "8425f942e8a8b9a02c23e31fd6493ef881e29d38ec5b0a11c75d4ef124503496",
+      "new_sha256": "0e21ee965e7ce08588de3e12644a9b35610582bd66f462a71b4900773af51822",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoPower/tests/policy_host.cpp",
+      "old_sha256": "28503c23eaed30de9c148244ebf326cd91b3e8f1684882dacdd9ba119d11a6f8",
+      "new_sha256": "e9a61f58d21e720917ca7fd1991d7ca4bcdec8a3ca502c22e63f400a102da2d0",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoSensors/PersistExt4Ro.h",
+      "old_sha256": "81187580c5eb6ecf7972627637494fb19b533abfda3b786142d8ec49f08d0efa",
+      "new_sha256": "971a52213f9074b4b8f09153a642808355ef6f9fe6225b7ff2edb47c1cebeb7b",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoSensors/tests/persist_ext4_ro_host.cpp",
+      "old_sha256": "f359830d6b20503c13314db0a215de273bd07ce99da8ce4bf18fbad7fc902d7c",
+      "new_sha256": "bec17dc6112353646f9a400c64f21f7919110074f8588e23544de922f9af20bb",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoVideo/PianoVideo.cpp",
+      "old_sha256": "1e00b934c18d945c677d75c38ba01355a28745ba5567f94a8399f7e61d27a8c8",
+      "new_sha256": "ba53eeae2a9eb086496dd740f7977b9255784afe44e719f0a13bbaf94475ac25",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoVideo/VideoEncGeometry.h",
+      "old_sha256": "ec165d487ba36320b8dc4dd1d45c95b7c0c21d23057a3e4ca3bb7bc68efbed4d",
+      "new_sha256": "39263d9c9a6405a267b2db7cbc1e536a629a56f54dbffd2fccf53c281b6495bb",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoVideo/VideoEncSession.h",
+      "old_sha256": "e3e04df415a0a8fac0cc147a788bfc086865e68b9889ab1cf6d81e8b7af45123",
+      "new_sha256": "8e7ae4a3937ec9cdd1438f96a7e8ec8944491a8df7a2a44676fcb921172e7bf5",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoVideo/tests/enc_host.cpp",
+      "old_sha256": "9eb48d0cf7f13b730fc2a8480817be0469957593e7b509f50af9c6e37f042399",
+      "new_sha256": "842e6b3820d44f408f09cb24475c781fd9ca1c1d99aec40dffff1adbb95f8738",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoVideo/tests/run-bringup-host.sh",
+      "old_sha256": "0c4f600dddff2f35ac76b776e6f752a4f9426b8f31a89e4d1dc40cd4ac4e9cb3",
+      "new_sha256": "f05b8d4fbbf3a2df3f295bcdad464a98fb38c1feb4fe94a24e363078432ff9d9",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoVideo/tests/vt_serializer_host.mm",
+      "old_sha256": "08f599956d360022260ea85915efaf306b43b5c04d0b684a7edb84b7d6585e8e",
+      "new_sha256": "a0c066c81e47819db8a3fa6c9e0cf1609f491e07a1c1dbb402af7202a8b355a0",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/include/PianoDio4485Mux.h",
+      "old_sha256": "a260a43feb5e1ff8dbf9e478918dab41ad3288a14b5840222e88742c38d2e644",
+      "new_sha256": "03958873a8559c67fcca8aaac26d0ee68239f96e34b72a4f29a48c9614e8fe40",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/include/PianoScmLock.h",
+      "old_sha256": "8c7a3a3f28149aa72a130ae3b591e9f5f73255634e2df05d6a0e9c4e19a99227",
+      "new_sha256": "09b8c55925ccebcbe5e46ea310df9dac157b99c70cd6988377a10a7965582fde",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "k27/patches/k273-kc/0002-kc-keep-acm-topcase-and-bt-hid.patch",
+      "old_sha256": null,
+      "new_sha256": "b9b6662cce8d7be1265dbe3ca97ffd6c2f8f16919928b831ae51c61b56053805",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "k27/patches/k273/0021-k273-launch-constraint-data-getters.patch",
+      "old_sha256": null,
+      "new_sha256": "fb6800203c21fe444ffa32d011b066c3241a4fef5ebd411229d03aaa544cb027",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "k27/patches/k273/0022-k273-dt-platform-preserve-nvram-options.patch",
+      "old_sha256": null,
+      "new_sha256": "992a25c2c20e7488278509e0b46d668c96cf0089a9cc67a2bac0c9726f0ddba9",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/k27/kext/PianoKeyboard.json",
+      "old_sha256": "d2eb51662b50f445db40708807100dbef0cbbe64a0072e24627e63e9d95bf476",
+      "new_sha256": "53947e32f7c863d8f57768903d0bf9af23677db58779755635f89e7dc681bbfc",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/native/bt-preflight-grade.py",
+      "old_sha256": "0e0be9219853f54cd0061cc199757e7bbf4446bbc144f3102b49b796f6191c2f",
+      "new_sha256": "4695882a55cd35bcaa7cf3f555dfa55ba7b198b2d8d69d3826491b39cd8aacb0",
+      "source": "fix/low-risk-upstream",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tools/check-piano-adt-invariants.py",
+      "old_sha256": "ff2e4c76574e33343c4ce3994eeff08a02e9295565f29fe9113cbd1aae4faa6a",
+      "new_sha256": "d7762cd5a395c3b048e89348456cf8b674b4d63059788f661ce287f2456f2d76",
+      "source": "fix/low-risk-upstream",
       "class": "A",
       "status": "committed"
     }
