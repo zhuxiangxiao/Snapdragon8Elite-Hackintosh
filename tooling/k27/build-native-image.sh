@@ -5,6 +5,8 @@ set -euo pipefail
 # The kext name list is split on whitespace, with pathname expansion disabled.
 set -f
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
+# shellcheck source=tooling/lib/portable.sh
+. "$D/tooling/lib/portable.sh"
 # shellcheck source=tooling/k27/k27-tree.sh
 . "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
 mkdir -p out/k27
@@ -133,8 +135,9 @@ if [ -z "$SOFT_METAL" ]; then
 fi
 if [ "$SOFT_METAL" = 1 ]; then
   tooling/k27/build-soft-metal-plugin.sh > out/k27/build-soft-metal-plugin.log 2>&1 || { grep -E "error" out/k27/build-soft-metal-plugin.log | head; exit 1; }
-  STAMP=$( { shasum -a 256 "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py
-             find out/soft-metal/NativeSoftMetal.bundle -type f | sort | xargs shasum -a 256; echo "log ${PIANO_SOFT_METAL_LOG:-} rt ${PIANO_REDUCE_TRANSPARENCY:-1}"; } | shasum -a 256 | cut -c1-16)
+  STAMP=$( { piano_sha256_lines "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py
+             while IFS= read -r f; do piano_sha256_lines "$f"; done < <(find out/soft-metal/NativeSoftMetal.bundle -type f | sort)
+             echo "log ${PIANO_SOFT_METAL_LOG:-} rt ${PIANO_REDUCE_TRANSPARENCY:-1}"; } | piano_sha256_stdin | cut -c1-16)
   if [ "$(cat out/soft-metal/stamp 2>/dev/null)" != "$STAMP" ] || [ ! -f out/soft-metal/scratch-data.img ]; then
     RT=; [ "${PIANO_REDUCE_TRANSPARENCY:-1}" = 1 ] && RT=--reduce-transparency
     python3 tooling/k27/stage-soft-metal.py --seed "$BASE_SEED" --trust "$BASE_TRUST" ${PIANO_SOFT_METAL_LOG:+--log-errors "$PIANO_SOFT_METAL_LOG"} $RT > out/k27/stage-soft-metal.log 2>&1 \
@@ -165,6 +168,9 @@ if [ "$A830_METAL" = 1 ]; then
   # Bundle selection: PIANO_METAL_V2_BUNDLE (F1, cross-built) stages directly; otherwise the
   # legacy Turnip tree is rebuilt. Neither present -> one actionable error naming both options
   # instead of a cryptic miss deep inside the Turnip build.
+  if [ -z "${PIANO_METAL_V2_BUNDLE:-}" ] && [ -d "$D/metal-v2/build-bundle/NativeAdrenoMetalV2.bundle" ]; then
+    PIANO_METAL_V2_BUNDLE="$D/metal-v2/build-bundle/NativeAdrenoMetalV2.bundle"
+  fi
   if [ -n "${PIANO_METAL_V2_BUNDLE:-}" ]; then
     A830_BUNDLE=$PIANO_METAL_V2_BUNDLE
     [ -d "$A830_BUNDLE" ] || {
@@ -195,10 +201,11 @@ if [ "$A830_METAL" = 1 ]; then
   # PIANO_A830_LOG=PREDICATE: the seed's boot job also prints the os_log errors and faults of the processes PREDICATE names
   # (stage-soft-metal.py --log-errors, as PIANO_SOFT_METAL_LOG): a WindowServer, Dock or Finder that aborts after the login says why
   # there (SkyLight, Core Animation, Metal), not on stderr. Off by default; a changed predicate is a new seed.
-  STAMP=$( { shasum -a 256 "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py
+  STAMP=$( { piano_sha256_lines "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py
              echo "bundle $A830_BUNDLE"
-             find "$A830_BUNDLE" -type f | sort | xargs shasum -a 256; echo "tu-debug $A830_TU_DEBUG"
-             if [ -n "${PIANO_A830_LOG:-}" ]; then echo "log $PIANO_A830_LOG"; fi; } | shasum -a 256 | cut -c1-16)
+             while IFS= read -r f; do piano_sha256_lines "$f"; done < <(find "$A830_BUNDLE" -type f | sort)
+             echo "tu-debug $A830_TU_DEBUG"
+             if [ -n "${PIANO_A830_LOG:-}" ]; then echo "log $PIANO_A830_LOG"; fi; } | piano_sha256_stdin | cut -c1-16)
   if [ "$(cat out/turnip-a830/stage/stamp 2>/dev/null)" != "$STAMP" ] || [ ! -f out/turnip-a830/stage/scratch-data.img ]; then
     FILES=()
     if [ -n "$A830_TU_DEBUG" ]; then

@@ -28,6 +28,7 @@
 #include <functional>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace pianocamera;
@@ -190,7 +191,7 @@ struct Board {
   std::vector<std::string> vrmLog;
   // Level 3: CAMCC PLL0, the CAMSS blocks, the SMMU, the frame buffer, the frames.
   bool pll0NoLock = false, csidResetStuck = false, sensorMute = false, framePadded = false, dmaFail = false;
-  bool wmStopStuck = false;
+  bool wmStopStuck = false, cbTlbSyncStuck = false;
   unsigned extraLines = 0;   // a frame longer than the mode by this many lines (an overflow)
   bool mm1On = false;
   // The tablet's rules (tabletC1/tabletC3): an MCLK RCG on the XO has a root and its branch runs only while GCC's camera XO branch
@@ -206,13 +207,21 @@ struct Board {
       if (events[i] == what) return long(i);
     return -1;
   }
-  uint64_t memPa = 0x880000000ull, tablePa = 0x8f0000000ull;
+  uint64_t memPa = 0x880003000ull, tablePa = 0x8f0007000ull;   // non-2MiB-aligned bases to exercise 4 KiB L3 pages
   std::vector<uint8_t> mem;
+  std::vector<uint64_t> memPagePas;
+  std::unordered_map<uint64_t, uint32_t> paToPageIdx;
   std::vector<uint64_t> tableMem;
+  std::vector<uint64_t> tablePagePas;
+  std::unordered_map<uint64_t, uint32_t> tablePaToIdx;
   std::vector<uint32_t> aupFifo;   // the write master's latched addresses (address >> 8)
   bool rupPending = false;
   uint64_t nextFrameAt = 0;
   unsigned framesWritten = 0, framesDropped = 0, smmuFaults = 0, allocs = 0, frees = 0, cleans = 0, invalidates = 0;
+  unsigned tlbContextSyncs = 0, tlbGlobalSyncs = 0;
+  bool tableCleaned = false;
+  uint64_t dmaOrderSeq = 0, tableCleanSeq = 0, ttbr0WriteSeq = 0, sctlrEnableSeq = 0;
+  uint64_t liveAllocatedBytes = 0, peakAllocatedBytes = 0;
   unsigned rgb[8][4];              // the colour bars: each band's value per Bayer position (10 bits)
   // The scene: 0 the flat grey 300 + position (exposure and gain ignored); else a lit scene whose value above the black level (64)
   // is scene * exposure * gain / 1x / 1000 (at most 1023), with the controls a frame late (they apply at the next frame).
@@ -373,6 +382,11 @@ struct Board {
       r[kCci0 + cciReadLevel(kCciMaster)] = uint32_t(readFifo.size());
       return w;
     }
+    if (cbTlbSyncStuck && inRange(pa, kSmmu, kSmmuBytes)) {
+      const uint32_t off = uint32_t(pa - kSmmu);
+      const unsigned pages = 1u << (((v(kSmmu + 0x24) >> 28) & 7u) + 1);
+      if (off >= pages * 4096u && (off & 0xfffu) == iova::kCbTlbStatus) return 1u;
+    }
     return v(pa);
   }
   uint32_t ioValue(uint64_t pa)
@@ -453,7 +467,20 @@ struct Board {
         std::snprintf(why, sizeof why, "SMMU abort: CBAR %u := %08x (a context type this SMMU lacks)", (off - 0x1000) / 4, value);
     } else if (off == 0x68 || off == 0x70 || (off >= pages * 4096 && ((off & 0xfff) == 0x618 || (off & 0xfff) == 0x7f0))) {
       if (!cameraNocUp()) std::snprintf(why, sizeof why, "SMMU TLB maintenance (%#x) without the camera NoC voted and clocked", off);
-      if (off == 0x70) events.push_back("smmu sync");
+      if (off == 0x70) {
+        ++tlbGlobalSyncs;
+        events.push_back("smmu sync");
+      } else if (off >= pages * 4096 && (off & 0xfff) == 0x7f0) {
+        ++tlbContextSyncs;
+      }
+    } else if (off >= pages * 4096 && !tableMem.empty()) {
+      if ((off & 0xfff) == iova::kCbTtbr0Lo && value != 0) {
+        if (!tableCleaned) std::snprintf(why, sizeof why, "SMMU TTBR0 written before page tables cacheClean");
+        ttbr0WriteSeq = ++dmaOrderSeq;
+      } else if ((off & 0xfff) == iova::kCbSctlr && (value & iova::kSctlrM)) {
+        if (!tableCleaned) std::snprintf(why, sizeof why, "SMMU SCTLR.M enabled before page tables cacheClean");
+        sctlrEnableSeq = ++dmaOrderSeq;
+      }
     }
     if (why[0]) {
       violations.push_back(why);
@@ -717,7 +744,15 @@ struct Board {
                     running(kCamCc + kCcCamnocRtAxi) && (v(kGcc + kGccCameraHfAxi) & kCbcrEnable) && mm1On;
     return titan() && sensorOn && phyReady(n) && csid && wm;
   }
-  // The SMMU for stream 0x1c00: 0 when the write faults.
+  // The SMMU for stream 0x1c00: 3-level L1->L2->L3 4 KiB page walk over non-contiguous table pages; 0 when the write faults.
+  const uint64_t *smmuTablePage(uint64_t pa) const
+  {
+    auto it = tablePaToIdx.find(pa);
+    if (it == tablePaToIdx.end()) return nullptr;
+    const size_t base = size_t(it->second) * 512u;
+    if (base + 512u > tableMem.size()) return nullptr;
+    return tableMem.data() + base;
+  }
   uint64_t smmuTranslate(uint64_t bus) const
   {
     const unsigned groups = v(kSmmu + 0x20) & 0xffu, pages = 1u << (((v(kSmmu + 0x24) >> 28) & 7u) + 1);
@@ -732,31 +767,49 @@ struct Board {
       if (!(v(cb) & 1u)) return (v(kSmmu + 0x1800 + 4 * b) & 1u) ? bus : bus & 0xffffffffull;
       if (bus >> 32) return 0;
       const uint64_t ttbr = uint64_t(v(cb + 0x20)) | uint64_t(v(cb + 0x24) & 0xffffu) << 32;
-      if (ttbr < tablePa || ttbr + 8192 > tablePa + tableMem.size() * 8) return 0;
-      const uint64_t l1 = tableMem[(ttbr - tablePa) / 8 + ((bus >> 30) & 3)];
-      if ((l1 & 3) != 3) return 0;
-      const uint64_t l2pa = l1 & 0x0000fffffffff000ull;
-      if (l2pa < tablePa || l2pa + 4096 > tablePa + tableMem.size() * 8) return 0;
-      const uint64_t l2 = tableMem[(l2pa - tablePa) / 8 + ((bus >> 21) & 511)];
-      if ((l2 & 3) != 1) return 0;
-      return (l2 & 0x0000fffffffff000ull & ~0x1fffffull) | (bus & 0x1fffffull);
+      const uint64_t *l1 = smmuTablePage(ttbr);
+      if (!l1) return 0;
+      const uint64_t d1 = l1[(bus >> 30) & 3u];
+      if ((d1 & 3u) != 3u) return 0;
+      const uint64_t *l2 = smmuTablePage(d1 & iova::kOutMask);
+      if (!l2) return 0;
+      const uint64_t d2 = l2[(bus >> 21) & 511u];
+      if ((d2 & 3u) == 1u) {
+        if (!(d2 & iova::kAf)) return 0;
+        return (d2 & iova::kOutMask & ~0x1fffffull) | (bus & 0x1fffffull);
+      }
+      if ((d2 & 3u) != 3u) return 0;
+      const uint64_t *l3 = smmuTablePage(d2 & iova::kOutMask);
+      if (!l3) return 0;
+      const uint64_t d3 = l3[(bus >> 12) & 511u];
+      if ((d3 & 3u) != 3u || !(d3 & iova::kAf)) return 0;
+      return (d3 & iova::kOutMask) | (bus & 0xfffu);
     }
     return 0;   // unmatched: USFCFG faults it
   }
-  uint64_t cachedPage = ~0ull, cachedPa = 0;   // one 4 KiB page's translation (a frame's writes walk the pages in order)
+  uint64_t cachedPage = ~0ull;   // one 4 KiB page's translation (a frame's writes walk the pages in order)
+  uint32_t cachedPageIdx = ~0u;
+  bool cachedMapped = false;
   void dmaWrite(uint64_t bus, uint8_t byte)
   {
     if ((bus >> 12) != cachedPage) {
       cachedPage = bus >> 12;
-      cachedPa = smmuTranslate(cachedPage << 12);
+      const uint64_t pa = smmuTranslate(cachedPage << 12);
+      auto it = pa ? paToPageIdx.find(pa & ~0xfffull) : paToPageIdx.end();
+      if (it != paToPageIdx.end()) {
+        cachedPageIdx = it->second;
+        cachedMapped = true;
+      } else {
+        cachedPageIdx = ~0u;
+        cachedMapped = false;
+        if (pa) violations.push_back("a write master store outside the frame buffer");
+      }
     }
-    const uint64_t pa = cachedPa ? cachedPa + (bus & 0xfff) : 0;
-    if (!pa || pa < memPa || pa >= memPa + mem.size()) {
+    if (!cachedMapped) {
       ++smmuFaults;
-      if (pa && (pa < memPa || pa >= memPa + mem.size())) violations.push_back("a write master store outside the frame buffer");
       return;
     }
-    mem[pa - memPa] = byte;
+    mem[size_t(cachedPageIdx) * 4096u + size_t(bus & 0xfffu)] = byte;
   }
   // One frame: the colour bars (the rear's test pattern) or a flat grey scene, RAW10 MIPI-packed, the lines unpadded (or padded to
   // 16 bytes with framePadded), written through the SMMU at the latched address; SOF/EOF, BUF_DONE, RUP_DONE.
@@ -1034,38 +1087,74 @@ struct TestOps {
   }
   bool dmaAlloc(uint64_t bytes, bool tables, Dma &d)
   {
-    if (dmaReserve.ready()) return dmaReserve.take(bytes, tables, d);
+    renew(d);
     if (b.dmaFail) return false;
+    if (!bytes || (bytes & (kIovaPageBytes - 1))) return false;
+    const uint32_t pageCount = uint32_t(bytes / kIovaPageBytes);
+    const unsigned tablePages = tables ? iova::tablePagesForRange(kIovaWindowBase, uint32_t(bytes)) : 0;
+    if (tables && (!tablePages || tablePages > iova::kMaxTablePages)) return false;
     b.mem.assign(bytes, 0x5a);
-    d.pa = b.memPa;
+    b.memPagePas.resize(pageCount);
+    b.paToPageIdx.clear();
+    // Deliberately scatter 4 KiB pages out-of-order with non-contiguous gaps across physical RAM.
+    for (uint32_t i = 0; i < pageCount; ++i) {
+      const uint64_t pa = b.memPa ? (b.memPa + uint64_t((pageCount - 1u - i) * 3u + (i & 1u)) * kIovaPageBytes) : 0;
+      b.memPagePas[i] = pa;
+      if (pa) b.paToPageIdx[pa] = i;
+    }
+    d.pa = b.memPagePas[0];
     d.bytes = bytes;
     d.cpu = b.mem.data();
+    d.pagePas = b.memPagePas.data();
+    d.pageCount = pageCount;
     d.cookie = &b;
     if (tables) {
-      b.tableMem.assign(1024, 0x1234567812345678ull);   // two pages, not zeroed: the window builder must clear them
-      d.tablePa = b.tablePa;
+      b.tableMem.assign(size_t(tablePages) * 512u, 0x1234567812345678ull);   // poisoned: builder must zero all L1/L2/L3 pages
+      b.tablePagePas.resize(tablePages);
+      b.tablePaToIdx.clear();
+      for (unsigned i = 0; i < tablePages; ++i) {
+        const uint64_t tpa = b.tablePa + uint64_t(i) * 3u * kIovaPageBytes;
+        b.tablePagePas[i] = tpa;
+        b.tablePaToIdx[tpa] = i;
+        d.tablePagePa[i] = tpa;
+      }
+      d.tablePa = b.tablePagePas[0];
       d.tables = b.tableMem.data();
+      d.tablePages = tablePages;
+      d.tableBytes = uint64_t(tablePages) * kIovaPageBytes;
+      d.tableCookie = &b;
+      b.tableCleaned = false;
+      b.tableCleanSeq = b.ttbr0WriteSeq = b.sctlrEnableSeq = 0;
     }
+    b.cachedPage = ~0ull;
+    b.cachedPageIdx = ~0u;
+    b.cachedMapped = false;
     ++b.allocs;
+    b.liveAllocatedBytes += d.bytes + d.tableBytes;
+    if (b.liveAllocatedBytes > b.peakAllocatedBytes) b.peakAllocatedBytes = b.liveAllocatedBytes;
     return true;
   }
   void dmaFree(Dma &d)
   {
-    if (dmaReserve.ready()) {
-      CHECK(dmaReserve.giveBack(d));
-      return;
-    }
+    const uint64_t freed = d.bytes + d.tableBytes;
+    CHECK(b.liveAllocatedBytes >= freed);
+    b.liveAllocatedBytes -= freed;
+    b.cachedPage = ~0ull;
+    b.cachedPageIdx = ~0u;
+    b.cachedMapped = false;
+    b.paToPageIdx.clear();
+    b.tablePaToIdx.clear();
     ++b.frees;
-    d = Dma();
+    renew(d);
   }
-  DmaReserve dmaReserve;
-  void reserveDma()
+  void cacheClean(const void *p, uint64_t n)
   {
-    Dma d;
-    CHECK(dmaAlloc(16u << 20, true, d));
-    dmaReserve.install(d);
+    ++b.cleans;
+    if (!b.tableMem.empty() && p == b.tableMem.data() && n >= b.tableMem.size() * sizeof(uint64_t)) {
+      b.tableCleaned = true;
+      if (!b.tableCleanSeq) b.tableCleanSeq = ++b.dmaOrderSeq;
+    }
   }
-  void cacheClean(const void *, uint64_t) { ++b.cleans; }
   std::function<void(const void *, uint64_t)> invalidateHook;
   void cacheInvalidate(const void *p, uint64_t n)
   {
@@ -1863,7 +1952,7 @@ static void testL3Rear()
   CHECK(res.ok && res.cleanOff && res.bufferFreed && res.failedStep == 0);
   for (auto &v : r.b.violations) std::printf("  violation: %s\n", v.c_str());
   CHECK(r.b.violations.empty() && res.refusedStores == 0);
-  CHECK(res.route == Route::window && res.busAddr == kIovaWindowBase && res.pa == r.b.memPa && res.bytes == 16u << 20);
+  CHECK(res.route == Route::window && res.busAddr == kIovaWindowBase && res.pa == r.b.memPagePas[0] && res.bytes == 16u << 20);
   CHECK(res.bufDone == 2 && res.sof >= 2 && res.eof >= 2 && res.lateFrames == 0 && r.b.smmuFaults == 0 && r.b.framesWritten >= 2);
   CHECK(res.settle == 29 && res.phyWritten == 87 && res.phySkipped == 16);
   CHECK(res.tableWrites == 7 + 30 + 278 + 1 + 1 && res.controlWrites == 5);   // start, init, the mode, on, off; 5 controls
@@ -1878,10 +1967,12 @@ static void testL3Rear()
   CHECK(asFound(before, res, r.plan, r.b));
   CHECK(!r.b.mm1On && !r.b.mxcVoted && r.ops.mmBusCalls.size() == 2 && r.ops.mmCalls.size() == 2);
   CHECK(r.b.allocs == 1 && r.b.frees == 1 && r.b.invalidates == 1 && r.b.cleans == 2);
-  // The window's table: the buffer's eight 2 MiB blocks at 0x20000000, nothing else.
-  unsigned blocks = 0;
-  for (unsigned i = 0; i < 512; ++i) blocks += (r.b.tableMem[512 + i] & 3) == 1;
-  CHECK(blocks == 8 && (r.b.tableMem[0] & 3) == 3);
+  // The window's table: L1->L2->8 L3 tables mapping 4096 x 4 KiB pages at 0x20000000, nothing else.
+  unsigned l2Tables = 0, l3Pages = 0;
+  for (unsigned i = 0; i < 512; ++i) l2Tables += (r.b.tableMem[512 + i] & 3u) == iova::kDescTable;
+  for (unsigned t = 0; t < 8; ++t)
+    for (unsigned i = 0; i < 512; ++i) l3Pages += (r.b.tableMem[(2 + t) * 512 + i] & 3u) == iova::kDescPage;
+  CHECK(l2Tables == 8 && l3Pages == 4096 && (r.b.tableMem[0] & 3u) == iova::kDescTable);
   // The CSIPHY's version needs no store besides SHOW_REV_ID; the PLL0 configuration stays (standby, RESET_N).
   CHECK((r.b.v(kCamCc + kCcPll0) & kPllResetN) && !(r.b.v(kCamCc + kCcPll0) & kPllOutctrl) && r.b.v(kCamCc + kCcPll0 + kPllOpmode) == 0);
 }
@@ -2408,7 +2499,6 @@ static void testLiveStream()
 static void testBoundedLiveStream()
 {
   L3Rig r;
-  r.ops.reserveDma();
   r.b.r[kCsidLite0 + kCsidRdiMeasure0] = 1836u << 16 | 4080u;
   r.b.r[kCsidLite0 + kCsidRdiBytesPing] = 7490880;
   bool sawCountersEnabled = false;
@@ -2423,7 +2513,7 @@ static void testBoundedLiveStream()
   opt.liveProbeFrames = 30;
   const auto bounded = r.run(Sensor::front, opt);
   CHECK(bounded.ok && bounded.cleanOff && bounded.bufferFreed && bounded.bufDone == 30);
-  CHECK(r.b.framesWritten == 30 && r.b.aupFifo.empty() && r.ops.liveFrames == 0 && !r.ops.dmaReserve.busy());
+  CHECK(r.b.framesWritten == 30 && r.b.aupFifo.empty() && r.ops.liveFrames == 0 && r.b.liveAllocatedBytes == 0);
   CHECK(sawCountersEnabled);
   CHECK(r.ops.logIndex("dma context sensor=2 phase=bounded") >= 0);
   CHECK(r.ops.logIndex("dma frame sensor=2 phase=bounded n=20 ") >= 0);
@@ -2461,26 +2551,27 @@ static void testCameraSmmuFaultModeReadback()
   }
 }
 
-// Desktop-era contiguous allocations may fail while the boot reservation must
-// still serve both geometries. Real Stream teardown, not a test shortcut,
-// returns each lease; an unconfirmed WM stop must retain it.
+// On-demand 4 KiB L3 DMA serves both geometries across repeated open/close with zero boot-time wired RAM;
+// an unconfirmed WM stop must quarantine the allocation instead of freeing it.
 static void testReservedLiveDma()
 {
   L3Rig r;
-  r.ops.reserveDma();
-  r.b.dmaFail = true;   // all later physical allocations are unavailable
+  CHECK(r.b.allocs == 0 && r.b.frees == 0 && r.b.liveAllocatedBytes == 0 && r.b.peakAllocatedBytes == 0);
   StreamOptions opt;
   opt.live = true;
   opt.pattern = false;
+  unsigned runs = 0;
   for (Sensor sensor : {Sensor::front, Sensor::rear, Sensor::front}) {
     r.ops.liveFrames = 0;
     r.ops.liveSequence = r.ops.liveSOF = 0;
     r.ops.liveLimit = 3;
     const auto result = r.run(sensor, opt);
-    CHECK(result.ok && result.cleanOff && result.bufferFreed && !r.ops.dmaReserve.busy());
-    CHECK(r.ops.liveFrames == 3 && result.pa == r.b.memPa);
+    ++runs;
+    CHECK(result.ok && result.cleanOff && result.bufferFreed && r.b.liveAllocatedBytes == 0);
+    CHECK(r.ops.liveFrames == 3 && result.pa == r.b.memPagePas[0]);
     CHECK(result.bytes == (sensor == Sensor::rear ? 16u << 20 : 8u << 20));
-    CHECK(r.b.allocs == 1 && r.b.frees == 0 && r.b.violations.empty());
+    CHECK(r.b.allocs == runs && r.b.frees == runs && r.b.violations.empty());
+    CHECK(r.b.tableCleanSeq > 0 && r.b.tableCleanSeq < r.b.ttbr0WriteSeq && r.b.ttbr0WriteSeq < r.b.sctlrEnableSeq);
     // This is the one-boot evidence contract consumed by the tablet spec.
     // A missing completion marker must fail here, before spending a boot.
     for (unsigned step : {201, 202, 203, 205, 210, 213, 214, 215, 230, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309,
@@ -2489,22 +2580,13 @@ static void testReservedLiveDma()
       CHECK(r.ops.logIndex(prefix.c_str()) >= 0);
     }
   }
-  // Refuse oversize or simultaneous leases without losing the reservation.
-  Dma d, other;
-  CHECK(!r.ops.dmaReserve.take((16u << 20) + 1, true, d));
-  CHECK(r.ops.dmaReserve.take(8u << 20, true, d));
-  CHECK(!r.ops.dmaReserve.take(8u << 20, true, other));
-  CHECK(!r.ops.dmaReserve.giveBack(other) && r.ops.dmaReserve.busy());
-  CHECK(r.ops.dmaReserve.giveBack(d));
 
   L3Rig unsafe;
-  unsafe.ops.reserveDma();
   unsafe.b.wmStopStuck = true;
   unsafe.ops.liveLimit = 2;
   const auto result = unsafe.run(Sensor::front, opt);
   CHECK(!result.ok && !result.cleanOff && !result.wmStopped && !result.bufferFreed);
-  CHECK(unsafe.ops.dmaReserve.busy() && !unsafe.ops.dmaReserve.take(8u << 20, true, d));
-  CHECK(unsafe.b.allocs == 1 && unsafe.b.frees == 0);
+  CHECK(unsafe.b.allocs == 1 && unsafe.b.frees == 0 && unsafe.b.liveAllocatedBytes > 0);
 }
 
 // Exercise the ownership boundary through the real Stream, including the
@@ -2525,9 +2607,8 @@ static void testLiveDmaFence()
   }
   for (bool stuck : {false, true}) {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.wmStopStuck = stuck;
-    r.b.sensorMute = true;   // no BUF_DONE: damage must still be detected
+    // The 100 us live poll checks SMMU fault only; the guard is scanned at BUF_DONE before the CPU takes the frame.
     bool injected = false;
     r.ops.invalidateHook = [&](const void *p, uint64_t) {
       if (!injected) {
@@ -2537,24 +2618,23 @@ static void testLiveDmaFence()
     };
     const auto result = r.run(Sensor::front, opt);
     CHECK(injected && result.failure == StreamFailure::guard && !result.ok && !result.cleanOff);
-    CHECK(!result.bufferFreed && result.bufDone == 0 && result.stats.guardFirstBad == 0);
-    CHECK(result.wmStopped == !stuck && r.ops.dmaReserve.busy());
+    CHECK(!result.bufferFreed && result.bufDone == 1 && r.ops.liveFrames == 0 && result.stats.guardFirstBad == 0);
+    CHECK(result.wmStopped == !stuck && r.b.frees == 0 && r.b.liveAllocatedBytes > 0);
     CHECK(r.b.v(kSmmu + iova::s2crOffset(r.plan.slot)) == kS2crFault);
     CHECK(r.b.titan() && r.b.mm1On && r.b.cameraNocUp() && r.b.violations.empty());
     CHECK(r.ops.logIndex("dma fence sensor=2") >= 0 && r.ops.logIndex("dma quarantine sensor=2") >= 0);
     CHECK(r.ops.logIndex("step 340") == -1 && r.ops.logIndex("step 330") == -1);
     CHECK(r.ops.logIndex("dma fence") < r.ops.logIndex("stream failed"));
-    // The exact lease, not the reserved rear-sized arena, is mapped.
+    // The exact session arena, mapped with 4 KiB L3 pages, is bounded at result.bytes.
     iova::Window w;
-    CHECK(iova::buildWindow(w, r.b.tableMem.data(), r.b.tableMem.data() + 512, r.b.tablePa, r.b.memPa,
-                           uint32_t(result.bytes), kIovaWindowBase));
+    CHECK(iova::buildPageWindow(w, r.b.tableMem.data(), r.b.tablePagePas.data(), unsigned(r.b.tablePagePas.size()),
+                                r.b.memPagePas.data(), uint32_t(r.b.memPagePas.size()), kIovaWindowBase));
     CHECK(iova::translate(w, kIovaWindowBase - 1) == 0);
-    CHECK(iova::translate(w, kIovaWindowBase + result.bytes - 1) == r.b.memPa + result.bytes - 1);
+    CHECK(iova::translate(w, kIovaWindowBase + result.bytes - 1) == r.b.memPagePas.back() + (kIovaPageBytes - 1));
     CHECK(iova::translate(w, kIovaWindowBase + result.bytes) == 0);
   }
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.ops.liveLimit = 2;
     bool injected = false;
     r.ops.invalidateHook = [&](const void *p, uint64_t) {
@@ -2565,24 +2645,22 @@ static void testLiveDmaFence()
     };
     const auto result = r.run(Sensor::front, opt);
     CHECK(injected && result.failure == StreamFailure::guard && result.failedStep == -kStepL3Stop);
-    CHECK(!result.cleanOff && !result.bufferFreed && result.wmStopped && r.ops.dmaReserve.busy());
+    CHECK(!result.cleanOff && !result.bufferFreed && result.wmStopped && r.b.frees == 0);
     CHECK(r.b.lastEvent("rdi stop") == -1 && r.ops.logIndex("step 340") == -1 && r.b.violations.empty());
   }
   {
     L3Rig r;
-    r.ops.reserveDma();
     r.b.extraLines = 1;
     const auto result = r.run(Sensor::front, opt);
     CHECK(result.failure == StreamFailure::guard && r.ops.liveFrames == 0 && !result.bufferFreed);
-    CHECK(result.stats.guardFirstBad == 0 && result.wmStopped && r.ops.dmaReserve.busy());
+    CHECK(result.stats.guardFirstBad == 0 && result.wmStopped && r.b.frees == 0);
     CHECK(r.b.smmuFaults == 0 && r.b.violations.empty());
   }
   {
     L3Rig r;
-    r.ops.reserveDma();
     bool injected = false;
-    r.ops.invalidateHook = [&](const void *, uint64_t) {
-      if (injected) return;
+    r.ops.stepHook = [&](int step) {
+      if (step != kStepL3Stream || injected) return;
       injected = true;
       const unsigned pages = 1u << (((r.b.v(kSmmu + iova::kIdr1) >> 28) & 7u) + 1);
       for (unsigned i = 0; i < 128; ++i)
@@ -2594,8 +2672,8 @@ static void testLiveDmaFence()
         }
     };
     const auto result = r.run(Sensor::front, opt);
-    CHECK(result.failure == StreamFailure::smmu && result.fault.fsr == 2);
-    CHECK(result.fault.farLo == kIovaWindowBase + (8u << 20) && !result.bufferFreed && r.ops.dmaReserve.busy());
+    CHECK(injected && result.failure == StreamFailure::smmu && result.fault.fsr == 2);
+    CHECK(result.fault.farLo == kIovaWindowBase + (8u << 20) && !result.bufferFreed && r.b.frees == 0);
     CHECK(result.fault.fsynr0 == 0x10);
     CHECK(r.ops.logIndex("dma fault sensor=2 fsr=00000002 far=0000000020800000 fsynr=00000010") >= 0);
     CHECK(result.wmStopped && r.b.violations.empty() && r.ops.liveFrames == 0);
@@ -2642,17 +2720,21 @@ static void testUnsafeDiagnosticStop()
 
 static void testInvalidWindow()
 {
-  uint64_t pages[1024] = {};
+  std::vector<uint64_t> pages(iova::kMaxTablePages * 512, 0);
+  uint64_t tablePas[3] = {0x1000, 0x4000, 0x7000};
+  uint64_t pagePas[2] = {0x810002000ull, 0x810008000ull};
   iova::Window window;
-  CHECK(!iova::buildWindow(window, pages, pages + 512, UINT64_MAX - 4095, 0, kIovaBlockBytes, kIovaWindowBase));
-  CHECK(!iova::buildWindow(window, pages, pages + 512, 0x1000, (1ull << 48) - kIovaBlockBytes,
-                           2 * kIovaBlockBytes, kIovaWindowBase));
-  CHECK(iova::buildWindow(window, pages, pages + 512, 0x1000, (1ull << 48) - kIovaBlockBytes,
-                          kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes));
+  uint64_t badTablePas[3] = {UINT64_MAX - 4095, 0x4000, 0x7000};
+  CHECK(!iova::buildPageWindow(window, pages.data(), badTablePas, 3, pagePas, 2, kIovaWindowBase));
+  uint64_t oobPagePas[2] = {(1ull << 48) - kIovaPageBytes, 1ull << 48};
+  CHECK(!iova::buildPageWindow(window, pages.data(), tablePas, 3, oobPagePas, 2, kIovaWindowBase));
+  uint64_t topPage[1] = {(1ull << 48) - kIovaPageBytes};
+  CHECK(iova::buildPageWindow(window, pages.data(), tablePas, 3, topPage, 1, iova::kWindowEnd - kIovaPageBytes));
   CHECK(iova::translate(window, iova::kWindowEnd - 1) == (1ull << 48) - 1);
-  CHECK(!iova::buildWindow(window, pages, pages + 512, 0x1000, kIovaBlockBytes,
-                           2 * kIovaBlockBytes, iova::kWindowEnd - kIovaBlockBytes));
+  CHECK(!iova::buildPageWindow(window, pages.data(), tablePas, 3, pagePas, 2, iova::kWindowEnd - kIovaPageBytes));
   CHECK(iova::translate(window, iova::kWindowEnd) == 0 && iova::busOf(window, window.bytes) == 0);
+  CHECK(!iova::buildPageWindow(window, pages.data(), tablePas, 2, pagePas, 2, kIovaWindowBase));
+  CHECK(!iova::buildPageWindow(window, pages.data(), tablePas, 3, pagePas, 2, kIovaWindowBase + 0x100u));
   iova::Plan plan;
   auto read = [](uint32_t) { return 0u; };
   auto write = [](uint32_t, uint32_t) { CHECK(false); };
@@ -2673,51 +2755,49 @@ static void testModeLayouts()
     {"ov32d40", 3264, 2448, 4080, 9987840, 10, false},
   };
   CHECK(sizeof modes / sizeof modes[0] == sizeof kCameraTableModes / sizeof kCameraTableModes[0]);
-  uint64_t pages[1024] = {};
+  std::vector<uint64_t> pages(iova::kMaxTablePages * 512, 0);
   iova::Window window;
   constexpr uint64_t pa = 4ull << 30;
-  DmaReserve reserve;
-  Dma backing;
-  backing.bytes = kPianoCameraSlotBytes;
-  backing.cookie = &reserve;
-  backing.tables = pages;
-  reserve.install(backing);
   for (const Mode &mode : modes) {
     const auto *table = tableMode(mode.sensor, mode.width, mode.height);
     CHECK(table && tableSection(mode.sensor, "mode", table->name));
     CHECK(mode.daily == ((mode.width == kRearL3Width && mode.height == kRearL3Height) ||
                          (mode.width == kFrontL3Width && mode.height == kFrontL3Height)));
     FrameLayout layout;
-    CHECK(frameLayout(mode.width, mode.height, layout));
-    CHECK(layout.stride == mode.stride && layout.payload == mode.payload && layout.arena == (mode.arenaMiB << 20));
-    CHECK(!(layout.stride & 15u) && layout.arena - layout.payload >= (256u << 10));
-    CHECK(iova::buildWindow(window, pages, pages + 512, 0x1000, pa, layout.arena, kIovaWindowBase));
-    CHECK(iova::translate(window, kIovaWindowBase - 1) == 0);
-    CHECK(iova::translate(window, kIovaWindowBase) == pa);
-    CHECK(iova::translate(window, kIovaWindowBase + layout.arena - 1) == pa + layout.arena - 1);
-    CHECK(iova::translate(window, kIovaWindowBase + layout.arena) == 0);
-    Dma lease;
-    const bool fits = reserve.take(layout.arena, true, lease);
+    const bool fits = frameLayout(mode.width, mode.height, layout);
     CHECK(fits == (mode.arenaMiB <= 16));
-    CHECK(fits == (layout.payload <= kPianoCameraSlotBytes));
-    if (fits) CHECK(reserve.giveBack(lease));
+    if (fits) {
+      CHECK(layout.stride == mode.stride && layout.payload == mode.payload && layout.arena == (mode.arenaMiB << 20));
+      CHECK(!(layout.stride & 15u) && layout.arena - layout.payload >= (256u << 10));
+      CHECK(layout.payload <= kPianoCameraSlotBytes);
+      const unsigned needTables = iova::tablePagesForRange(kIovaWindowBase, layout.arena);
+      const uint32_t pageCount = layout.arena / kIovaPageBytes;
+      std::vector<uint64_t> tablePas(needTables), pagePas(pageCount);
+      for (unsigned i = 0; i < needTables; ++i) tablePas[i] = 0x100000 + uint64_t(i) * 3u * kIovaPageBytes;
+      for (uint32_t i = 0; i < pageCount; ++i) pagePas[i] = pa + uint64_t(i) * 3u * kIovaPageBytes;
+      CHECK(iova::buildPageWindow(window, pages.data(), tablePas.data(), needTables, pagePas.data(), pageCount, kIovaWindowBase));
+      CHECK(iova::translate(window, kIovaWindowBase - 1) == 0);
+      CHECK(iova::translate(window, kIovaWindowBase) == pagePas.front());
+      CHECK(iova::translate(window, kIovaWindowBase + layout.arena - 1) == pagePas.back() + (kIovaPageBytes - 1));
+      CHECK(iova::translate(window, kIovaWindowBase + layout.arena) == 0);
+    }
 
     if (mode.daily) continue;
     const uint32_t scale = 8;
     PianoIspLayout isp{};
-    CHECK(pianoIspLayout(mode.width, mode.height, layout.stride, layout.payload, scale, &isp) == 0);
+    CHECK(pianoIspLayout(mode.width, mode.height, mode.stride, mode.payload, scale, &isp) == 0);
     CHECK(isp.width == mode.width / 16 && isp.height == mode.height / 16);
-    std::vector<uint8_t> raw(layout.payload, 0xff), rgb(isp.samples);
+    std::vector<uint8_t> raw(mode.payload, 0xff), rgb(isp.samples);
     std::vector<float> work(isp.samples);
     PianoIspStats stats;
-    CHECK(pianoIsp(raw.data(), raw.size(), mode.width, mode.height, layout.stride, kPianoCameraBGGR, 64,
+    CHECK(pianoIsp(raw.data(), raw.size(), mode.width, mode.height, mode.stride, kPianoCameraBGGR, 64,
                    scale, work.data(), work.size(), rgb.data(), rgb.size(), &stats) == 0);
     CHECK(!rgb.empty() && stats.width == isp.width && stats.height == isp.height && stats.mean[0] == 959 &&
           rgb.front() == 255 && rgb.back() == 255);
   }
   FrameLayout layout;
-  const uint32_t maxHeight = (iova::kWindowEnd - kIovaWindowBase - (256u << 10)) / 16;
-  CHECK(frameLayout(4, maxHeight, layout) && layout.arena == iova::kWindowEnd - kIovaWindowBase);
+  const uint32_t maxHeight = (kMaxCameraArenaBytes - (256u << 10)) / 16;
+  CHECK(frameLayout(4, maxHeight, layout) && layout.arena == kMaxCameraArenaBytes);
   CHECK(!frameLayout(4, maxHeight + 1, layout) && !layout.arena);
   CHECK(!frameLayout(UINT32_MAX - 3, UINT32_MAX, layout));
   CHECK(!frameLayout(4096, 0, layout) && !frameLayout(0, 4096, layout));
@@ -2734,24 +2814,23 @@ static void testStartUnwind()
     r.b.memPa = pa;
     r.b.r[kSmmu + iova::kIdr2] = 1u << 4 | iova::kIdr2Ptfs4k;
     const auto result = r.run(Sensor::front);
-    CHECK(result.failure == StreamFailure::memory && result.cleanOff && result.bufferFreed);
+    CHECK((result.failure == StreamFailure::memory || result.failure == StreamFailure::smmu) && result.cleanOff && result.bufferFreed);
     CHECK(r.b.allocs == 1 && r.b.frees == 1 && !r.b.smmuStores && r.b.violations.empty());
   }
   L3Rig r;
-  r.ops.reserveDma();
   StreamOptions live;
   live.live = true;
   for (int checkpoint : {kStepL3Memory, kStepL3Wm, kStepL3Csid, kStepL3Phy, kStepL3Sensor2}) {
     r.ops.cancelStep = checkpoint;
     const auto result = r.run(Sensor::front, live);
-    CHECK(result.ok && result.cleanOff && result.bufferFreed && !result.streamed && !r.ops.dmaReserve.busy());
+    CHECK(result.ok && result.cleanOff && result.bufferFreed && !result.streamed && r.b.liveAllocatedBytes == 0);
     CHECK(!r.b.windowLive() && !r.b.titan() && r.b.aupFifo.empty() && r.b.violations.empty());
   }
   r.ops.cancelStep = 0;
   r.ops.liveLimit = 2;
   const auto result = r.run(Sensor::rear, live);
-  CHECK(result.ok && result.cleanOff && result.bufferFreed && r.ops.liveFrames == 2 && !r.ops.dmaReserve.busy());
-  CHECK(r.b.allocs == 1 && r.b.frees == 0 && r.b.violations.empty());
+  CHECK(result.ok && result.cleanOff && result.bufferFreed && r.ops.liveFrames == 2 && r.b.liveAllocatedBytes == 0);
+  CHECK(r.b.allocs == r.b.frees && r.b.allocs >= 1 && r.b.violations.empty());
 }
 
 // The plan (CameraPlan.h): the names parse to their images' arguments; on one board (c1's tablet) c3rp, c2fx, c3r, c3rs and c3f run

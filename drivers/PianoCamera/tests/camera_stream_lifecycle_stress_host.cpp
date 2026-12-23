@@ -50,46 +50,55 @@ class DmaPath {
     regs_[iova::kIdr2 / 4] = iova::kIdr2Ptfs4k | 2u << 4;
     regs_[iova::s2crOffset(0) / 4] = kS2crFault;
     regs_[iova::cbarOffset(0) / 4] = iova::kCbarStage1;
-    reserve_.install({kTargetPa, kPianoCameraSlotBytes, backing_.get(), kTablePa, tables_.data(), this});
   }
 
   void map(uint32_t arena)
   {
     expectUnmapped();
-    assert(reserve_.take(arena, true, lease_));
+    // The production dmaAlloc contract: 4 KiB-multiple and at most the 16 MiB arena
+    // ceiling -- the highest-resolution daily mode's peak, bounded well inside RAM.
+    assert(arena && arena <= kMaxCameraArenaBytes && (arena & (kIovaPageBytes - 1)) == 0);
+    const uint32_t pageCount = arena / kIovaPageBytes;
+    const unsigned needTables = iova::tablePagesForRange(kIovaWindowBase, arena);
+    assert(needTables >= 3u && needTables <= iova::kMaxTablePages);
+    for (unsigned i = 0; i < needTables; ++i) tablePas_[i] = kTablePa + uint64_t(i) * kIovaPageBytes;
+    for (uint32_t i = 0; i < pageCount; ++i) pagePas_[i] = kTargetPa + uint64_t(i) * kIovaPageBytes;
     route_ = planRoute(sizeof regs_, read());
     assert(route_.route == Route::window && !route_.matches);
-    assert(iova::buildWindow(window_, lease_.tables, lease_.tables + 512, lease_.tablePa,
-                             lease_.pa, arena, kIovaWindowBase));
-    assert(!iova::apply(route_.window, kCamStream, lease_.tablePa, read(), write(), [] { return true; }));
+    assert(iova::buildPageWindow(window_, tables_.data(), tablePas_.data(), needTables, pagePas_.data(), pageCount,
+                                 kIovaWindowBase));
+    assert(!iova::apply(route_.window, kCamStream, window_.tablePa, read(), write(), [] { return true; }));
     assert(iova::translate(window_, kIovaWindowBase) == kTargetPa);
     assert(iova::translate(window_, kIovaWindowBase + arena - 1) == kTargetPa + arena - 1);
     assert(iova::translate(window_, kIovaWindowBase + arena) == 0);
+    mapped_ = true;
+    mappedArena_ = arena;
     ++maps_;
   }
 
   uint8_t *address(size_t offset) const
   {
-    assert(reserve_.busy() && offset < lease_.bytes);
+    assert(mapped_ && offset < mappedArena_);
     assert(regs_.at(route_.window.cb / 4) & iova::kSctlrM);
     assert(regs_.at(iova::smrOffset(route_.slot) / 4) == (0x80000000u | kCamStream));
     const uint64_t pa = iova::translate(window_, kIovaWindowBase + offset);
     assert(pa == kTargetPa + offset);
-    return lease_.cpu + offset;
+    return backing_.get() + offset;
   }
 
   void unmap()
   {
-    assert(reserve_.busy());
+    assert(mapped_);
     assert(!releaseRoute(route_, read(), write(), [] { return true; }).error);
-    assert(reserve_.giveBack(lease_));
+    mapped_ = false;
+    mappedArena_ = 0;
     ++unmaps_;
     expectUnmapped();
   }
 
   void expectUnmapped() const
   {
-    assert(maps_ == unmaps_ && !reserve_.busy() && !lease_.cpu && !lease_.tables);
+    assert(maps_ == unmaps_ && !mapped_);
     const RoutePlan idle = planRoute(sizeof regs_, read());
     assert(idle.route == Route::window && !idle.matches);
     assert(regs_.at(iova::s2crOffset(0) / 4) == kS2crFault);
@@ -101,12 +110,14 @@ class DmaPath {
  private:
   static constexpr uint64_t kTargetPa = 4ull << 30, kTablePa = 0x1000;
   std::array<uint32_t, 4096> regs_{};
-  std::array<uint64_t, 1024> tables_{};
+  std::array<uint64_t, iova::kMaxTablePages * 512> tables_{};   // L1 + L2 + L3 table pages (512 descriptors each)
+  std::array<uint64_t, iova::kMaxTablePages> tablePas_{};
+  std::array<uint64_t, kPianoCameraSlotBytes / kIovaPageBytes> pagePas_{};
   std::unique_ptr<uint8_t[]> backing_{new uint8_t[kPianoCameraSlotBytes]};
-  DmaReserve reserve_;
-  Dma lease_;
   RoutePlan route_;
   iova::Window window_;
+  bool mapped_ = false;
+  uint32_t mappedArena_ = 0;
   unsigned maps_ = 0, unmaps_ = 0;
 };
 
@@ -417,9 +428,6 @@ void testStallRecovery(Sensor sensor)
 
 void testGeometry()
 {
-  std::array<uint64_t, 1024> tables{};
-  DmaReserve reserve;
-  reserve.install({0, kPianoCameraSlotBytes, nullptr, 0, tables.data(), &reserve});
   const struct Mode {
     uint32_t width, height, stride, payload, arenaMiB;
     bool daily;
@@ -431,21 +439,19 @@ void testGeometry()
   };
   for (const Mode &mode : modes) {
     FrameLayout layout;
-    assert(frameLayout(mode.width, mode.height, layout));
-    assert(layout.stride == mode.stride && layout.payload == mode.payload && layout.arena == (mode.arenaMiB << 20));
-    assert(layout.stride % 16 == 0 && layout.stride - layout.packed < 16);
-    assert((layout.payload <= kPianoCameraSlotBytes) == mode.daily);
-    Dma lease, extra;
-    assert(reserve.take(layout.arena, true, lease) == mode.daily);
-    if (mode.daily) {
-      assert(!reserve.take(1, true, extra));
-      assert(reserve.giveBack(lease) && !reserve.giveBack(lease));
+    // frameLayout itself now rejects arenas above the 16 MiB ceiling: the oversize
+    // modes fail here instead of at a lease boundary.
+    const bool fits = frameLayout(mode.width, mode.height, layout);
+    assert(fits == mode.daily);
+    if (fits) {
+      assert(layout.stride == mode.stride && layout.payload == mode.payload && layout.arena == (mode.arenaMiB << 20));
+      assert(layout.stride % 16 == 0 && layout.stride - layout.packed < 16);
+      assert(layout.payload <= kPianoCameraSlotBytes);
       PianoIspLayout isp;
       assert(!pianoIspLayout(mode.width, mode.height, layout.stride, layout.payload, 2, &isp));
       const size_t lastPacked = layout.payload - (layout.stride - layout.packed);
       assert(pianoIspLayout(mode.width, mode.height, layout.stride, lastPacked - 1, 2, &isp) == -1);
     }
-    assert(!reserve.busy());
   }
   FrameLayout overflow;
   assert(!frameLayout(UINT32_MAX - 3, UINT32_MAX, overflow) && !overflow.arena);

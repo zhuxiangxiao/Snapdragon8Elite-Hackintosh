@@ -1717,7 +1717,10 @@ bool liveUp(LiveHost &h)
       return false;
     }
     const XhciAt at = xhciAt(h.x);
-    const uint64_t readyEnd = nowMs() + 1000;
+    // Wait up to 5 s for AppleUSBXHCI to leave power state 0 and assert USBCMD.RUN: during a
+    // system wake IOPMrootDomain queues new power children behind display/Wi-Fi wake transitions
+    // for over 1 s (still bounded by gHostDeadline, default nowMs()+25000).
+    const uint64_t readyEnd = nowMs() + 5000;
     while ((gHal.rd(at.op + kOpUsbSts) & kUsbStsHalted) && nowMs() < readyEnd && nowMs() < gHostDeadline) IOSleep(10);
     bool portsPowered = h.x.maxPorts != 0;
     for (unsigned i = 1; i <= h.x.maxPorts; ++i) {

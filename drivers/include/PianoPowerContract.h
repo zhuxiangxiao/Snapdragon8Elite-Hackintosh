@@ -134,7 +134,9 @@ displayScanout(IOService *dpu)
 inline bool
 llccIslandReady()
 {
-	IOService *a830 = IOService::copyMatchingService(IOService::serviceMatching("PianoA830"));
+	OSDictionary *matching = IOService::serviceMatching("PianoA830");
+	IOService *a830 = matching ? IOService::copyMatchingService(matching) : nullptr;
+	if (matching) matching->release();
 	if (a830 == nullptr) {
 		return false;
 	}

@@ -1,0 +1,130 @@
+{
+ "package": {
+  "size": 15876048,
+  "sha256": "62793cce3f3a2466e5d83e1e1bc69b215dbed45b1f2b346db79260a1dafa03cf"
+ },
+ "methods": {
+  "CenterHUDSensorCoveringViewComponent": {
+   "2": [
+    1778404,
+    1779108
+   ],
+   "12": [
+    9735924,
+    9736628
+   ]
+  },
+  "CenterHUDPrimaryInertZoneModelComponent": {
+   "2": [
+    1277716,
+    1278896
+   ],
+   "12": [
+    9246524,
+    9265428
+   ]
+  }
+ },
+ "pins": [
+  {
+   "slice_cpusubtype": 2,
+   "slice_offset": 1762284,
+   "method": "CenterHUDSensorCoveringViewComponent",
+   "vaddr": 4296729580,
+   "file_offset": 1778668,
+   "orig_word": "282b00d0",
+   "new_word": "67000014",
+   "context_16b_hex": "282b00d0086542f99902088ba16301d1"
+  },
+  {
+   "slice_cpusubtype": 2,
+   "slice_offset": 1261600,
+   "method": "CenterHUDPrimaryInertZoneModelComponent",
+   "vaddr": 4296228896,
+   "file_offset": 1277984,
+   "orig_word": "74421391",
+   "new_word": "00e4004f",
+   "context_16b_hex": "74421391684213910d7b039488820291"
+  },
+  {
+   "slice_cpusubtype": 2,
+   "slice_offset": 1261612,
+   "method": "CenterHUDPrimaryInertZoneModelComponent",
+   "vaddr": 4296228908,
+   "file_offset": 1277996,
+   "orig_word": "88820291",
+   "new_word": "68c21591",
+   "context_16b_hex": "88820291601ac03d0a7b039488020591"
+  },
+  {
+   "slice_cpusubtype": 2,
+   "slice_offset": 1261624,
+   "method": "CenterHUDPrimaryInertZoneModelComponent",
+   "vaddr": 4296228920,
+   "file_offset": 1278008,
+   "orig_word": "88020591",
+   "new_word": "68421891",
+   "context_16b_hex": "880205916016c03d077b039460ca48fd"
+  },
+  {
+   "slice_cpusubtype": 2,
+   "slice_offset": 1261636,
+   "method": "CenterHUDPrimaryInertZoneModelComponent",
+   "vaddr": 4296228932,
+   "file_offset": 1278020,
+   "orig_word": "60ca48fd",
+   "new_word": "00e4004f",
+   "context_16b_hex": "60ca48fda0f600fd00e4006fa0820fad"
+  },
+  {
+   "slice_cpusubtype": 12,
+   "slice_offset": 1708028,
+   "method": "CenterHUDSensorCoveringViewComponent",
+   "vaddr": 4296675324,
+   "file_offset": 9736188,
+   "orig_word": "882a0090",
+   "new_word": "67000014",
+   "context_16b_hex": "882a0090086542f99922089aa16301d1"
+  },
+  {
+   "slice_cpusubtype": 12,
+   "slice_offset": 1224256,
+   "method": "CenterHUDPrimaryInertZoneModelComponent",
+   "vaddr": 4296191552,
+   "file_offset": 9252416,
+   "orig_word": "74421391",
+   "new_word": "00e4004f",
+   "context_16b_hex": "7442139168421391075e039488820291"
+  },
+  {
+   "slice_cpusubtype": 12,
+   "slice_offset": 1224268,
+   "method": "CenterHUDPrimaryInertZoneModelComponent",
+   "vaddr": 4296191564,
+   "file_offset": 9252428,
+   "orig_word": "88820291",
+   "new_word": "68c21591",
+   "context_16b_hex": "88820291601ac03d045e039488020591"
+  },
+  {
+   "slice_cpusubtype": 12,
+   "slice_offset": 1224280,
+   "method": "CenterHUDPrimaryInertZoneModelComponent",
+   "vaddr": 4296191576,
+   "file_offset": 9252440,
+   "orig_word": "88020591",
+   "new_word": "68421891",
+   "context_16b_hex": "880205916016c03d015e039460ca48fd"
+  },
+  {
+   "slice_cpusubtype": 12,
+   "slice_offset": 1224292,
+   "method": "CenterHUDPrimaryInertZoneModelComponent",
+   "vaddr": 4296191588,
+   "file_offset": 9252452,
+   "orig_word": "60ca48fd",
+   "new_word": "00e4004f",
+   "context_16b_hex": "60ca48fda0f600fd00e4006fa0820fad"
+  }
+ ]
+}

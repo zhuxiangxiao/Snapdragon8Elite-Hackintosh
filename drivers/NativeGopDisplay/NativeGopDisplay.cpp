@@ -4180,6 +4180,24 @@ void NativeGopDisplay::copyLoop()
                         tracedFence = failedFence;
                     if (answered && retired)
                         covered = true;
+                } else if (!holdCover.needsFence(job, retired)) {
+                    // An empty hold has no seqno to prove completion. Sample ring 0
+                    // directly on the copy thread only when the job has no fence of its own.
+                    IOService *gpu = __atomic_load_n(&fGpu, __ATOMIC_ACQUIRE);
+                    uint32_t submitted = 0, completed = 0;
+                    if (gpu && fGpuFenceSymbol &&
+                        gpu->callPlatformFunction(fGpuFenceSymbol, false, &submitted, &completed, nullptr, nullptr) == kIOReturnSuccess &&
+                        submitted) {
+                        tracedFence = submitted;
+                        tracedFenced = true;
+                        answered = true;
+                        if (static_cast<int32_t>(completed - submitted) < 0) {
+                            if (job.kind != Job::kNone)
+                                armGpuFenceDeadline(submitted);
+                            retired = waitGpuFence(submitted, &answered) || !answered;
+                        }
+                        covered = answered && retired;
+                    }
                 }
             } else if (holdStatus == kIOReturnTimeout || holdRes.timedOut) {
                 answered = true;

@@ -93,6 +93,14 @@ if [[ -n $THERMALD_BIN ]]; then
   fi
 fi
 if [[ -n $BT_RUNTIME_DIR ]]; then install_tree "$BT_RUNTIME_DIR" "$(target /private/var/piano/bluetooth-path1)" bluetooth-runtime; fi
+if [[ -n $BT_RUNTIME_DIR || -d "$(target /private/var/piano/bluetooth-path1)" ]]; then
+  if [[ -f "$SCRIPT_DIR/tooling/native/piano-bluetooth/start-runtime.sh" ]]; then
+    install_file "$SCRIPT_DIR/tooling/native/piano-bluetooth/start-runtime.sh" "$(target /usr/local/libexec/piano-bluetooth-start)" 755 piano-bluetooth-start
+  fi
+  if [[ -f "$SCRIPT_DIR/tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist" ]]; then
+    install_file "$SCRIPT_DIR/tooling/native/piano-bluetooth/com.unixnu.piano-bluetooth-path1.plist" "$(target /Library/LaunchDaemons/com.unixnu.piano-bluetooth-path1.plist)" 644 piano-bluetooth-plist
+  fi
+fi
 if [[ -n $HAL_BUNDLE ]]; then install_tree "$HAL_BUNDLE" "$(target /Library/Audio/Plug-Ins/HAL/PianoMicNS.driver)" PianoMicNS-HAL; fi
 if [[ -n $GPU_BUNDLE ]]; then
   install_tree "$GPU_BUNDLE" "$(target /Library/GPUBundles/NativeAdrenoMetalV2.bundle)" NativeAdrenoMetalV2

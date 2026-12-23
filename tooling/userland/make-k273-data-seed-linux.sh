@@ -280,15 +280,26 @@ files_to_install = [
     ('tooling/native/piano-lw-quiet/com.unixnu.piano-lw-quiet.plist', 'Library/LaunchDaemons/com.unixnu.piano-lw-quiet.plist', 0o644),
     ('tooling/userland/piano-keyboard-type.sh', 'usr/local/libexec/piano-keyboard-type', 0o755),
     ('tooling/userland/com.unixnu.piano-keyboard-type.plist', 'Library/LaunchDaemons/com.unixnu.piano-keyboard-type.plist', 0o644),
-    ('out/v9-tools/pianousb-shell', 'usr/local/libexec/pianousb-shell', 0o755),
-    ('tooling/native/pianousb-shell/com.unixnu.pianousb-shell.plist', 'Library/LaunchDaemons/com.unixnu.pianousb-shell.plist', 0o644),
-    ('out/v9-tools/gpu-qualification-pixels', 'usr/local/bin/gpu-qualification-pixels', 0o755),
     # The AirDrop / Wi-Fi ecosystem line (same dests as configs/userland.toml's ESP path): the
     # airportd adoption kick and the runtime sync/repair tool, both pure repo scripts.
     ('tooling/userland/piano-airportd-kick/piano-airportd-kick.sh', 'usr/local/libexec/piano-airportd-kick', 0o755),
     ('tooling/userland/piano-airportd-kick/com.unixnu.piano-airportd-kick.plist', 'Library/LaunchDaemons/com.unixnu.piano-airportd-kick.plist', 0o644),
     ('tooling/userland/sync-runtime.sh', 'usr/local/bin/piano-sync-runtime', 0o755),
 ]
+# Optional locally built diagnostic tools (not tracked in Git): install when present,
+# skip cleanly on a fresh open-source clone.
+if (repo_root / 'out/v9-tools/pianousb-shell').is_file():
+    files_to_install.extend([
+        ('out/v9-tools/pianousb-shell', 'usr/local/libexec/pianousb-shell', 0o755),
+        ('tooling/native/pianousb-shell/com.unixnu.pianousb-shell.plist',
+         'Library/LaunchDaemons/com.unixnu.pianousb-shell.plist', 0o644),
+    ])
+else:
+    print('note: out/v9-tools/pianousb-shell not present; skipping optional USB shell daemon')
+if (repo_root / 'out/v9-tools/gpu-qualification-pixels').is_file():
+    files_to_install.append(('out/v9-tools/gpu-qualification-pixels', 'usr/local/bin/gpu-qualification-pixels', 0o755))
+else:
+    print('note: out/v9-tools/gpu-qualification-pixels not present; skipping optional GPU pixel probe')
 # The compiled Wi-Fi units (piano-wifi-controls / piano-wifi-supplicant: arm64 Mach-O from the
 # repo's C sources) deploy only when the build supplies them, exactly like piano-thermald above.
 for wifi_env, wifi_name in (('PIANO_WIFI_CONTROLS_BIN', 'piano-wifi-controls'),
@@ -319,13 +330,18 @@ for src_rel, dst_rel, mode in files_to_install:
     assert src_path.is_file(), f'missing {src_path}'
     write_root(dst_rel, src_path.read_bytes(), mode)
 
-still_png = (repo_root / 'out/wallpaper/still.png').read_bytes()
-still_meta = (repo_root / 'out/wallpaper/Metadata.plist').read_bytes()
-ensure_root_dir('private/var/db/Wallpapers', 0o755)
-for w_guid in ('FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000', 'FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C', guid):
-    ensure_root_dir(f'private/var/db/Wallpapers/{w_guid}', 0o755)
-    write_root(f'private/var/db/Wallpapers/{w_guid}/Wallpaper.png', still_png, 0o644)
-    write_root(f'private/var/db/Wallpapers/{w_guid}/Metadata.plist', still_meta, 0o644)
+still_png_path = repo_root / 'out/wallpaper/still.png'
+still_meta_path = repo_root / 'out/wallpaper/Metadata.plist'
+if still_png_path.is_file() and still_meta_path.is_file():
+    still_png = still_png_path.read_bytes()
+    still_meta = still_meta_path.read_bytes()
+    ensure_root_dir('private/var/db/Wallpapers', 0o755)
+    for w_guid in ('FFFFEEEE-DDDD-CCCC-BBBB-AAAA00000000', 'FFFFEEEE-DDDD-CCCC-BBBB-AAAA0000005C', guid):
+        ensure_root_dir(f'private/var/db/Wallpapers/{w_guid}', 0o755)
+        write_root(f'private/var/db/Wallpapers/{w_guid}/Wallpaper.png', still_png, 0o644)
+        write_root(f'private/var/db/Wallpapers/{w_guid}/Metadata.plist', still_meta, 0o644)
+else:
+    print('note: out/wallpaper/{still.png,Metadata.plist} not present; skipping optional login wallpaper pre-seed')
 PY
 
 echo "Creating /Users/piano home with .skipbuddy..."
@@ -361,14 +377,18 @@ for entry in plistlib.loads(perms_file.read_bytes()):
 PY
 fi
 
-# Pre-seed piano desktop wallpaper store (still wallpaper, avoids 4K aerial decode on login)
-WP_STORE="$HOME_DIR/Library/Application Support/com.apple.wallpaper/Store"
-mkdir -p "$HOME_DIR/Library/Application Support" "$HOME_DIR/Library/Application Support/com.apple.wallpaper" "$WP_STORE"
-cp "$P/out/wallpaper/Index.plist" "$WP_STORE/Index.plist"
-chown -R 501:20 "$HOME_DIR/Library/Application Support"
-chmod 0700 "$HOME_DIR/Library/Application Support"
-chmod 0755 "$HOME_DIR/Library/Application Support/com.apple.wallpaper" "$WP_STORE"
-chmod 0644 "$WP_STORE/Index.plist"
+# Pre-seed piano desktop wallpaper store when optional wallpaper assets are present
+if [ -f "$P/out/wallpaper/Index.plist" ]; then
+  WP_STORE="$HOME_DIR/Library/Application Support/com.apple.wallpaper/Store"
+  mkdir -p "$HOME_DIR/Library/Application Support" "$HOME_DIR/Library/Application Support/com.apple.wallpaper" "$WP_STORE"
+  cp "$P/out/wallpaper/Index.plist" "$WP_STORE/Index.plist"
+  chown -R 501:20 "$HOME_DIR/Library/Application Support"
+  chmod 0700 "$HOME_DIR/Library/Application Support"
+  chmod 0755 "$HOME_DIR/Library/Application Support/com.apple.wallpaper" "$WP_STORE"
+  chmod 0644 "$WP_STORE/Index.plist"
+else
+  echo "note: $P/out/wallpaper/Index.plist not present; skipping optional desktop wallpaper store pre-seed"
+fi
 
 rm -f "$MNT/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
 

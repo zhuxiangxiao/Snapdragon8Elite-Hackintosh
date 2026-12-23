@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "tag": "v0.7.0-rc",
+  "snapshot": "v0.7.0-20261222",
+  "date": "2026-12-22",
+  "device": "Xiaomi Pad 8 Pro (SM8750, 24 GB / 1 TB, dual-DSI)",
+  "macos": "27.3 (26C5035r userland on 27.3 kext base)",
+  "boot": {
+    "loader": "UniXNU",
+    "method": "ram-only temporary boot",
+    "profile": "configs/profiles/piano-120hz-v2.toml",
+    "key_boot_args": [
+      "data-persist=2",
+      "piano-dpu-modes=120",
+      "piano-dpu-hwcursor=0",
+      "piano-dpu-clean-skip=2",
+      "piano-smc=2",
+      "k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd",
+      "native-ufs-root=1"
+    ]
+  },
+  "build": {
+    "host": "Debian Linux cross chain",
+    "target": "arm64e-apple-macos14.0",
+    "signing": "tooling/k27/sign_macho_4k.py (4 KiB-page-safe ad-hoc)",
+    "note": "editing station never compiles; SDK/CC/LD/SIGNER overrides required in every build script"
+  },
+  "components": {
+    "camera": "on-demand 4 KiB page SMMU arena, 16 MiB cap, guard scan at BUF_DONE",
+    "gpu": "NativeAdrenoMetalV2 bundle, restricted flag + root:wheel, proc cap 5632 MiB",
+    "display": "120 Hz single-layer scanout, hwcursor off",
+    "power": "SMC 0xb8 index errors, thermal bridge one-way deduplicated",
+    "bluetooth": "polled UART, rxWatermark=2, LaunchDaemon plist installed on both paths",
+    "usb": "DRD 10 Gbps UASP verified, wake readiness 5000 ms",
+    "trust": "TrustCache v2 24-byte header ABI, fail-closed append"
+  },
+  "gates": {
+    "unit_tests": "tools/tests suite green",
+    "kc_gates": "6/6 (check-kc-gates.py)",
+    "oss_parity": "green",
+    "repro_public": "135/135 hashes",
+    "privacy_and_buildability": "0 hits, clean export PASS"
+  },
+  "issues_index": "../issues.json"
+}

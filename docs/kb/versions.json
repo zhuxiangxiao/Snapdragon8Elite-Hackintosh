@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "updated": "2026-12-22",
+  "note": "Version history of the project. Each release keeps an immutable snapshot directory under docs/kb/<tag>/ holding current-state.md, state.json, and the issues recorded at that point. The live working state is docs/kb/current-state.md.",
+  "versions": [
+    {
+      "tag": "v0.5.0-monorepo-decoupled",
+      "date": "2026-12-20",
+      "summary": "Monorepo decoupling complete: single public repo, upstream provenance reduced to attribution, zero-leak and reproducible-build gates green.",
+      "snapshot": null
+    },
+    {
+      "tag": "v0.6.0",
+      "date": "2026-12-21",
+      "summary": "Kernel and driver baseline integrated: camera SMMU hardening, DPU 120 Hz profile, USB host verification, trust tooling, boot identity contract, and the GPU/Metal V2 stack.",
+      "snapshot": "v0.6.0-20261221"
+    },
+    {
+      "tag": "v0.7.0-rc",
+      "date": "2026-12-22",
+      "summary": "Current release candidate: on-demand 4 KiB camera SMMU arena, status-bar panel agent, trust-cache v2 header fix, clang 24 compatibility, display and power policy refinements.",
+      "snapshot": "v0.7.0-20261222"
+    }
+  ]
+}

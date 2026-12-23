@@ -25,6 +25,8 @@
 # there. A missing one is left out (with a warning); one that is not the pinned file stops the build.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck source=tooling/lib/portable.sh
+. "$D/tooling/lib/portable.sh"
 . "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
 HID=$K/out/x12377/inc-hid
 DRV_ROOT=${PIANO_DRIVERS_DIR:-$D/drivers}
@@ -59,7 +61,7 @@ if [ "$PRESERVE_FW_OBJ" != 1 ]; then
     NAME=${PANEL%%:*} SHA=${PANEL#*:} BYTES=245760
     SRC=$FW_DIR/novatek_nt36532_piano_fw_$NAME.bin DST=$O/firmware/novatek_nt36532_piano_fw_$NAME.bin
     if [ "${PIANO_TOUCH_NO_FIRMWARE:-0}" != 1 ] && [ -f "$SRC" ]; then
-      [ "$(wc -c < "$SRC" | tr -d ' ')" = "$BYTES" ] && [ "$(shasum -a 256 "$SRC" | cut -d' ' -f1)" = "$SHA" ] \
+      [ "$(wc -c < "$SRC" | tr -d ' ')" = "$BYTES" ] && [ "$(piano_sha256_file "$SRC")" = "$SHA" ] \
         || { echo "Error: $SRC is not the pinned image ($BYTES bytes, sha256 $SHA)" >&2; exit 1; }
       cmp -s "$SRC" "$DST" || cp "$SRC" "$DST"
       STAGED+=("$DST")
@@ -88,27 +90,30 @@ python3 "$P/tests/calibration_gen_test.py" >&2 || { echo "Error: calibration gen
 python3 "$D/tooling/k27/gen-touch-calibration.py" --out "$O/host-tests/SyntheticCalibration.h" --name kSynthetic --invert-y none \
   "$P/tests/synthetic-calibration.json" 2> /dev/null
 "$DRV_ROOT/common/tests/run.sh" >&2   # PianoIrq.h: the TLMM INTR_CFG encoding and the guards the frame loop uses
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$P/tests/geni_spi_host.c" "$P/GeniSpi.c" -o "$O/host-tests/geni_spi_host"
+# Prefer clang/clang++ on Linux when available so FourCC literals avoid GNU g++ -Werror=multichar.
+HOST_CC=${CC:-$(command -v clang >/dev/null 2>&1 && echo clang || echo cc)}
+HOST_CXX=${CXX:-$(command -v clang++ >/dev/null 2>&1 && echo clang++ || echo c++)}
+"$HOST_CC" -std=c11 -Wall -Wextra -Werror "$P/tests/geni_spi_host.c" "$P/GeniSpi.c" -o "$O/host-tests/geni_spi_host"
 "$O/host-tests/geni_spi_host" >&2 || { echo "Error: GeniSpi host tests failed" >&2; exit 1; }
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$DRV_ROOT/PianoDwc3" -I "$O/host-tests" -I "$O/gen" \
+"$HOST_CXX" -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$DRV_ROOT/PianoDwc3" -I "$O/host-tests" -I "$O/gen" \
   -DPIANO_TOUCH_SYNTHETIC_HEADER='"SyntheticCalibration.h"' -DPIANO_TOUCH_UNIT_HEADER='"PianoTouchCalibration.h"' \
   "$P/tests/touch_host.cpp" -o "$O/host-tests/touch_host"
 "$O/host-tests/touch_host" ${STAGED[@]+"${STAGED[@]}"} >&2 || { echo "Error: PianoTouch host tests failed" >&2; exit 1; }
 # The multitouch path (piano-touch-mt=1) and the test-only injection: MtHid.h's descriptor, feature answers and frames, TouchMt.h's
 # routing through the tracker, TouchInject.h's scripts (tests/touch_mt_host.cpp).
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/touch_mt_host.cpp" -o "$O/host-tests/touch_mt_host"
+"$HOST_CXX" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/touch_mt_host.cpp" -o "$O/host-tests/touch_mt_host"
 "$O/host-tests/touch_mt_host" >&2 || { echo "Error: PianoTouch multitouch host tests failed" >&2; exit 1; }
 # The native touch screen (piano-touch-native=1|2): TouchScreenHid.h's descriptor against an independent parser and the SDK's usage
 # constants, TouchNative.h through the tracker and a model of IOHIDEventDriver's digitizer rules (tests/touch_native_host.cpp).
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/touch_native_host.cpp" -o "$O/host-tests/touch_native_host"
+"$HOST_CXX" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/touch_native_host.cpp" -o "$O/host-tests/touch_native_host"
 "$O/host-tests/touch_native_host" >&2 || { echo "Error: PianoTouch native touch screen host tests failed" >&2; exit 1; }
 KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-0059-native.macho}
 # The CPU latency hold of a read burst (k27 0061's piano_cpuidle_latency_hold, docs/power.md §2) is compiled in only when the kernel
 # the KC links exports it: the KC linker takes no weak imports, so a call into a kernel without it would not link.
 HOLD=0
-NM=${LLVM_NM:-/opt/homebrew/opt/llvm/bin/llvm-nm}; [ -x "$NM" ] || NM=nm
+NM=$(piano_find_llvm_nm || true)
 # grep -c reads to the end (grep -q would stop early and fail the pipe under pipefail).
-if [ -f "$KERNEL" ] && [ "$("$NM" "$KERNEL" 2>/dev/null | grep -c ' _piano_cpuidle_latency_hold$' || true)" -gt 0 ]; then HOLD=1; fi
+if [ -n "$NM" ] && [ -f "$KERNEL" ] && [ "$("$NM" "$KERNEL" 2>/dev/null | grep -c ' _piano_cpuidle_latency_hold$' || true)" -gt 0 ]; then HOLD=1; fi
 if [ "$HOLD" = 1 ]; then echo "PianoTouch: CPU latency hold compiled in ($(basename "$KERNEL") exports piano_cpuidle_latency_hold)" >&2
 else echo "PianoTouch: no CPU latency hold ($(basename "$KERNEL") has no piano_cpuidle_latency_hold; K27_KERNEL=... a 0061+ kernel)" >&2; fi
 PREBUILT_TOUCH_OBJ=${PIANO_TOUCH_PREBUILT_OBJ:-}
@@ -122,7 +127,7 @@ if [ "$PRESERVE_FW_OBJ" = 1 ]; then
 fi
 if [ -n "$PREBUILT_TOUCH_OBJ" ]; then
   [ -f "$PREBUILT_TOUCH_OBJ" ] || { echo "Error: PIANO_TOUCH_PREBUILT_OBJ=$PREBUILT_TOUCH_OBJ does not exist" >&2; exit 1; }
-  TOUCH_SHA_BEFORE=$(shasum -a 256 "$PREBUILT_TOUCH_OBJ" | cut -d' ' -f1)
+  TOUCH_SHA_BEFORE=$(piano_sha256_file "$PREBUILT_TOUCH_OBJ")
   if [ -n "${PIANO_TOUCH_EXPECTED_OBJ_SHA256:-}" ] && [ "$TOUCH_SHA_BEFORE" != "$PIANO_TOUCH_EXPECTED_OBJ_SHA256" ]; then
     echo "Error: $PREBUILT_TOUCH_OBJ sha256=$TOUCH_SHA_BEFORE != expected $PIANO_TOUCH_EXPECTED_OBJ_SHA256" >&2
     exit 1
@@ -132,7 +137,7 @@ if [ -n "$PREBUILT_TOUCH_OBJ" ]; then
     -I "$P" -I "$O/gen" -I "$DRV_ROOT/PianoDwc3" -I "$HID" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" \
     -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 -D PIANO_TOUCH_LATENCY_HOLD=$HOLD --obj "${K27_OBJ:-k27-native-obj}" >&2
   mv "$O/PianoTouch.o.keep" "$O/PianoTouch.o"
-  TOUCH_SHA_AFTER=$(shasum -a 256 "$O/PianoTouch.o" | cut -d' ' -f1)
+  TOUCH_SHA_AFTER=$(piano_sha256_file "$O/PianoTouch.o")
   [ "$TOUCH_SHA_AFTER" = "$TOUCH_SHA_BEFORE" ] || { echo "Error: PianoTouch.o mutated ($TOUCH_SHA_AFTER != $TOUCH_SHA_BEFORE)" >&2; exit 1; }
   EXTRA_KEEP=("$O/PianoTouch.o")
   if [ "$PRESERVE_FW_OBJ" = 1 ]; then

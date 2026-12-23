@@ -245,7 +245,8 @@ struct Region {
   uintptr_t va;
 };
 Region gCore, gCnfg, gObsv, gChnl;
-unsigned gSpmiReads, gPmicWrites, gPmicRefused;
+unsigned gSpmiReads;
+[[maybe_unused]] unsigned gPmicWrites, gPmicRefused;   // set-only diagnostic counters
 
 bool mapRegion(Region &r, uint64_t pa, uint64_t bytes)
 {
@@ -605,7 +606,7 @@ int hwVoteLock(void *, int take)
 // the observer channel. Wrapped by the shared helper (PianoWcnRails.h), whose words are PianoA830's.
 uint32_t gRailAddress[PIANO_WCN_VOTED_RAILS];
 bool gCmdDbRead;
-IOMemoryMap *gRscMap;
+[[maybe_unused]] IOMemoryMap *gRscMap;   // retains the MMIO mapping behind gRscVa
 uintptr_t gRscVa;
 Rsc gRsc;
 

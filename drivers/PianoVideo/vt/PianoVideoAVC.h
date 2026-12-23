@@ -38,14 +38,15 @@ struct Bits {
 };
 // Validate EBSP separately: forbidden start codes and invalid emulation bytes
 // cannot be hidden from the length-delimited AU walker.
-inline bool ebsp(const uint8_t *p, uint32_t n) {
+inline bool ebsp(const uint8_t *p, uint32_t n, bool allowTerminalEscape = false) {
   if (!p || n < 2 || (p[0] & 0x80)) return false;
   unsigned zeros = 0;
   for (uint32_t i = 1; i < n; ++i) {
     if (zeros >= 2) {
       if (p[i] < 3) return false;
       if (p[i] == 3) {
-        if (i + 1 == n || p[i + 1] > 3) return false;
+        if (i + 1 == n) return allowTerminalEscape;
+        if (p[i + 1] > 3) return false;
         zeros = 0; continue;
       }
     }
@@ -89,8 +90,14 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
     if (b.read(1)) for (unsigned i = 0; i < 8; ++i) if (b.read(1) && !scaling(b, i < 6 ? 16 : 64)) return false;
   }
   s.frameBits = b.ue() + 4; s.pocType = b.ue();
-  if (s.frameBits > 16 || (s.pocType != 0 && s.pocType != 2)) return false;
+  if (s.frameBits > 16 || s.pocType > 2) return false;
   if (!s.pocType) { s.pocBits = b.ue() + 4; if (s.pocBits > 16) return false; }
+  if (s.pocType == 1) {
+    b.read(1); b.se(); b.se();
+    const uint32_t cycle = b.ue();
+    if (!b.good || cycle > 255) return false;
+    for (uint32_t i = 0; i < cycle; ++i) b.se();
+  }
   s.refs = b.ue();
   if (s.refs > 16) return false; b.read(1); // H.264 §7.4.2.1.1 gaps_in_frame_num_value_allowed_flag
   const uint32_t mbw = b.ue() + 1, mbh = b.ue() + 1;
@@ -102,7 +109,7 @@ inline bool sps(const uint8_t *p, uint32_t n, Sps &s) {
   if (!b.good || s.left + s.right >= s.codedWidth || s.top + s.bottom >= s.codedHeight) return false;
   s.width = s.codedWidth - s.left - s.right; s.height = s.codedHeight - s.top - s.bottom;
   if (!caps::dimensionsSupported(s.width, s.height)) return false;
-  s.maxReorder = s.pocType ? 0 : s.refs; s.maxDpb = s.refs;
+  s.maxReorder = s.pocType == 2 ? 0 : s.refs; s.maxDpb = s.refs;
   if (b.read(1)) {
     if (b.read(1)) { const uint32_t aspect = b.read(8); if (aspect == 255) { if (!b.read(16) || !b.read(16)) return false; } else if (aspect > 16) return false; }
     if (b.read(1)) b.read(1);
@@ -166,14 +173,18 @@ struct Config {
 };
 inline bool config(const uint8_t *p, uint32_t n, Config &c) {
   c = Config{};
-  if (!p || n < 11 || p[0] != 1 || p[4] != 0xff || p[5] != 0xe1) return false;
+  if (!p || n < 11 || p[0] != 1 || (p[4] & 3) != 3 || (p[5] & 31) != 1) return false;
   const uint32_t ns = uint32_t(p[6]) * 256 + p[7];
   if (!ns || ns > MaxParameter || ns > n - 11 || p[8 + ns] != 1) return false;
   const uint32_t np = uint32_t(p[9 + ns]) * 256 + p[10 + ns];
   if (!np || np > MaxParameter || n < 11 + ns + np || !sps(p + 8, ns, c.s) || !pps(p + 11 + ns, np, c.s, c.p)) return false;
   const uint32_t base = 11 + ns + np;
-  if (n != base && (c.s.profile != 100 || n != base + 4 || p[base] != 0xfd || p[base+1] != 0xf8 || p[base+2] != 0xf8 || p[base+3])) return false;
-  if (p[1] != c.s.profile || p[2] != p[10] || p[3] != c.s.level) return false;
+  if (n != base) {
+    const bool extOk = c.s.profile == 100 && n == base + 4 &&
+      (p[base] & 3) == 1 && (p[base + 1] & 7) == 0 && (p[base + 2] & 7) == 0 && p[base + 3] == 0;
+    if (!extOk) return false;
+  }
+  if (p[1] != c.s.profile || p[2] != c.s.constraints || p[3] != c.s.level) return false;
   memcpy(c.sps, p + 8, ns); memcpy(c.pps, p + 11 + ns, np); c.spsBytes = ns; c.ppsBytes = np; c.pocType = c.s.pocType;
   return c.hfiLevel() != UINT32_MAX;
 }

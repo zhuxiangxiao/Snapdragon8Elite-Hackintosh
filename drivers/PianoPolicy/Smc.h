@@ -35,7 +35,7 @@ constexpr size_t kLargeBytes = 0xa8;   // powerd's 'zEPD' probe, thermalmonitord
 constexpr size_t kMinBytes = kBytesAt + 1, kMaxBytes = 0x200;   // what selector 2 accepts (the structure is inline)
 
 enum : uint8_t { kCmdRead = 5, kCmdWrite = 6, kCmdKeyByIndex = 8, kCmdKeyInfo = 9 };
-enum : uint8_t { kSuccess = 0x00, kKeyNotFound = 0x84 };
+enum : uint8_t { kSuccess = 0x00, kKeyNotFound = 0x84, kKeyIndexRangeError = 0xb8 };
 // The user client's selectors.
 enum : uint32_t { kSelOpen = 0, kSelClose = 1, kSelCall = 2 };
 
@@ -146,6 +146,15 @@ inline Call answer(const Config &config, const uint8_t *in, size_t inBytes, uint
                             : (uint16_t(inByte0) << 8 | uint16_t(inByte1));
     }
     out[kResultAt] = c.result = kSuccess;
+    return c;
+  }
+  // cmd 8 (getKeyByIndex): terminate enumeration with 0xb8 before any key comparison --
+  // the caller's key field may hold a stale 'MSHP'/'CHLS' FourCC from a previous call.
+  if (c.command == kCmdKeyByIndex) {
+    putU32(out + kDataSizeAt, 0);
+    putU32(out + kDataTypeAt, 0);
+    out[kDataAttrAt] = 0;
+    out[kResultAt] = c.result = kKeyIndexRangeError;
     return c;
   }
   const bool ours = config.mshp && c.key == kKeyMSHP && (c.command == kCmdKeyInfo || c.command == kCmdRead);

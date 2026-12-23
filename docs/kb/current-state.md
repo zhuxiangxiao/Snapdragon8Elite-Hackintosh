@@ -1,0 +1,62 @@
+# Current State (live)
+
+This file is the living overview. It always describes the current
+`main`-line working state; frozen point-in-time copies live under
+`docs/kb/<version-tag>/` (see `versions.json`).
+
+## Project
+
+macOS (27.3 / 26C5035r userland on a 27.3 kext base) running natively on
+the Xiaomi Pad 8 Pro (SM8750, 24 GB / 1 TB, dual-DSI panel) via the
+UniXNU bootloader, published as the open monorepo
+`mccding/Snapdragon8Elite-Hackintosh`. Upstream projects are attribution
+references only; everything compiled is first-party.
+
+## Layout
+
+| Area | Path |
+|---|---|
+| Kernel extensions | `k27/` |
+| Drivers (camera, DPU, GPU sysctls, SMC, USB, Bluetooth, touch, sensors) | `drivers/` |
+| Metal user-space driver | `metal-v2/` |
+| Userland tools and agents | `tooling/native/`, `tooling/userland/` |
+| Build and staging | `tooling/k27/`, `tooling/bootimg/`, `tooling/native/*/build-*.sh` |
+| Boot profiles | `configs/profiles/` (active: `piano-120hz-v2.toml`) |
+| Gates and checks | `tools/` (`check-kc-gates.py`, `check-oss-parity.py`, `repro-check.py`, `check-oss-buildability.py`) |
+
+## Active build contract
+
+- All compilation happens on the Debian Linux build host through the
+  cross chain (`SDK`/`CC`/`LD`/`SIGNER` overrides,
+  `-target arm64e-apple-macos14.0`); the editing station never compiles.
+- Boot images: RAM-only temporary boot, never slot flash; 120 Hz
+  single-mode profile (`piano-dpu-modes=120`, `piano-dpu-hwcursor=0`);
+  `data-persist=2`; `piano-smc=2`;
+  `k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd`.
+- Every image passes `python3 tools/check-kc-gates.py` 6/6 before boot;
+  every push passes the zero-leak scan, `repro-check.py --public`, and
+  `check-oss-parity.py`.
+
+## In progress
+
+- Public-repo CI: GitHub Actions Linux clean-room kernel build and the
+  macOS Metal V2 bundle job — tracked as BUILD-002
+  (`v0.7.0-20261222/issues/build/BUILD-002-github-actions-linux-kernel-ci.md`);
+  proceeding on a dedicated CI branch, not blocking mainline releases.
+
+## Issue knowledge base
+
+Recorded issues live in per-version snapshot directories with a
+subsystem-numbered scheme `<DOMAIN>-<NNN>-<slug>.md` (domains: boot,
+build, camera, display, gpu, kc, power, usb, bluetooth). The machine
+index is `issues.json`; the template is `templates/issue.md`. Runbooks
+for repeatable procedures are in `runbooks/`.
+
+## Verification stack (all pure Python, no compilation)
+
+1. `python3 -m unittest discover -s tools/tests -q` — tool and gate unit tests.
+2. `python3 tools/check-kc-gates.py [--ram-img … --baseline-img …]` — image gates.
+3. `python3 tools/check-oss-parity.py` — repo hygiene and source existence.
+4. `python3 tools/repro-check.py --public` — public-source hash pins.
+5. `python3 scripts/ci/privacy-scan.py --diff <base>` +
+   `python3 tools/check-oss-buildability.py --ref HEAD` — leak and export checks.

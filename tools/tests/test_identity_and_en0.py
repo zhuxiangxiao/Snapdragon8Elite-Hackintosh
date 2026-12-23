@@ -18,6 +18,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest import mock
 import uuid
 from pathlib import Path
 
@@ -127,6 +128,44 @@ class GenIdentityTests(unittest.TestCase):
             self.assertNotEqual(env.read_text(), after)
             self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
 
+    def test_custom_three_codes_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = Path(tmp) / 'machine.env'
+            rom_colon = ':'.join(('02', 'AA', 'BB', 'CC', 'DD', 'EE'))
+            rom_mcast = ':'.join(('03', 'aa', 'bb', 'cc', 'dd', 'ee'))
+            rom_dash = '-'.join(('02', '11', '22', '33', '44', '55'))
+            rc = self.gen.main([
+                '--env-file', str(env),
+                '--serial', 'dvmtest12345',
+                '--mlb', '0000000000000000a',
+                '--rom', rom_colon,
+                '--uuid', '11111111-2222-4333-8444-555555555555',
+            ])
+            self.assertEqual(rc, 0)
+            text = env.read_text()
+            self.assertIn('PIANO_SERIAL=DVMTEST12345\n', text)
+            self.assertIn('PIANO_MLB=0000000000000000A\n', text)
+            self.assertIn('PIANO_ROM=02aabbccddee\n', text)
+            self.assertIn('PIANO_MAC_PREFIX=02:aa:bb:cc\n', text)
+            self.assertIn('PIANO_PLATFORM_UUID=11111111-2222-4333-8444-555555555555\n', text)
+            self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o600)
+            # Invalid multicast ROM, empty CLI overrides, and bad lengths must fail with exit code 2.
+            self.assertEqual(self.gen.main(['--print', '--rom', rom_mcast]), 2)
+            self.assertEqual(self.gen.main(['--print', '--mlb', 'SHORT']), 2)
+            self.assertEqual(self.gen.main(['--print', '--serial', 'BAD']), 2)
+            self.assertEqual(self.gen.main(['--print', '--serial', '']), 2)
+            self.assertEqual(self.gen.main(['--print', '--mlb', '   ']), 2)
+            # Interactive mode accepts custom values and falls back to generated defaults on blank input.
+            env2 = Path(tmp) / 'machine-interactive.env'
+            answers = iter(['DVMINTER1234', '', rom_dash, ''])
+            with mock.patch('builtins.input', side_effect=lambda _prompt: next(answers)):
+                self.assertEqual(self.gen.main(['--env-file', str(env2), '--interactive']), 0)
+            text2 = env2.read_text()
+            self.assertIn('PIANO_SERIAL=DVMINTER1234\n', text2)
+            self.assertIn('PIANO_ROM=021122334455\n', text2)
+            self.assertIn('PIANO_MAC_PREFIX=02:11:22:33\n', text2)
+            self.assertRegex(text2, r'(?m)^PIANO_MLB=[0-9A-Z]{17}$')
+
 
 class Nvv3Tests(unittest.TestCase):
     def setUp(self):
@@ -160,7 +199,7 @@ class Nvv3Tests(unittest.TestCase):
             self.nvv3.parse(bytes(bank))
 
     def test_reference_packer_byte_parity(self):
-        reference = ROOT / 'docs/apple-ecosystem/platform-identity/piano_identity_gen.py'
+        reference = ROOT / 'docs/archive/apple-ecosystem/platform-identity/piano_identity_gen.py'
         if not reference.exists():
             self.skipTest('the reference packer is not in this tree')
         pig = load_module('piano_identity_gen_parity_test', reference)

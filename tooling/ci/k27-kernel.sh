@@ -25,13 +25,18 @@
 # platform and kernel have not run on a hosted runner yet (docs/ci.md).
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
-WORK=${WORK:-$PWD/out/ci}; OUT=${OUT:-$WORK/out}; JOBS=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || echo 4)}
+if [ "$(uname -s)" = Linux ] && [ "${1:-}" != verify ]; then
+  exec bash "$D/tooling/linux/bootstrap-k27-linux.sh" "$@"
+fi
+WORK=${WORK:-$PWD/out/ci}; OUT=${OUT:-$WORK/out}; JOBS=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}
 M=${K27_DIR:-$WORK/k27-tree}; X=$M/out/x12377; TOP=${K27_TREE_TOP:-0066}
 mkdir -p "$WORK" "$OUT"
-# The tree's iokit/DriverKit Makefile runs GNU sed -i (as build-k27-piano.sh, which puts the same first on PATH)
-GSED=$( (brew --prefix gnu-sed 2>/dev/null || echo /opt/homebrew/opt/gnu-sed) )/libexec/gnubin
-[ -x "$GSED/sed" ] || { echo "GNU sed is needed (brew install gnu-sed)" >&2; exit 1; }
-export PATH=$GSED:$PATH
+if [ "$(uname -s)" = Darwin ]; then
+  # The tree's iokit/DriverKit Makefile runs GNU sed -i (as build-k27-piano.sh, which puts the same first on PATH)
+  GSED=$( (brew --prefix gnu-sed 2>/dev/null || echo /opt/homebrew/opt/gnu-sed) )/libexec/gnubin
+  [ -x "$GSED/sed" ] || { echo "GNU sed is needed (brew install gnu-sed)" >&2; exit 1; }
+  export PATH=$GSED:$PATH
+fi
 # public Apple OSS pins of the kernel environment (the same releases the k27 tree's own environment lock records upstream)
 XNU_URL=https://github.com/apple-oss-distributions/xnu.git;                XNU_COMMIT=ac9718fb1af618d5ce8678d0dc6e8a58f252216f        # xnu-12377.121.6
 DISPATCH_URL=https://github.com/apple-oss-distributions/libdispatch.git;   DISPATCH_COMMIT=701f4d1a24ae9c6863901bbbb22624b7d1b87321   # libdispatch-1542.100.32

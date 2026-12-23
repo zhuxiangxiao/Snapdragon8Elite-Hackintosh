@@ -55,7 +55,7 @@ static void checkReply(const Call &call, const Request &req, bool present, const
   const uint8_t successInfo[] = {1, 0, 0, 0, ' ', '8', 'i', 'u', 0x80};
   const uint8_t missingInfo[sizeof successInfo] = {};
   const uint8_t *info = present ? successInfo : missingInfo;
-  const uint8_t result = present ? 0 : 0x84;
+  const uint8_t result = present ? 0 : (req.command == kCmdKeyByIndex ? 0xb8 : 0x84);
   if (call.ret != 0 || call.key != req.key || call.command != req.command || call.mshp != present || call.result != result) {
     std::fprintf(stderr, "key %08x command %u length %u index %u output size %zu\n",
                  req.key, unsigned(req.command), req.size, req.index, size);

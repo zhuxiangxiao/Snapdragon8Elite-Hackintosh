@@ -10,14 +10,27 @@
 # Exit status: 0 if no FAIL, 1 otherwise. WARN alone does not fail.
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ -f "$ROOT/tooling/lib/portable.sh" ]; then
+    # shellcheck source=tooling/lib/portable.sh
+    . "$ROOT/tooling/lib/portable.sh"
+fi
 WITH_DEBIAN=0
-for arg in "$@"; do
-    case "$arg" in
-        --with-debian) WITH_DEBIAN=1 ;;
+MODE=all
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --with-debian) WITH_DEBIAN=1; shift ;;
+        --mode)
+            MODE="${2:-}"
+            case "$MODE" in all|build|flash) ;; *) echo "doctor.sh: invalid --mode: $MODE (expected all|build|flash)" >&2; exit 2 ;; esac
+            shift 2 ;;
+        --mode=*)
+            MODE="${1#--mode=}"
+            case "$MODE" in all|build|flash) ;; *) echo "doctor.sh: invalid --mode: $MODE (expected all|build|flash)" >&2; exit 2 ;; esac
+            shift ;;
         -h|--help)
-            echo "Usage: tools/doctor.sh [--with-debian]"
+            echo "Usage: tools/doctor.sh [--with-debian] [--mode all|build|flash]"
             exit 0 ;;
-        *) echo "doctor.sh: unknown argument: $arg" >&2; exit 2 ;;
+        *) echo "doctor.sh: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
@@ -50,13 +63,38 @@ else
 fi
 
 # --- adb / fastboot -------------------------------------------------------
-for tool in adb fastboot; do
-    if command -v "$tool" >/dev/null 2>&1; then
-        pass "$tool: $(command -v "$tool")"
+if [ "$MODE" = all ] || [ "$MODE" = flash ]; then
+    for tool in adb fastboot; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            pass "$tool: $(command -v "$tool")"
+        else
+            fail "$tool not found — install the Android platform-tools from https://developer.android.com/tools/releases/platform-tools"
+        fi
+    done
+fi
+
+# --- Linux/macOS build toolchain (--mode build) ---------------------------
+if [ "$MODE" = build ]; then
+    for tool in clang meson ninja bison flex dtc mcopy; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            pass "$tool: $(command -v "$tool")"
+        else
+            warn "$tool not found — needed for full Linux builds (or use container/Containerfile)"
+        fi
+    done
+    lld_path=$(piano_find_darwin_lld 2>/dev/null || true)
+    if [ -n "$lld_path" ]; then
+        pass "ld64.lld: $lld_path"
     else
-        fail "$tool not found — install the Android platform-tools from https://developer.android.com/tools/releases/platform-tools"
+        warn "ld64.lld not found — install lld (needed for Metal V2 arm64e bundle)"
     fi
-done
+    TOOLCHAIN="${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}"
+    if [ -x "$TOOLCHAIN/llvm/bin/clang" ] && [ -x "$TOOLCHAIN/CommandLineTools/usr/bin/ld" ]; then
+        pass "UNIXNU_TOOLCHAIN: $TOOLCHAIN"
+    else
+        warn "UNIXNU_TOOLCHAIN not initialized at $TOOLCHAIN — run UniXNU setup-toolchain.py or use container/Containerfile"
+    fi
+fi
 
 # --- container runtime ----------------------------------------------------
 if command -v docker >/dev/null 2>&1; then
@@ -121,10 +159,10 @@ if [ -f "$ROOT/tools/repro-check.py" ]; then
         else
             fail "tools/repro-check.py (with Debian) reported drift — run it without --quiet for details"
         fi
-    elif python3 "$ROOT/tools/repro-check.py" --skip-debian --quiet >/dev/null 2>&1; then
-        pass "tools/repro-check.py --skip-debian OK"
+    elif python3 "$ROOT/tools/repro-check.py" --public >/dev/null 2>&1; then
+        pass "tools/repro-check.py --public OK"
     else
-        fail "tools/repro-check.py --skip-debian reported drift — run it without --quiet for details"
+        fail "tools/repro-check.py --public reported drift — run it directly for details"
     fi
 else
     warn "tools/repro-check.py missing; reproducibility check skipped"

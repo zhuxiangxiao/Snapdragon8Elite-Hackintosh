@@ -17,6 +17,8 @@
 #                locations, xcrun only on Darwin), PIANO_GPU_FW (the firmware source directory)
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck source=tooling/lib/portable.sh
+. "$D/tooling/lib/portable.sh"
 P=$D/drivers/PianoA830; A=$P/adreno830; B=$P/board; K=$P/kits
 O=$D/out/native-kexts/PianoA830
 . "$D/tooling/k27/k27-tree.sh"; K27=$PIANO_K27_TREE
@@ -33,10 +35,13 @@ python3 "$D/tooling/k27/stage-piano-gpu-firmware.py" ${fw_args[@]+"${fw_args[@]}
 # PIANO_A830_HOST_TESTS: 1 always, 0 never, auto (default) when the driver sources, the kits or the test runner changed since the last
 # pass (out/native-kexts/PianoA830/host-tests/stamp): the image build links PianoA830 every time.
 HT=${PIANO_A830_HOST_TESTS:-auto}
-STAMP=$( { find "$A" "$K" "$B/tests" -type f | sort | xargs shasum -a 256
-           shasum -a 256 "$D/tooling/k27/run-a830-host-tests.py" "$D/scripts/ci/self-tests.py" "$B/piano-gpu-firmware.json"; } \
-         | shasum -a 256 | cut -c1-16)
+STAMP=$( { while IFS= read -r f; do piano_sha256_lines "$f"; done < <(find "$A" "$K" "$B/tests" -type f | sort)
+           piano_sha256_lines "$D/tooling/k27/run-a830-host-tests.py" "$D/scripts/ci/self-tests.py" "$B/piano-gpu-firmware.json"; } \
+         | piano_sha256_stdin | cut -c1-16)
 if [ "$HT" = 1 ] || { [ "$HT" = auto ] && [ "$(cat "$O/host-tests/stamp" 2>/dev/null)" != "$STAMP" ]; }; then
+  if [ "$(uname -s)" = Linux ] && [ -z "${ASAN_OPTIONS:-}" ]; then
+    export ASAN_OPTIONS=detect_leaks=0
+  fi
   python3 "$D/tooling/k27/run-a830-host-tests.py" ${PIANO_GPU_NO_FIRMWARE:+--no-firmware} --out "$O/host-tests" \
     || { echo "Error: Adreno830 host tests failed ($O/host-tests/*.log)" >&2; exit 1; }
   echo "$STAMP" > "$O/host-tests/stamp"

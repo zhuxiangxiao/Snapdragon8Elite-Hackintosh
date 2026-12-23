@@ -29,6 +29,7 @@ struct BitWriter {
 };
 static std::vector<uint8_t> makeSps(unsigned profile=77,unsigned poc=0,unsigned refs=2,unsigned width=19,bool fields=false,bool crop=false,unsigned reorder=1,bool gaps=false) {
   BitWriter b; b.put(profile,8);b.put(profile==66?0xc0:0x40,8);b.put(13,8);b.ue(0);b.ue(0);b.ue(poc);if(!poc)b.ue(1);
+  if (poc == 1) { b.put(0,1); b.se(-1); b.se(1); b.ue(2); b.se(2); b.se(-1); }
   b.ue(refs);b.put(gaps,1);b.ue(width);b.ue(14);b.put(!fields,1);b.put(1,1);b.put(crop,1);
   b.put(1,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);
   b.put(1,1);b.put(1,1);b.ue(0);b.ue(0);b.ue(9);b.ue(9);b.ue(reorder);b.ue(refs);
@@ -94,7 +95,9 @@ static void streamTests() {
   fdsc.body=formatBody.data();for(unsigned n=0;n<formatBody.size();++n){fdsc.size=n;CHECK(!vtcontract::sampleFormat(fdsc,wrapped));}
   CHECK(c.same(c));avc::Config different=c;different.pps[2]^=1;CHECK(!c.same(different));
   CHECK(!avc::config(nullptr,0,different));
-  for(auto invalid:{makeSps(100),makeSps(77,1),makeSps(77,0,17),makeSps(77,0,2,512),makeSps(77,0,2,19,true),makeSps(77,0,2,19,false,true),makeSps(77,0,2,19,false,false,17)}){
+  const auto type1 = avcc(makeSps(77,1),p);
+  CHECK(avc::config(type1.data(),uint32_t(type1.size()),different) && different.pocType == 1 && different.s.refs == 2);
+  for(auto invalid:{makeSps(100),makeSps(77,3),makeSps(77,0,17),makeSps(77,0,2,512),makeSps(77,0,2,19,true),makeSps(77,0,2,19,false,true),makeSps(77,0,2,19,false,false,17)}){
     auto bad=avcc(invalid,p);CHECK(!avc::config(bad.data(),uint32_t(bad.size()),different));
   }
   for(auto invalid:{makePps(true,1),makePps(true,0,true),makePps(true,0,false,1)}){
@@ -135,6 +138,7 @@ static void streamTests() {
   // input; sanitizer runs exercise this same parser used by the kernel.
   for(unsigned i=0;i<conf.size()*8;++i){auto mutated=conf;mutated[i/8]^=uint8_t(1u<<(i%8));avc::Config parsed;(void)avc::config(mutated.data(),uint32_t(mutated.size()),parsed);}
   uint8_t forbidden[]={0x61,0,0,1};CHECK(!avc::ebsp(forbidden,sizeof forbidden));forbidden[3]=3;CHECK(!avc::ebsp(forbidden,sizeof forbidden));
+  CHECK(avc::ebsp(forbidden,sizeof forbidden,true));
   uint8_t escaped[]={0x61,0,0,3,2};CHECK(avc::ebsp(escaped,sizeof escaped));escaped[4]=4;CHECK(!avc::ebsp(escaped,sizeof escaped));
 }
 static void avcGapTests() {
@@ -173,6 +177,10 @@ static void avcGapTests() {
     CHECK(avc::config(prefix.data(), n, prefixCfg) == (n == sizeof record - 4));
   }
   std::vector<uint8_t> badExt(record, record + sizeof record);
+  badExt[4] = 3; badExt[5] = 1;
+  badExt[sizeof record - 4] = 1;
+  badExt[sizeof record - 3] = badExt[sizeof record - 2] = 0;
+  CHECK(avc::config(badExt.data(), uint32_t(badExt.size()), prefixCfg));
   badExt.back() ^= 1;
   CHECK(!avc::config(badExt.data(), uint32_t(badExt.size()), prefixCfg));
 

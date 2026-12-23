@@ -4,11 +4,17 @@ Chinese primary, English technical headers. For developers and AI
 coding agents. This is the single end-to-end build reference:
 environment, exact upstream pins, user-supplied proprietary inputs,
 the 8-step pipeline, and the pitfalls that stop builds.
+For the Chinese step-by-step build & install walkthrough with 3-code
+(Serial / MLB / ROM) injection, see
+[`docs/zh-CN/build-and-install.md`](zh-CN/build-and-install.md).
 
 > [!IMPORTANT]
-> The cross-build components use a Debian aarch64 host. Preparing the
-> complete XNU, SystemOS, and userspace inputs still has external prerequisites.
-> The current clean-clone instructions do not establish an end-to-end Linux build.
+> The cross-build components run 100% on glibc Linux (x86_64 or aarch64) with
+> **zero Xcode and zero Apple KDK** via `container/Containerfile` (or UniXNU's
+> `scripts/linux/setup-toolchain.py` + `tooling/linux/bootstrap-k27-linux.sh`).
+> User-supplied proprietary inputs (`MacOSX.sdk` for kext headers / Metal V2,
+> macOS 27.3 IPSW for base KC / rootfs, and tablet firmware blobs) are never
+> distributed in this repository.
 > For device testing, never `fastboot flash` during testing
 > — use `fastboot boot` RAM images. Never commit Apple / Qualcomm
 > binaries, firmware blobs, seeds, or personal identity files.
@@ -78,20 +84,34 @@ of `FW bad` boots — see
 
 ## 4. End-to-End Build Pipeline (8 steps)
 
-1. **Fetch pins** — from the repository root, run `python3 scripts/fetch-pins.py`.
-   The subsequent stages use the same `UNIXNU_RESEARCH` directory.
-2. **k27 + XNU** — prepare the k27 kernel and recipes from the pinned
-   sources. `tooling/ci/k27-kernel.sh` requires a macOS build host for its
-   current firehose/bootstrap path. The Debian replacements and their SDK,
-   linker, and compilation-recipe inputs need to be supplied separately.
+1. **Toolchain & pins** — either run inside the Linux builder container
+   (`container/Containerfile`, published to GHCR by `.github/workflows/build-container.yml`),
+   or install `/opt/unixnu-linux` once on a Linux host:
+   ```bash
+   python3 scripts/fetch-pins.py
+   sudo python3 unixnu-research/UniXNU/scripts/linux/setup-toolchain.py /opt/unixnu-linux
+   bash tools/doctor.sh --mode build
+   ```
+2. **k27 + XNU (Linux, zero Xcode, zero KDK)** — run
+   `bash tooling/linux/bootstrap-k27-linux.sh` (fetches `k27-tree` with
+   `k27/patches/k27-tree/0001..0003`, builds `libcc_kext.a` + `libfirehose_kernel.a`
+   from Apple OSS sources, wires `out/x12377/{ldc,inc-net-piano,inc-gfx,inc-hid,storage-abi}`,
+   and builds `kernel-k27-native.macho` + kext compile recipes). On Linux,
+   `tooling/ci/k27-kernel.sh` delegates to `bootstrap-k27-linux.sh` automatically.
 3. **UEFI FD** — `tooling/firmware/build-fd.sh` (Mu-Silicium + piano-uefi
    + DarwinBoot + BootShim).
 4. **Drivers** — `tooling/k27/build-native-kext.py` + `tooling/k27/build-native-*.sh`
    (NativeUfs first, with the Sm8750Platform kit include path) and run
    host tests (`drivers/*/tests/`).
-5. **Metal V2 F1 bundle** — checkout Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`,
-   apply `metal-v2/patches/mesa/0001-mesa-85fda3b-darwin-a830-gen8.patch`, then run
-   `metal-v2/build-bundle-f1-a830-debian.sh` (`darwin-a830-{cc,cxx,ld}`, `sign_macho_4k.py`).
+5. **Metal V2 F1 bundle** — run `AUTO_FETCH_MESA=1 bash metal-v2/build-bundle-f1-a830-debian.sh`
+   (auto-fetches Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`, applies
+   `metal-v2/patches/mesa/0001-mesa-85fda3b-darwin-a830-gen8.patch`, auto-probes
+   `MACOS_SDK` / `LLVM_BIN` / `ld64.lld`, compiles and 4K-signs
+   `metal-v2/build-bundle/NativeAdrenoMetalV2.bundle`). Set `ALLOW_HIGH_JOBS=1 JOBS=$(nproc)`
+   on desktop/CI hosts.
+   - GitHub Actions `.github/workflows/build-artifacts.yml` also builds and uploads
+     redistribution-safe `NativeAdrenoMetalV2.bundle` (`macos-26`) and
+     `kernel-k27-native.macho` / `kernel-k273-native.macho` (Linux builder container).
 6. **Trustcache & Data Seed** — stage the bundle + userland via `tooling/userland/stage.py`
    and build/stage an independent Data seed via `tooling/userland/make-k273-data-seed-linux.sh`.
    The F1 builder emits a bundle and CDHash. The legacy image entry point still

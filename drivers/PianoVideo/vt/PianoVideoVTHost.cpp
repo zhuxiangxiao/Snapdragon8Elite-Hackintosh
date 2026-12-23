@@ -896,7 +896,7 @@ bool descriptor(Client *c,const Header &h,const uint8_t *m,uint32_t n,contract::
     IOLog("PianoVideoVT V9d: HEVC decline pid %d request %llu size %ux%u native-reserve 0 before-PAS-HFI 1 status %d\n",c->pid,h.request,r.width,r.height,kUnsupported);
   return valid;
 }
-void attributes(Session *s,uint32_t codedW,uint32_t codedH) {
+__attribute__((noinline)) void attributes(Session *s,uint32_t codedW,uint32_t codedH) {
   Plist *p=new Plist();if(!p){failure(s,10,kNoMemory);return;}
   uint8_t b[768];
   const int attrs=contract::pixelBufferAttributes(*p,s->config.s.width,s->config.s.height,codedW,codedH,s->config.pixelFormat(),s->config.depth);
@@ -1013,7 +1013,7 @@ void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
   IOLog("PianoVideoVT V11: dcap codec %08x version6 maxLevel %u maxBits %u (pid %d)\n",
         uint32_t(codec),ccaps->maxLevel,ccaps->maxBitDepth,c->pid);
 }
-void properties(Client *c,Session *s,const Header &h,bool value) {
+__attribute__((noinline)) void properties(Client *c,Session *s,const Header &h,bool value) {
   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[512];int root;
   if(value){
     bool hardware=false;

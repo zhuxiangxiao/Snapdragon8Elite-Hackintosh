@@ -1,3 +1,14 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Portable ld64.lld launcher for arm64e Darwin linking on Linux and macOS.
 set -euo pipefail
-exec "${DARWIN_LLD:-ld64.lld-24}" "$@"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=tooling/lib/portable.sh
+. "$REPO_ROOT/tooling/lib/portable.sh"
+
+LLD="$(piano_find_darwin_lld || true)"
+if [ -z "$LLD" ]; then
+  echo "[ERR] darwin-a830-ld: ld64.lld not found. Install lld (Debian/Ubuntu: apt-get install lld; macOS: brew install lld) or set DARWIN_LLD=/path/to/ld64.lld." >&2
+  exit 127
+fi
+exec "$LLD" "$@"

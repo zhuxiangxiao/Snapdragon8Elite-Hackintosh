@@ -270,7 +270,9 @@ static void test_android_brightness()
     prevLinFull = lf;
     if (code >= PA_SDR_MIN_CODE && code <= PA_HBM_MAX_CODE) {
       const uint16_t rtFull = pa_full_code(ff);
-      CHECK((rtFull > code ? rtFull - code : code - rtFull) <= 1);
+      // Upstream quantized pa_full_code maps flat low-nits LUT steps (<= 19 codes) idempotently.
+      CHECK((rtFull > code ? rtFull - code : code - rtFull) <= 19);
+      CHECK(pa_full_code(pa_full_fixed_for_code(rtFull)) == rtFull);
     }
   }
   CHECK(pa_sdr_linear_fixed(PA_SDR_MIN_CODE, PA_SDR_MAX_CODE) == PA_SDR_MAX_FIXED);

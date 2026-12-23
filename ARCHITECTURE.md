@@ -26,7 +26,7 @@ flowchart LR
 
 ### 2.2 Storage & APFS Layout (`v13.18` Union -> `v13.19` Volume Group)
 - **Legacy Pool (`v13.18`)**: `disk3` hosts `Data` (`disk3s1`), `PianoOS` (`disk3s2`, real `MNT_ROOTFS`), and `PianoSystemOS` (`disk3s3`, read-only `MNT_UNION` overlay) plus 10 in-memory kernel firmlinks (`native_owner_firmlinks_prepare()`). Because neither `PianoOS` nor `PianoSystemOS` carries APFS System/Data roles or a Volume Group, `Install.framework` rejects `rootVolumeOnly="true"` `.pkg` installers and `CacheDelete` leaves "macOS / System Data" calculating indefinitely.
-- **`v13.19` Target Layout ([ADR-001](docs/adr/ADR-001-apfs-volume-group.md))**: Preserves `disk3s1` (`Data`) untouched in place (`changeVolumeRole disk3s1 D`), adds a merged single System volume `PianoSystem` (`-role S -groupWith disk3s1`) into `disk3`, and retains `PianoOS`/`PianoSystemOS` unmodified for instant rollback to `v13.18`.
+- **`v13.19` Target Layout ([ADR-001](docs/archive/adr/ADR-001-apfs-volume-group.md))**: Preserves `disk3s1` (`Data`) untouched in place (`changeVolumeRole disk3s1 D`), adds a merged single System volume `PianoSystem` (`-role S -groupWith disk3s1`) into `disk3`, and retains `PianoOS`/`PianoSystemOS` unmodified for instant rollback to `v13.18`.
 
 ### 2.3 Graphics, Display & Resource Locking
 - **Shared Hardware Coordination**: `PianoA830` (Adreno 830 GPU), `PianoVideo` (Iris VPU 3.5), `PianoCamera` (SM8750 CAMSS), and `PianoDpu` coordinate shared Qualcomm SoC power rails (`MXC`/`MMCX`/`BCM MM1` via `PianoMmVotes.h`) and RPMh DRV-2 / secure-call locks inside `PianoA830`/`PianoPower`.
@@ -41,7 +41,7 @@ flowchart LR
 ### 2.5 Security Boundary (`KeyStoreStandIn` + `SepManagerStandIn`)
 - Because SM8750 has no Apple SEP, `SepManagerStandIn` and `KeyStoreStandIn` implement controlled fallbacks alongside `acm_fastsim=1` (`AppleCredentialManager`).
 - For password changes to work (`ODRecordChangePassword`), local `dslocal` accounts must carry `;DisabledTags;SecureToken`.
-- For System Settings LocalAuthentication prompts to validate via OpenDirectory instead of failing in MobileKeyBag (`-536870212`), `coreautha`/`coreauthd`/`SecurityAgent` must not receive an active `AppleKeyStore` connection ([ADR-002](docs/adr/ADR-002-keystore-auth-boundary.md)).
+- For System Settings LocalAuthentication prompts to validate via OpenDirectory instead of failing in MobileKeyBag (`-536870212`), `coreautha`/`coreauthd`/`SecurityAgent` must not receive an active `AppleKeyStore` connection ([ADR-002](docs/archive/adr/ADR-002-keystore-auth-boundary.md)).
 
 ### 2.6 USB Debug & Host Plane
 When running macOS with `piano-usb=2 piano-usb-shell=1 piano-usb-hid=1`:

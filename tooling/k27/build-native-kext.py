@@ -30,8 +30,10 @@ parser.add_argument('--c-recipe', default='bsd/DEVELOPMENT/bsd_init.o.json',
                     help="the kernel C file whose flags the C sources take (osfmk/DEVELOPMENT/startup.o.json for osfmk's private headers)")
 args = parser.parse_args()
 tree = X / 'build/xnu' / args.obj / 'DEVELOPMENT_ARM64_BCM2837'
-recipes = {suffix: json.JSONDecoder().raw_decode((tree / name).read_text())[0]   # C sources build like the kernel's C files
-           for suffix, name in (('.cpp', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), ('.c', args.c_recipe))}
+recipe_files = {'.cpp': 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json', '.c': args.c_recipe}
+needed_suffixes = {'.c' if Path(s).suffix == '.c' else '.cpp' for s in args.sources}
+recipes = {suffix: json.JSONDecoder().raw_decode((tree / recipe_files[suffix]).read_text())[0]   # C sources build like the kernel's C files
+           for suffix in sorted(needed_suffixes)}
 out = args.out or PIANO / 'out/native-kexts' / args.name
 out.mkdir(parents=True, exist_ok=True)
 objects = []

@@ -94,7 +94,8 @@ static void sizeBoundaries()
     for (size_t outBytes : {kMinBytes, kSmallBytes, kLargeBytes, kMaxBytes}) {
       for (uint8_t command : {kCmdRead, kCmdWrite, kCmdKeyByIndex, kCmdKeyInfo}) {
         const bool supported = command == kCmdKeyInfo || command == kCmdRead;
-        const uint8_t result = supported ? kSuccess : kKeyNotFound;
+        const uint8_t result = supported ? kSuccess
+                              : (command == kCmdKeyByIndex ? kKeyIndexRangeError : kKeyNotFound);
         std::vector<uint8_t> in(inBytes, 0xa5), out(outBytes + 1, 0xee);
         putU32(in.data() + kKeyAt, kKeyMSHP);
         putU32(in.data() + kDataSizeAt, UINT32_MAX);
@@ -218,14 +219,23 @@ int main()
     uint8_t byte = 0, size = 1;
     CHECK(iokitReadKey(smc, kKeyMSHP, &byte, &size) == 0 && byte == 1);
   }
-  // 5. Other commands (key by index, unknown) are "not found"; in-place answers (out == in) behave the same.
+  // 5. Unknown commands are "not found"; cmd 8 terminates enumeration with 0xb8 even over a
+  //    stale 'MSHP' key field; in-place answers (out == in) behave the same.
   {
-    for (const uint8_t command : {uint8_t(kCmdKeyByIndex), uint8_t(0), uint8_t(7), uint8_t(0xff)}) {
+    for (const uint8_t command : {uint8_t(0), uint8_t(7), uint8_t(0xff)}) {
       uint8_t buf[kSmallBytes] = {};
       putU32(buf + kKeyAt, kKeyMSHP);
       buf[kCommandAt] = command;
       const Call c = answer(Config(), buf, sizeof buf, buf, sizeof buf);
       CHECK(c.ret == 0 && c.result == kKeyNotFound && !c.mshp && buf[kResultAt] == kKeyNotFound);
+    }
+    for (uint32_t key : {uint32_t(0), kKeyMSHP, kKeyCHLS}) {
+      uint8_t buf[kSmallBytes] = {};
+      putU32(buf + kKeyAt, key);
+      putU32(buf + 0x2c, 0);   // data32 index: never read by the stand-in
+      buf[kCommandAt] = kCmdKeyByIndex;
+      const Call c = answer(Config(), buf, sizeof buf, buf, sizeof buf);
+      CHECK(c.ret == 0 && c.result == kKeyIndexRangeError && !c.mshp && buf[kResultAt] == kKeyIndexRangeError);
     }
     uint8_t buf[kSmallBytes] = {};
     putU32(buf + kKeyAt, kKeyMSHP);

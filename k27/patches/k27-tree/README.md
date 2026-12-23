@@ -11,9 +11,10 @@ tooling/k27/fetch-k27-tree.sh DEST      # clone upstream at the pin, git am patc
 | | |
 | --- | --- |
 | Upstream | `https://github.com/Droid-VM/macOS-DroidVM.git`, commit `abcbc18f4791b9cd4a3b2a52c92ef8382435376d` (2026-11-07, "patches/xnu-12377 0045-0049: third-party arm64 apps ...", on its `main`) |
-| Result | git tree `544f9468b660aabbc73ee24638adabd14c274671` (`unixnu.lock` `[pin."k27"]` `tree`; `fetch-k27-tree.sh` refuses another) |
+| Result | git tree `e78c27ace351cd5d103c9b70e8a7fb9f92e09568` (`unixnu.lock` `[pin."k27"]` `tree`; `fetch-k27-tree.sh` refuses another) |
 | 0001 | build entry points (`build-k27-piano.sh`, `build-metal-plugin-piano.sh`, `scripts/piano-frontend-patch.py`), `k27/kc-build27-piano.py`, `k27/build-native-display-piano.sh`, the KC keep list, overlay edits (DroidVMDisplay, NativeAdrenoMetalPlugin), `overlay-piano/`, droidvm-audio 0004, droidvm-video 0013-0017, `patches/xnu-12377` 0050-0052 |
 | 0002 | the native variant (`K27_VARIANT=native`, `XNU_VM_GUEST=0`), `patches/xnu-12377` 0053-0054 (the same diffs as `patches/k27/0053-0054`) |
+| 0003 | Linux cross-toolchain support in `build-k27-piano.sh` (`UNIXNU_TOOLCHAIN`, `libcc_kext.a`, optional `KDKROOT`, `K27_HEADERS_ONLY`, and bootstrap pass before `ArmDTPlatform`/`ArmCpu`) |
 
 ## Provenance
 

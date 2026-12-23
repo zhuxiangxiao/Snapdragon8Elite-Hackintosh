@@ -260,7 +260,7 @@ the frozen `5ba8df86` encoding lacks `ONCE_LINUX` / `ONCE_FASTBOOT`.
 `docs/handoff/menu-keyboard-v6.2/`.
 
 
-**Auto-adaptation (see `docs/testkit/PERSISTENT-DISK.md` §1):** XNU
+**Auto-adaptation (see `docs/archive/testkit/PERSISTENT-DISK.md` §1):** XNU
 window is fixed per build (`make-piano-adt.py --ram-window`,
 `DARWIN_WINDOW_MAX` 13 GiB / `OLD_MAX` 8 GiB in
 `tooling/adt/check-ram-window.py`); volatile disk is a fixed
@@ -289,7 +289,7 @@ lookup in NativeUfs later.
    kernel build recipe, and package list are unrecorded.
 5. **OS4.0.5 layout unverified (MEDIUM).** Partition numbers/LBAs
    are pinned to OS3.0.303.0; an OS4.0.5 unit may differ (see
-   `docs/testkit/FEASIBILITY.md`).
+   `docs/archive/testkit/FEASIBILITY.md`).
 6. **Menu-keyboard v7/v8 state (LOW).** v7/v8 handoff dirs exist with
    reports/scripts but no final FD hash recorded; v6.2 is the last
    fully verified FD.
@@ -474,7 +474,7 @@ monorepo 公开 main 基线上的交付同步进 `inventory.json` 的 `oss_audit
   `drivers/PianoThermal/thermald/org.piano.thermald.plist`、
   `firmware/patches/darwinboot/0004-DarwinBoot-window-up-to-21-GiB.patch`、
   `firmware/patches/optional/mu-silicium-v6.2/0010-pianoPkg-coverkbd-backlight-v6.2.patch`、
-  `docs/firmware/cover-keyboard-backlight.md`、`tools/tests/test_profile_and_userland.py`。
+  `docs/archive/firmware/cover-keyboard-backlight.md`、`tools/tests/test_profile_and_userland.py`。
 
 内存窗口现为可选 9/13/21 GiB 档（默认仍 13 GiB），`check-ram-window.py` 与
 `build-fd.sh` 的 DarwinBoot 上界检查同步到 0x540000000；`make-piano-adt.py` 在请求超过
@@ -519,9 +519,52 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `oss_audit_source_changes[tooling/k27/build-native-piano-touch.sh]` (`tooling/k27/build-native-piano-touch.sh`): `75a1afb9e2c454b49280874f94ee87c3cb576b0a284a2f49c46b8be6302730bf` -> `b48b482c8634443f61a89b1a063a7ce5965c594dd269d590f93ebdd1d3c3900c` (Class A, `committed`)
 - `oss_audit_source_changes[configs/profiles/piano-120hz-v2.toml]` (`configs/profiles/piano-120hz-v2.toml`): `4bc8490bda465aa132905b61eb26c3492a0fc684b2db16d342a045e9f2719fe0` -> `6337f41a7ff0057c1dcf6939fe6fe2fca0d66b9ea0a5da5481f887d9968c07a5` (Class A, `committed`)
 - `oss_audit_source_changes[configs/profiles/piano-120hz-v2.toml]` (`configs/profiles/piano-120hz-v2.toml`): `6337f41a7ff0057c1dcf6939fe6fe2fca0d66b9ea0a5da5481f887d9968c07a5` -> `740c4ce6fd15c93fd5464fe058f5725272584ecdd8de231edcfc7a994b5caf97` (Class A, `committed`)
+- `oss_audit_source_changes[configs/profiles/piano-120hz-v2.toml]` (`configs/profiles/piano-120hz-v2.toml`): `740c4ce6fd15c93fd5464fe058f5725272584ecdd8de231edcfc7a994b5caf97` -> `9a6d884a6b35f88324ac670f5e49629c35e1c20e413fce10de77c696b4d88864` (Class A, `committed`)
+- `oss_audit_source_changes[tooling/native/piano-policy-agent/piano-policy-agent.sh]` (`tooling/native/piano-policy-agent/piano-policy-agent.sh`): `501bee49bbd56e58570b0aca4a7223e94c0dba21e1be0a90406522d7895ef71b` -> `7ac65e652533450e550c11344890942e78a6ffe0c714c408ef5281e058ae3daf` (Class A, `committed`)
+- `oss_audit_source_changes[configs/userland.toml]` (`configs/userland.toml`): `43cd6f3ff7873f04aeb4f9c0e05e3875bb870fca8b9b06c83d6508af41d32b7a` -> `e642f23710b1b47173b337dbbb1689101f7ab8dacd2a47d20587c88fcf8d9300` (Class A, `committed`)
+- `oss_audit_source_changes[tooling/userland/sync-runtime.sh]` (`tooling/userland/sync-runtime.sh`): `41634a8a0d4058db9159222157faf83cc0c579c183bdbc76d03a3e3f6c361359` -> `6eb1e1a6dbbef1a14f2ccdb0f9d1d05086b297e8f7076bb0a7bce4808c7f1b9c` (Class A, `committed`) — install Bluetooth path1 launcher & LaunchDaemon plist alongside runtime sync
+
+### 2026-12-22 Linux Zero-KDK k27 Bootstrap, Portable Toolchain & CI Artifacts Sync
+- `configs/unixnu.lock`: `3aaf953eb27a76a7c7e5432cab6219f52266ce68bc7720e712acfb8dc8ef7888` -> `14092589576238da471a684da59f16f02bfa78beaed9a173533f956578d07eec` (Class A, `committed`)
+- `docs/BUILD-GUIDE.md`: `b14e6fd190bba587c4093f6607db8265adbb1f235f71437723ac40109007eac6` -> `d38e8622b22da8cbe141ebd2eeb508cf923e2d7f9850f43aca38cfde82eeb5e6` (Class A, `committed`)
+- `metal-v2/bin/darwin-a830-cc`: `5e73a26f4f345d57146757c35ec4d9cc189cea2b299e13e3418ddb9e59dbf9cc` -> `5953a92c35d498de4d66f7331947327ab87e6428e427516829d8da86580d7272` (Class A, `committed`)
+- `metal-v2/bin/darwin-a830-cxx`: `a9f0dbb83fdf42beefaea87c96e83ac16e04c711647fce1a313330fac835b196` -> `1ec777c5c2d406fb457dec141b93d3bd9bb1a6e246283fa5c61e00f11d887897` (Class A, `committed`)
+- `metal-v2/bin/darwin-a830-ld`: `39dfe5f06d56894a69aff09d50f21751ad0b73e8335b466e3c15986a89796196` -> `333cddab1f5a508a7821fb611989abb8980725bf01a15383a9bbecd54584d133` (Class A, `committed`)
+- `metal-v2/build-bundle-f1-a830-debian.sh`: `4c2f03a4e224b1d797bd675b7d1a4bd8fcc68ff9bf2c7d6db94998aab1cbee64` -> `48d6eed930765fd4a6b75db752509956cd4c31c789e7b64344106b94d6944363` (Class A, `committed`)
+- `tooling/ci/k27-kernel.sh`: `5c5c5523855a09745c93769839ac5afef49801f209bcaa04fa966cf9fd40309f` -> `94dee3ec9a90123e909d6a704ad809becc3d2540566e5df3443dc7806e3d7084` (Class A, `committed`)
+- `tooling/firmware/build-fd.sh`: `70fffd0ee9a02e7ce6db4f44868af47c3bb181d9db2f7821b6d6cd4a17014690` -> `362638a0633d885bf6fad1732aacc76134bf53ae917ac2776d675ea090c360ba` (Class A, `committed`)
+- `tooling/k27/build-native-gop-display.sh`: `0465d552120a530b4b76128f142abf8d197b2892aae47c6534ca8e3a62e95019` -> `4c0b64322cd8ed6dcfa63257d81ccc48cacf7db0f121df13ded02b6f048071b8` (Class A, `committed`)
+- `tooling/k27/build-native-image.sh`: `de53387b5e1fe4f53aa6806403de7135c174ca670b80a9ca4d10506846401156` -> `b2ede3ca09edd85c072c847719d3e123cb3e310eacd74283018d97fa98253c7f` (Class A, `committed`)
+- `tooling/k27/build-native-piano-a830.sh`: `f7a6ac3f07a5019e43ee0b44137c3b4deaedd472eb8dfab390c5bf016e1e43f9` -> `b3806278248ed374fdb681234645c87a00fa188a7cec75185209c2412ab041fe` (Class A, `committed`)
+- `tooling/k27/build-native-piano-keyboard.sh`: `4f6cc9a35921e89c34f932dace76095eb354b1767463593394dca8410d39f460` -> `0ed6424985a8bbbe6dbfeb6c7d95531039b880ca5db744151293b9f08b7dfad0` (Class A, `committed`)
+- `tooling/k27/build-native-piano-touch.sh`: `b48b482c8634443f61a89b1a063a7ce5965c594dd269d590f93ebdd1d3c3900c` -> `187f67385271f0c251dd4a6ffdc8a807785f7978aac401e4b967f21ecba70cec` (Class A, `committed`)
+- `tooling/kc/build-kc-k27.sh`: `5cbcb8b574674c9e4a5ed33260382e59fbc373601c7a0fe122e8603ba8c14874` -> `e3b80931da8c15ae2212e30882a95e76e053d47d93f2239c1f29f099b56a916a` (Class A, `committed`)
+- `tooling/userland/make-k273-data-seed-linux.sh`: `bb7e824ff1235372680d5fd7839a8c5ebf8e9cb4e8d4a95801fae7f4ac5c7585` -> `506e02529492dd13296dcf08fed2503f0f2afdd7615246f87e11aaf8f8f33893` (Class A, `committed`)
+- `k27/patches/k27-tree/0003-build-k27-piano-linux-toolchain-and-optional-kdk.patch`: `null` -> `9a9cbac2cf9ca3d5fc4be730c80de48311380c793a5e7c220c19d70ffefbe591` (Class A, `committed`)
+- `tooling/lib/portable.sh`: `null` -> `0c927f14e52c545608b241a9d95e66b7e38b990d20a2c38bdc43575f1f44f1d8` (Class A, `committed`)
+- `tooling/linux/bootstrap-k27-linux.sh`: `null` -> `0dd8a82e1b6a0808a037a24ed1642fdf9666445ac5ff7994a7a0b7925d9b6dc4` (Class A, `committed`)
+- `container/Containerfile`: `null` -> `1fcc03fc94c46c48dedf4fb47a3eda8cd4c76ee1ebca29afde395a14f202d80c` (Class A, `committed`)
+- `.github/workflows/build-container.yml`: `null` -> `2ba237de218a06066c1b6f1fb1290488fb5195ccc5606fb6b193bf9924bbdbc4` (Class A, `committed`)
+- `.github/workflows/build-artifacts.yml`: `null` -> `a4ede25ee0008d6bb18e5db686987c7ad1f682cd706181b07bacd0728105e1f6` (Class A, `committed`)
+- `tools/tests/test_linux_bootstrap_and_ci.py`: `null` -> `83c3d701a73b0bb5acb296e8e3cd70650d89d9768d57f06ac225dc3568f155b6` (Class A, `committed`)
+| `tooling/k27/build-native-kext.py` | `3ed3231a067d` | `39b66c3e224e` | `feat/linux-build-and-ci` | A | committed |
+
+- `.github/workflows/build-artifacts.yml`: `a4ede25ee0008d6bb18e5db686987c7ad1f682cd706181b07bacd0728105e1f6` -> `ce23dc40d4079fc8e0a354d42e16a9404f43bec91d0c749d6c232fa9cc9974c8` (Class A, `committed`) — prebuilt/bottle/cached Metal V2 macOS deps with arm64e lld smoke check
+- `tools/tests/test_linux_bootstrap_and_ci.py`: `83c3d701a73b0bb5acb296e8e3cd70650d89d9768d57f06ac225dc3568f155b6` -> `cac7c4c301d34bb5992a39084eed74e80f4c4be5747ea3f94db81c54cfd8cd4c` (Class A, `committed`) — prebuilt/bottle/cached Metal V2 macOS deps with arm64e lld smoke check
+
+
+### 2026-12-23 Linux Build & Install Guide + Build-Time 3-Code CLI Sync
+- `tools/gen-identity.py`: `34972c5ac14c3788d975700a2589e3c1854028aca755e4123635f266b46af63f` -> `2b14a158c8c9134bc95d1a029a8b4b897e117c348aea1b481d868e0e845b29d4` (Class A, `committed`)
+- `tools/tests/test_identity_and_en0.py`: `d85adb721ae35db39fe41ac4326eae8eac9cd35758bafed52747e56912b9b90a` -> `a8c102a44b8ea834a64c158ade076e7e53f8d76fd192fc9e052e13ee8c6e65b3` (Class A, `committed`)
+- `docs/zh-CN/build-and-install.md`: `None` -> `7efb0e1d4b217550826c546036144173b70812e60b238844aaa51d62b2ecdff3` (Class A, `committed`)
+- `docs/BUILD-GUIDE.md`: `d38e8622b22da8cbe141ebd2eeb508cf923e2d7f9850f43aca38cfde82eeb5e6` -> `e8537e825f72e85dc7ed6cae22e0b16fe61a90716764d349ef517a5e303dcd80` (Class A, `committed`)
+- `README.md`: `9f2c4dc3a33a46674b096054d2d27c8635596da1cd48b86fe754d4bb9f2440b5` -> `35c15b6d5da744b2051059ff19cf319bd61380ac74de7b12628a0e469cfcaa69` (Class A, `committed`)
 
 ### 2026-12-22 Upstream `origin/main` Merge & Local Fixes Sync
 - Synced upstream `origin/main` (`3d46ba3ef7682ce54af23dc227769247db3e5e20`) including XNU `k273` patches `0011..0017` and `k273-kc/0001` Sandbox GOT rebind, GPU 512 GiB VA / compositor pacing, Metal V2 AIR async compilation, 120 Hz profile updates, and Gate 6A `serial-number`/`unique-device-id` checks.
 - Renumbered local XNU `k273` patches from `0011..0015` to `0018..0022` in `k27/patches/k273/` and `k27/patches/k273/README.md` (`0018-k273-launch-constraint-data-getters.patch` .. `0022-k273-nojop-clear-pac-b-keys.patch`).
 - Preserved all local branch additions and fixes (`NativeUfs` RPMB `0xC4` & `nativeufs.cpp.current`, `PersistExt4Ro`, `PianoKeyboard` QTEE `devauth` Online V2 / Offline MiAuth + MT2 smoothing, `KeyStoreStandIn` ClassC read-only / SoftAKS ML-KEM, `SoftwareAES` UID1 derivation, `PianoPower` 5V PD `contract_recheck` & `AppleSmartBatteryBank`, `PianoBluetooth` `ErhaiBtHciShim` / `QcaCodec`, `PianoTouch` 3s palm-lock recovery, `NativeAdrenoPublish` closing guards, `PianoVideo` H.264/HEVC `geom.configure()`).
 - Updated `inventory.json` (`items[nativeufs.cpp.current]`, `items[kc.descriptors]`, and all 70 changed/added paths relative to `origin/main` in `oss_audit_source_changes`) and verified `repro-check.py --public` and `check-oss-parity.py`.
+
+### 2026-12-23 Upstream `v0.7.0+` (`a497e76`) Merge & Repro Inventory Sync
+- Merged `upstream/main` (`a497e760fb4b089efee2fcfb973ec39d3b7802c7`, v0.7.0 + PR #6) adopting upstream `drivers/PianoAuto/AndroidBrightness.h` (`7fc244b`) and `drivers/PianoAudio/BitI2c.h` (`fc3c62d`), combining `audio_host.cpp` (`testBitI2c` + `testFs19xxSoftResetFrame`), and syncing `inventory.json` (`items` + `oss_audit_source_changes`) to match all merged tracked sources.

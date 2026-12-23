@@ -23,6 +23,8 @@
 # No password, no ssh: copying the KC anywhere is the caller's business.
 set -euo pipefail
 PIANO_REPO=$(cd "$(dirname "$0")/../.." && pwd)   # before any cd
+# shellcheck source=tooling/lib/portable.sh
+. "$PIANO_REPO/tooling/lib/portable.sh"
 [ "$#" -ge 2 ] || { echo "usage: $0 KERNEL OUTPUT.bin [DESCRIPTOR.json ...]" >&2; exit 2; }
 KERNEL=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 OUT=$(mkdir -p "$(dirname "$2")" && cd "$(dirname "$2")" && pwd)/$(basename "$2")
@@ -101,4 +103,4 @@ if [ "${KC_COMPACT_LINKEDIT:-0}" = 1 ]; then
   fi
 fi
 "$NM" -n "$KERNEL" > "${OUT%.bin}.nm"
-shasum -a 256 "$KERNEL" "$OUT" | tee "${OUT%.bin}.sha256"
+piano_sha256_lines "$KERNEL" "$OUT" | tee "${OUT%.bin}.sha256"

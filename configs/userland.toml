@@ -549,3 +549,20 @@ source = "tooling/native/piano-charge-config/com.unixnu.piano-charge-config.plis
 build = "copy"
 dest = "/Library/LaunchDaemons/com.unixnu.piano-charge-config.plist"
 mode = "0644"
+
+[[unit]]
+name = "piano-status"
+about = "Menu bar telemetry and power panel for Piano (SM8750): GPU/DPU/battery/thermal readouts, LPM switch; build via tooling/native/piano-status/build-piano-status.sh (Debian cross toolchain)"
+default_on = true
+
+[[unit.file]]
+source = "tooling/native/piano-status/build-piano-status.sh"
+build = "copy"
+dest = "/usr/local/libexec/piano-status-build.sh"
+mode = "0755"
+
+[[unit.file]]
+source = "tooling/native/piano-status/com.unixnu.piano-status.plist"
+build = "copy"
+dest = "/Library/LaunchAgents/com.unixnu.piano-status.plist"
+mode = "0644"

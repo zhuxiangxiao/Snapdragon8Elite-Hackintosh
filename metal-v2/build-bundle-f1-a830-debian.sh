@@ -5,6 +5,9 @@
 set -euo pipefail
 
 STAGE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$STAGE_ROOT/.." && pwd)"
+# shellcheck source=tooling/lib/portable.sh
+. "$REPO_ROOT/tooling/lib/portable.sh"
 SRC="$STAGE_ROOT/unixnu-nativemetal"
 STAGE4="$STAGE_ROOT/stage4-tools"
 F1TOOLS="$STAGE_ROOT/f1-tools"
@@ -22,18 +25,19 @@ BUNDLE_ID="${BUNDLE_ID:-org.unixnu.NativeAdrenoMetalV2}"
 
 CC="${CC:-$STAGE_ROOT/bin/darwin-a830-cc}"
 CXX="${CXX:-$STAGE_ROOT/bin/darwin-a830-cxx}"
-SIGN="${SIGN:-$(cd "$STAGE_ROOT/.." && pwd)/tooling/k27/sign_macho_4k.py}"
-SDK="${SDK:-${MACOS_SDK:-/opt/unixnu-linux/sdks/MacOSX26.1.sdk}}"
+SIGN="${SIGN:-$REPO_ROOT/tooling/k27/sign_macho_4k.py}"
+SDK="${SDK:-$(piano_find_macos_sdk || true)}"
+SDK="${SDK:-${MACOS_SDK:-${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}/sdks/MacOSX26.1.sdk}}"
 export MACOS_SDK="$SDK"
 export DARWIN_LD_WRAPPER="$STAGE_ROOT/bin/darwin-a830-ld"
 
 JOBS="${JOBS:-2}"
 if ! [[ "$JOBS" =~ ^[0-9]+$ ]] || [ "$JOBS" -lt 1 ]; then
-  echo "[ERR] Invalid JOBS='$JOBS' (expected positive integer <= 2)" >&2
+  echo "[ERR] Invalid JOBS='$JOBS' (expected positive integer)" >&2
   exit 2
 fi
-if [ "$JOBS" -gt 2 ]; then
-  echo "[WARN] Clamping JOBS=$JOBS to 2 (Debian host concurrency rule)" >&2
+if [ "${ALLOW_HIGH_JOBS:-0}" != "1" ] && [ "$JOBS" -gt 2 ]; then
+  echo "[WARN] Clamping JOBS=$JOBS to 2 (Debian host concurrency rule; set ALLOW_HIGH_JOBS=1 to override)" >&2
   JOBS=2
 fi
 
@@ -47,7 +51,11 @@ find_llvm_tool() {
     fi
   fi
   local cand=""
-  for suffix in "" "-24" "-22" "-21" "-20" "-19" "-18"; do
+  if [ -n "${LLVM_BIN:-}" ] && [ -x "$LLVM_BIN/$base" ]; then
+    printf '%s\n' "$LLVM_BIN/$base"
+    return 0
+  fi
+  for suffix in "" "-24" "-23" "-22" "-21" "-20" "-19" "-18"; do
     cand="${base}${suffix}"
     if command -v "$cand" >/dev/null 2>&1; then
       command -v "$cand"
@@ -58,6 +66,14 @@ find_llvm_tool() {
       return 0
     fi
   done
+  if [ "$(uname -s)" = Darwin ]; then
+    for cand in "/opt/homebrew/opt/llvm/bin/$base" "/usr/local/opt/llvm/bin/$base"; do
+      if [ -x "$cand" ]; then
+        printf '%s\n' "$cand"
+        return 0
+      fi
+    done
+  fi
   return 1
 }
 
@@ -185,8 +201,21 @@ MESA_TARGETS=(
 if [ "${SKIP_MESA:-0}" != "1" ]; then
   MESA_PIN=85fda3b36405bcaea8bffc64aa4f2651dc90770d
   MESA_PATCH="$STAGE_ROOT/patches/mesa/0001-mesa-85fda3b-darwin-a830-gen8.patch"
+  if [ ! -f "$MESA_SRC/src/meson.build" ] && [ "${AUTO_FETCH_MESA:-0}" = "1" ]; then
+    echo "==> [0/7] Auto-fetching pinned Mesa $MESA_PIN into $MESA_SRC..."
+    local_mesa_tmp="${MESA_SRC}.tmp.$$"
+    rm -rf "$local_mesa_tmp"
+    mkdir -p "$local_mesa_tmp"
+    git init -q "$local_mesa_tmp"
+    git -C "$local_mesa_tmp" remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+    git -C "$local_mesa_tmp" fetch -q --depth 1 origin "$MESA_PIN" || git -C "$local_mesa_tmp" fetch -q origin
+    git -C "$local_mesa_tmp" checkout -q --detach "$MESA_PIN"
+    git -C "$local_mesa_tmp" apply "$MESA_PATCH"
+    rm -rf "$MESA_SRC"
+    mv "$local_mesa_tmp" "$MESA_SRC"
+  fi
   if [ ! -f "$MESA_SRC/src/meson.build" ]; then
-    echo "[ERR] Missing patched Mesa source tree at MESA_SRC=$MESA_SRC (see metal-v2/MESA-PIN.md)." >&2
+    echo "[ERR] Missing patched Mesa source tree at MESA_SRC=$MESA_SRC (see metal-v2/MESA-PIN.md, or set AUTO_FETCH_MESA=1)." >&2
     exit 2
   fi
   if [ "$(git -C "$MESA_SRC" rev-parse HEAD 2>/dev/null || true)" != "$MESA_PIN" ] ||
@@ -209,10 +238,11 @@ PYEOF
   if [ "${MESA_CLEAN:-0}" = "1" ] && [ -d "$MESA_BLD" ]; then
     rm -rf "$MESA_BLD"
   fi
+  RESOLVED_LLD="$(piano_find_darwin_lld || printf '%s' "${DARWIN_LLD:-auto}")"
   MESA_INPUT_ID=$( {
-    printf '%s\n' "$MESA_PIN" "$SDK" "$CC" "$CXX" "${DARWIN_LLD:-ld64.lld-24}"
-    sha256sum "$MESA_PATCH" "$MESA_CROSS_ACTIVE" "${BASH_SOURCE[0]}"
-  } | sha256sum | cut -d ' ' -f 1)
+    printf '%s\n' "$MESA_PIN" "$SDK" "$CC" "$CXX" "$RESOLVED_LLD"
+    piano_sha256_lines "$MESA_PATCH" "$MESA_CROSS_ACTIVE" "${BASH_SOURCE[0]}"
+  } | piano_sha256_stdin)
   if [ -f "$MESA_BLD/build.ninja" ] &&
      [ "$(cat "$MESA_BLD/.f1-inputs" 2>/dev/null || true)" != "$MESA_INPUT_ID" ]; then
     echo "[ERR] Mesa inputs changed. Select a new MESA_BLD or set MESA_CLEAN=1." >&2
@@ -590,7 +620,7 @@ printf '%s\n' "$BUNDLE_CDHASH" > "$BUILD_OUT/NativeAdrenoMetalV2.cdhash"
 python3 "$F1TOOLS/check_bundle_macho.py" "$EXE"
 
 TARBALL="$BUILD_OUT/f1-stageA-nmv2.tar.gz"
-tar -C "$BUILD_OUT" -czf "$TARBALL" NativeAdrenoMetalV2.bundle
+COPYFILE_DISABLE=1 tar -C "$BUILD_OUT" -czf "$TARBALL" NativeAdrenoMetalV2.bundle
 if tar -tzf "$TARBALL" | grep -Ev '^NativeAdrenoMetalV2\.bundle(/|$)' >/dev/null; then
   echo "[ERR] Unexpected extra entries in $TARBALL" >&2
   exit 4
@@ -598,7 +628,7 @@ fi
 
 {
   echo "BUNDLE_CDHASH=$BUNDLE_CDHASH"
-  sha256sum "$EXE" "$BUNDLE/Contents/Info.plist" "$TARBALL"
+  piano_sha256_lines "$EXE" "$BUNDLE/Contents/Info.plist" "$TARBALL"
 } > "$BUILD_OUT/f1-stageA-nmv2.manifest.txt"
 
 echo "[PASS] Option F1 Stage A Debian bundle built & 4 KiB signed:"

@@ -72,6 +72,7 @@ struct IdleClock {
 };
 
 struct Report {
+  __attribute__((noinline)) void reset() { *this = Report{}; }   // isolate the reset temporary in a leaf frame
   int level = 0, error = kOk, failedStep = 0;
   unsigned cycles = 0, cyclesOk = 0, resumesOk = 0, collapses = 0;
   uint64_t onUsMax = 0, offUsMax = 0, handshakeUs = 0;
@@ -230,7 +231,7 @@ class Bringup {
   int run(const Options &o)
   {
     opt = o;
-    rep = Report{};
+    rep.reset();
     rep.level = int(o.level);
     if (o.level < 2 || o.level > 6) return kErrArgument;   // inert below piano-video=2: nothing is read or written
     power.stopAt = o.stop;

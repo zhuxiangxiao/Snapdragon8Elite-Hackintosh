@@ -31,6 +31,7 @@
 #include "AudioSurvey.h"
 #include "AudioVa.h"
 #include "BitI2c.h"
+#include "Fs19xx.h"
 #include "SmmuStream.h"
 
 extern "C" {
@@ -175,18 +176,35 @@ int busTransfer(void *, uint8_t address, const uint8_t *out, uint32_t outLen, ui
 {
   if (!gBus.usable) return -1;
   if (!gBus.muxed) muxBus();
-  const I2c r = inLen ? gBus.i2c.writeRead(address, out, outLen, in, inLen) : gBus.i2c.write(address, out, outLen);
-  ++gBus.transfers;
-  if (r == I2c::ok) {
-    if (!gBus.acked) {
-      gBus.acked = true;
-      piano_audio_log("bus: first acknowledge (%#x): SDA gpio%u, SCL gpio%u, software I2C at about %u kHz", address, kPins[gBus.sda].gpio,
-                      kPins[gBus.scl].gpio, 500 / (gArgs.i2cHalfUs + 1));
+  // Software bit-bang I2C on gpio64/65 runs with preemption enabled; under CPU/GPU load a single
+  // preemption mid-byte can cause a transient NACK or clock-stretch glitch on a healthy amplifier.
+  // Post-probe (gBus.acked), retry transient failures (skipping the intentionally-unacked FS19xx
+  // soft-reset write to PWRCTRL 0x10 bit 1) so one bus glitch during live status polling never
+  // permanently disables speakers for the boot.
+  const bool softResetWrite = isFs19xxSoftResetWrite(out, outLen, inLen);
+  const unsigned maxAttempts = (gBus.acked && !softResetWrite) ? (inLen ? 5u : 3u) : 1u;
+  I2c r = I2c::busBusy;
+  for (unsigned attempt = 0; attempt < maxAttempts; ++attempt) {
+    if (attempt > 0) {
+      gBus.i2c.recover();
+      if (attempt >= 3)
+        IOSleep(1);
+      else
+        delayUs(nullptr, 150u * attempt);
     }
-    return 0;
+    r = inLen ? gBus.i2c.writeRead(address, out, outLen, in, inLen) : gBus.i2c.write(address, out, outLen);
+    ++gBus.transfers;
+    if (r == I2c::ok) {
+      if (!gBus.acked) {
+        gBus.acked = true;
+        piano_audio_log("bus: first acknowledge (%#x): SDA gpio%u, SCL gpio%u, software I2C at about %u kHz", address, kPins[gBus.sda].gpio,
+                        kPins[gBus.scl].gpio, 500 / (gArgs.i2cHalfUs + 1));
+      }
+      return 0;
+    }
   }
   if (++gBus.errors <= 8 && gBus.acked)   // before the first acknowledge every probe poll fails: not logged one by one
-    piano_audio_log("bus: %#x %s %u bytes: %s", address, inLen ? "read" : "write", inLen ? inLen : outLen, i2cName(r));
+    piano_audio_log("bus: %#x %s %u bytes: %s (after %u tries)", address, inLen ? "read" : "write", inLen ? inLen : outLen, i2cName(r), maxAttempts);
   return -1;
 }
 

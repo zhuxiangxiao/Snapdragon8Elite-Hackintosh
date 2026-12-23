@@ -10,6 +10,8 @@
 # collection's. The header is cached in out/k27/iomfb-abi/, keyed by the KC's SHA-256.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck source=tooling/lib/portable.sh
+. "$D/tooling/lib/portable.sh"
 . "$D/tooling/k27/k27-tree.sh"; K=$PIANO_K27_TREE
 KC_BASE=${KC_BASE:-$K/out/kc/kc27.bin}
 export PATH="${LLVM_BIN:-$([ -d /opt/homebrew/opt/llvm/bin ] && echo /opt/homebrew/opt/llvm/bin || echo /usr/bin)}:$PATH"
@@ -24,9 +26,10 @@ assert "resolveInitialM3Mode(" in src, "Expected resolveInitialM3Mode( M3 fallba
 print("NativeGopDisplay static check: zero copyMatchingService( calls, platform->getProvider() present, resolveInitialM3Mode( present")
 PY
 mkdir -p "$O/host-tests"
-"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/gop_host.cpp" -o "$O/host-tests/gop_host"
+HOST_CXX=${CXX:-$(command -v clang++ >/dev/null 2>&1 && echo clang++ || echo c++)}
+"$HOST_CXX" -std=c++20 -Wall -Wextra -Werror -I "$P" "$P/tests/gop_host.cpp" -o "$O/host-tests/gop_host"
 "$O/host-tests/gop_host" || { echo "Error: NativeGopDisplay host tests failed" >&2; exit 1; }
-CACHE=$D/out/k27/iomfb-abi/$(shasum -a 256 "$KC_BASE" | cut -c1-16)
+CACHE=$D/out/k27/iomfb-abi/$(piano_sha256_file "$KC_BASE" | cut -c1-16)
 # The family layout the driver's offsets are for (NativeGopDisplay.cpp NATIVE_GOP_IOMFB_ABI): 1, the 27.0.1 vma2 collection's;
 # 2, the 27.3 mac17j collection's (IOMobileFramebufferLegacy 9120 bytes, IOMFBSwapIORequest 4056; tooling/k273/diff-field-offsets.py).
 # A collection without AppleParavirtDisplay (a Mac's: no IOMobileFramebufferLegacy subclass names the pure virtual slots) takes the

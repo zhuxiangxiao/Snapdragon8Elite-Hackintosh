@@ -4,14 +4,16 @@
 //     DSP's registers or anywhere else; the SMMU scan reads only the global page;
 //   - the facts tables: slots 0..3 in order, every amplifier's pins of the right role, the TDM bit clock;
 //   - the decoders: the TLMM decode, the reset line classes, the bus and TDM mux words, the verdicts;
-//   - the SMMU stream scan with masks, the overflow count and a bad geometry.
+//   - the SMMU stream scan with masks, the overflow count and a bad geometry;
+//   - the FS19xx soft-reset frame skip (Fs19xx.h) against the exact write frame fs19xx_write builds.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. audio_host.cpp -o /tmp/audio_host && /tmp/audio_host
 #include "AudioSurvey.h"
 #include "AudioPins.h"
 #include "AudioAmps.h"
 #include "AudioLog.h"
-#include "BitI2c.h"
 #include "SmmuStream.h"
+#include "BitI2c.h"
+#include "Fs19xx.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -492,6 +494,30 @@ static void testBitI2c()
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------- the FS19xx soft-reset frame skip
+// busTransfer skips retrying the intentionally-unacked soft-reset write: register PWRCTRL (0x10),
+// I2CR bit 1 (0x0002) in the low value byte, the exact frame fs19xx_write builds as {reg, value >> 8,
+// value}. A wrong register or bit retries a NACK-by-design write with bus recovery between attempts.
+static void testFs19xxSoftResetFrame()
+{
+  const uint8_t softReset[3] = {static_cast<uint8_t>(FS19XX_REG_PWRCTRL),
+                                static_cast<uint8_t>(FS19XX_PWRCTRL_I2CR >> 8),
+                                static_cast<uint8_t>(FS19XX_PWRCTRL_I2CR)};
+  CHECK(isFs19xxSoftResetWrite(softReset, 3, 0));
+  CHECK(!isFs19xxSoftResetWrite(softReset, 3, 1));
+  CHECK(!isFs19xxSoftResetWrite(nullptr, 3, 0));
+  const uint8_t wrongReg[3] = {0x09, 0x00, 0x02};   // the hardcoded-0x09 typo register: never skipped
+  CHECK(!isFs19xxSoftResetWrite(wrongReg, 3, 0));
+  const uint8_t pwrCtrlOff[3] = {static_cast<uint8_t>(FS19XX_REG_PWRCTRL), 0x00, 0x00};
+  CHECK(!isFs19xxSoftResetWrite(pwrCtrlOff, 3, 0));
+  const uint8_t pwdn[3] = {static_cast<uint8_t>(FS19XX_REG_PWRCTRL),
+                           static_cast<uint8_t>(FS19XX_PWRCTRL_PWDN >> 8),
+                           static_cast<uint8_t>(FS19XX_PWRCTRL_PWDN)};
+  CHECK(!isFs19xxSoftResetWrite(pwdn, 3, 0));
+  const uint8_t otherRegBit1[3] = {static_cast<uint8_t>(FS19XX_REG_DEVID), 0x00, 0x02};
+  CHECK(!isFs19xxSoftResetWrite(otherRegBit1, 3, 0));
+}
+
 int main()
 {
   testSpeakerProbeOptIn();
@@ -503,6 +529,7 @@ int main()
   testSmmu();
   testPins();
   testSmmuBypass();
+  testFs19xxSoftResetFrame();
   if (failures) {
     std::printf("audio_host: %d failures\n", failures);
     return 1;

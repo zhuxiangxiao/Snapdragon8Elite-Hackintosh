@@ -12,7 +12,7 @@ Before planning or modifying anything in a new conversation:
 2. **Load BOTH workspace skills**:
    - [`.agents/skills/piano-linux-build/SKILL.md`](.agents/skills/piano-linux-build/SKILL.md) (device rules, Debian env vars, build pitfalls, COM5/COM6 tablet rules)
    - [`.agents/skills/sheng-linux-build/SKILL.md`](.agents/skills/sheng-linux-build/SKILL.md) (Linux cross-toolchain, 4K Mach-O signing, zero-Xcode packaging standards)
-3. **Inspect relevant ADRs in [`docs/adr/`](docs/adr/)** before touching storage/APFS, `KeyStoreStandIn`, video codec limits, or camera signing.
+3. **Inspect relevant ADRs in [`docs/archive/adr/`](docs/archive/adr/)** before touching storage/APFS, `KeyStoreStandIn`, video codec limits, or camera signing.
 4. **Retrieve deeper history only on demand via [`docs/handoff/MEMORY-INDEX.md`](docs/handoff/MEMORY-INDEX.md)** (links archived subagent transcripts and raw `v13.18` serial logs without polluting your active context window).
 
 ---

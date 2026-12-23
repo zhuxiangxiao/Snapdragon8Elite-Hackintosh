@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Snapdragon8Elite-Hackintosh <noreply@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:00:00 +0800
+Subject: [PATCH] build-k27-piano.sh: support Linux cross-toolchain, optional
+ KDK, and bootstrap passes
+
+---
+ build-k27-piano.sh | 137 +++++++++++++++++++++++++++++++--------------
+ 1 file changed, 96 insertions(+), 41 deletions(-)
+
+diff --git a/build-k27-piano.sh b/build-k27-piano.sh
+index d5d5691..2b2933c 100755
+--- a/build-k27-piano.sh
++++ b/build-k27-piano.sh
+@@ -1,75 +1,130 @@
+ #!/bin/bash
+-# k27 macOS 内核（xnu-12377 + patches/xnu-12377 0001-0049）的本机重建构建脚本。
+-# 作者的 out/x12377/build-kernel.sh 未公开；这里按 k27/build-kernel27.sh 传给它的参数、UniXNU 的 XNU make 调用重写。
+-# 底座：Droid-VM/UniXNU wip/droidvm 的 ipados27 板 bootstrap 出来的 xnu-12377 arm64e 环境（fakeroot、firehose、ArmDTPlatform/ArmCpu）。
+-#   build-k27-piano.sh [make target...]      环境：JOBS（默认 10）SEGADDRS=0（不用 KC 段地址，先链一个普通内核量尺寸）
+-#   K27_VARIANT=vm (default) | native: the one build switch of patch 0053. vm = -DXNU_VM_GUEST=1, today's VM kernel, objects in
+-#   k27-obj. native = -DXNU_VM_GUEST=0 (PSCI fallback SMC when the ADT has no /psci; the ADT's /psci method decides at run time in
+-#   both), objects in k27-native-obj, an APFS clone (cp -c) of k27-obj on first use so the native build is incremental too. XNU's
+-#   make does not track -D flags: the objects of the sources that test the flag's value are removed whenever the variant's
+-#   objects were last built with the other value.
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# Build the k27 macOS kernel (xnu-12377 + patches/xnu-12377 + patches/k27) on Linux or macOS.
++# Environment:
++#   K27_VARIANT       vm (default) | native (-DXNU_VM_GUEST=0)
++#   JOBS              parallel make jobs (default: nproc on Linux, 10 on macOS)
++#   SEGADDRS          1 (default: use k27/segaddrs.sh) | 0
++#   UNIXNU_TOOLCHAIN  Linux cross-toolchain prefix (default: /opt/unixnu-linux)
++#   K27_HEADERS_ONLY  1: run installhdrs into fakeroot and exit (Linux bootstrap)
+ set -euo pipefail
+-export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+-# k27 的 iokit/DriverKit/Makefile 用了 GNU 风格的 sed -i（作者在 Linux 上构建）
+-export PATH=/opt/homebrew/opt/gnu-sed/libexec/gnubin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH
+ M=$(cd "$(dirname "$0")" && pwd)
+ B=$(dirname "$M")
+ UP=$B/UniXNU-up/out/droidvm/ipados-27.0.1-24A446/droidvm_ipados27/tree
+ T=$M/out/k27/xnu
+ X=$M/out/x12377
+ O=$X/build/xnu
++FR=$X/fakeroot
++
++HOST_MAKE_ARGS=()
++CP_CLONE=(-c -R)
++KDKROOT=${KDKROOT:-$M/out/k27/kdk-notb}
++KDK_ARG=()
++[ -d "$KDKROOT" ] && KDK_ARG=("KDKROOT=$KDKROOT")
++
++if [ "$(uname -s)" = Linux ]; then
++  TOOLCHAIN=${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}
++  export LC_ALL=C ZERO_AR_DATE=1
++  export CLT_PREFIX=$TOOLCHAIN/CommandLineTools/usr
++  export XCTOOLCHAIN_PREFIX=$TOOLCHAIN/XcodeDefault.xctoolchain/usr
++  export PATH="$CLT_PREFIX/bin:$XCTOOLCHAIN_PREFIX/bin:$TOOLCHAIN/bin:/usr/bin:$PATH"
++  export XNU_TOOLCHAIN_BIN="$CLT_PREFIX/bin $XCTOOLCHAIN_PREFIX/bin $TOOLCHAIN/llvm/bin $TOOLCHAIN/bin"
++  export CROSS_CLANG=${CROSS_CLANG:-$TOOLCHAIN/llvm/bin/clang}
++  export DARWIN_TRIPLE=${DARWIN_TRIPLE:-arm64e-apple-ios26.0}
++  export CROSS_EXTRA_FLAGS="${CROSS_EXTRA_FLAGS:--fptrauth-function-pointer-type-discrimination -mllvm -disable-atexit-based-global-dtor-lowering -D__ARM_ARCH_8_2__=1 -D__ARM_ARCH_8_3__=1 -D__ARM_ARCH_8_4__=1 -D__ARM_ARCH_8_5__=1}"
++  export XNU_CLANG_DROP_FLAGS="${XNU_CLANG_DROP_FLAGS:--mno-implicit-sme -Wl,-rename_segment,__LASTDATA_CONST,__LAST -rename_segment}"
++  export PLATFORM=iPhoneOS
++  export HOST_CC="$CLT_PREFIX/bin/xnu-host-cc"
++  export MIGCOM="$CLT_PREFIX/libexec/migcom"
++  export UNIXNU_SDKROOT="$FR"
++  export UNIXNU_SDK_VERSION="26.0"
++  export UNIXNU_PLATFORM_PATH="$FR/Platforms/iPhoneOS.platform"
++  export CCC_OVERRIDE_OPTIONS='# +-Wno-missing-designated-field-initializers +-Wno-unused-but-set-global'
++  CP_CLONE=(-a)
++  HOST_MAKE_ARGS=(
++    TIGHTBEAMC=tightbeamc-not-supported
++    BUILD_DSYM=0
++    "MEMORY_SIZE=$(( $(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE) ))"
++    "SYSCTL_HW_PHYSICALCPU=$(nproc)"
++    "SYSCTL_HW_LOGICALCPU=$(nproc)"
++  )
++  if [ -f "$FR/usr/local/lib/kernel/libcc_kext.a" ]; then
++    HOST_MAKE_ARGS+=("LD_KERNEL_LIBS=$FR/usr/local/lib/kernel/libcc_kext.a")
++  fi
++  DEFAULT_JOBS=$(nproc 2>/dev/null || echo 4)
++else
++  export DEVELOPER_DIR=${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}
++  export PATH=/opt/homebrew/opt/gnu-sed/libexec/gnubin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/bin:$PATH
++  export CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers'
++  DEFAULT_JOBS=10
++fi
++
+ VARIANT=${K27_VARIANT:-vm}
+ case $VARIANT in
+   vm) VM_GUEST=1; OBJ=$O/k27-obj ;;
+   native) VM_GUEST=0; OBJ=$O/k27-native-obj
+-    [ -d $OBJ ] || { [ -d $O/k27-obj ] && cp -c -R $O/k27-obj $OBJ; } ;;
++    [ -d "$OBJ" ] || { [ -d "$O/k27-obj" ] && cp "${CP_CLONE[@]}" "$O/k27-obj" "$OBJ"; } ;;
+   *) echo "K27_VARIANT must be vm or native" >&2; exit 2 ;;
+ esac
+-if [ -d $OBJ/DEVELOPMENT_ARM64_BCM2837 ] && [ "$(cat $OBJ/.xnu-vm-guest 2>/dev/null)" != $VM_GUEST ]; then
+-  # osfmk/arm64/machine_routines.c (ML_PSCI_CONDUIT_DEFAULT) is the only source whose code depends on the value; the rest test defined()
+-  for f in $(grep -rlE '^#(el)?if +XNU_VM_GUEST\b' $T/osfmk $T/bsd $T/iokit $T/libkern $T/pexpert $T/san $T/security 2>/dev/null); do
+-    rm -f $OBJ/DEVELOPMENT_ARM64_BCM2837/*/DEVELOPMENT/$(basename ${f%.*}).o
++if [ -d "$OBJ/DEVELOPMENT_ARM64_BCM2837" ] && [ "$(cat "$OBJ/.xnu-vm-guest" 2>/dev/null || true)" != "$VM_GUEST" ]; then
++  for f in $(grep -rlE '^#(el)?if +XNU_VM_GUEST\b' "$T/osfmk" "$T/bsd" "$T/iokit" "$T/libkern" "$T/pexpert" "$T/san" "$T/security" 2>/dev/null || true); do
++    rm -f "$OBJ/DEVELOPMENT_ARM64_BCM2837"/*/DEVELOPMENT/"$(basename "${f%.*}")".o
+   done
+ fi
+-mkdir -p $OBJ; echo $VM_GUEST > $OBJ/.xnu-vm-guest
+-FR=$X/fakeroot
+-# KDK 去掉 Tightbeam：它的 libTightbeam.a 是 macOS 平台的，iOS 平台链接（ld-classic）拒收；exclaves 在这台 VM 上不存在
+-KDKROOT=$M/out/k27/kdk-notb
+-mkdir -p $O $X
+-# fakeroot：沿用 12377 底座（libplatform/libdispatch 头、availability.pl、arm64e firehose），再用 k27 源码重装内核头
+-if [ ! -d $FR ]; then cp -R $UP/.cache/fakeroot $FR; fi
++mkdir -p "$OBJ" "$O" "$X"
++echo "$VM_GUEST" > "$OBJ/.xnu-vm-guest"
++
++if [ ! -d "$FR" ]; then
++  if [ -d "$UP/.cache/fakeroot" ]; then
++    cp -R "$UP/.cache/fakeroot" "$FR"
++  else
++    mkdir -p "$FR"
++  fi
++fi
+ export KERNEL_SDKROOT=$FR
+ export XNU_AVAILABILITY_PL=$FR/usr/local/libexec/availability.pl
+-if [ ! -f $FR/.k27-headers ]; then
+-  make -C $T installhdrs SDKROOT=macosx ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
+-    RC_DARWIN_KERNEL_VERSION=27.0.0 RC_ProjectSourceVersion=12377.121.6 MAKEJOBS=-j${JOBS:-10} \
+-    OBJROOT=$O/k27-hdr-obj SYMROOT=$O/k27-hdr-sym DSTROOT=$FR KDKROOT=$KDKROOT > $X/installhdrs.log 2>&1
+-  touch $FR/.k27-headers
++if [ ! -f "$FR/.k27-headers" ]; then
++  make -C "$T" installhdrs SDKROOT=macosx ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
++    RC_DARWIN_KERNEL_VERSION=27.0.0 RC_ProjectSourceVersion=12377.121.6 MAKEJOBS=-j"${JOBS:-$DEFAULT_JOBS}" \
++    OBJROOT="$O/k27-hdr-obj" SYMROOT="$O/k27-hdr-sym" DSTROOT="$FR" \
++    ${KDK_ARG[@]+"${KDK_ARG[@]}"} ${HOST_MAKE_ARGS[@]+"${HOST_MAKE_ARGS[@]}"} > "$X/installhdrs.log" 2>&1
++  touch "$FR/.k27-headers"
++fi
++
++if [ "${K27_HEADERS_ONLY:-0}" = 1 ]; then
++  echo "K27_HEADERS_ONLY=1: headers installed in $FR"
++  exit 0
+ fi
+-# ArmDTPlatform/ArmCpu 必须按 k27（macOS 目标：kext vtable 布局带 padding）的编译记录重编，否则 PAC 校验失败（见 2026-11-09 第一次启动的 panic）
++
+ DT=$X/un/build/platform-12377-arm64e/ArmDTPlatform/libArmDTPlatform.a
+ CPU=$X/un/build/platform-12377-arm64e/ArmCpu/libArmCpu.a
+ FH=$FR/usr/local/lib/kernel
+-# Xcode 27 的 ld（ld-prime）不再支持 -threaded_starts_section：内核用 CLT 的 ld-classic（ld64-957）链接
+ LDX="-B$X/ldc -Wl,-no_fixup_chains -Wl,-threaded_starts_section"
+-LD_ARCHIVES="$LDX -L$FH -lfirehose_kernel -Wl,-force_load,$DT -Wl,-force_load,$CPU ${K27_EXTRA_LD:-}"
++EXT_ARCHIVES=()
++PLAT_LD=""
++if [ -f "$DT" ] && [ -f "$CPU" ]; then
++  PLAT_LD="-Wl,-force_load,$DT -Wl,-force_load,$CPU"
++  EXT_ARCHIVES=("$DT" "$CPU")
++else
++  echo "build-k27-piano.sh: bootstrap pass (no $DT / $CPU yet)" >&2
++fi
++LD_ARCHIVES="$LDX -L$FH -lfirehose_kernel $PLAT_LD ${K27_EXTRA_LD:-}"
+ OWNER="-DXNU_NATIVE_RAM_BLOCK=1 -DXNU_OWNER_DATA_MOUNT=1 -DXNU_OWNER_CACHE_MOUNT=1 -DXNU_OWNER_UNION_SYSTEMOS=1 -DXNU_OWNER_BOOT_MANIFEST=1 -DXNU_OWNER_CACHE_STARTUP=1"
+ WNO="-Wno-reserved-identifier -Wno-pre-c11-compat -Wno-missing-designated-field-initializers -Wno-suggest-override -Wno-unnecessary-virtual-specifier -Wno-suggest-destructor-override -Wno-ms-bitfield-padding"
+ EXTRA_CFLAGS="$WNO -DXNU_VM_GUEST=$VM_GUEST -DXNU_NATIVE_CS_HASH_CACHE=1 $OWNER -DXNU_ARM_DT_PLATFORM=1 -DXNU_ARMCPU=1 -DXNU_NATIVE_PAN=1 -DXNU_SOURCE_CORECRYPTO14=0 -DXNU_NATIVE_TRUST_CACHE=1 ${XNU_EXTRA_CFLAGS:-}"
+-export CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers'
+ SEG=()
+-if [ "${SEGADDRS:-1}" = 1 ]; then SEG=("XNU_KC_SEGADDRS=$(bash $M/k27/segaddrs.sh)"); fi
+-make -C $T "${@:-build}" SDKROOT=iphoneos ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
++if [ "${SEGADDRS:-1}" = 1 ]; then SEG=("XNU_KC_SEGADDRS=$(bash "$M/k27/segaddrs.sh")"); fi
++make -C "$T" "${@:-build}" SDKROOT=iphoneos ARCH_CONFIGS=ARM64 MACHINE_CONFIGS=BCM2837 KERNEL_CONFIGS=DEVELOPMENT \
+   ARCH_STRING_FOR_CURRENT_MACHINE_CONFIG=arm64e LARGE_MEMORY_DEFINE=-UARM_LARGE_MEMORY \
+   ARM64_LINK_ADDR=0xfffffff007004000 ARM64_PLKSEG_ADDR=0xfffffff004004000 \
+   DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX" \
+   DEPLOYMENT_LINKER_FLAGS="-Wl,-ios_version_min,26.0" \
+   RC_DARWIN_KERNEL_VERSION=27.0.0 RC_ProjectSourceVersion=12377.121.6 \
+-  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR=0 MAKEJOBS=-j${JOBS:-10} \
+-  KDKROOT=$KDKROOT CFLAGS_EXTRA="$EXTRA_CFLAGS" \
+-  LD_KERNEL_ARCHIVES="$LD_ARCHIVES" XNU_EXTERNAL_KERNEL_ARCHIVES="$DT $CPU" \
++  BUILD_LTO=0 BOUND_CHECKS=0 BUILD_WERROR=0 MAKEJOBS=-j"${JOBS:-$DEFAULT_JOBS}" \
++  ${KDK_ARG[@]+"${KDK_ARG[@]}"} CFLAGS_EXTRA="$EXTRA_CFLAGS" \
++  LD_KERNEL_ARCHIVES="$LD_ARCHIVES" XNU_EXTERNAL_KERNEL_ARCHIVES="${EXT_ARCHIVES[*]:-}" \
+   "pe_init.o_CFLAGS_ADD=-DXNU_DT_PANIC_REGION=1" "start.o_SFLAGS_ADD=-DXNU_NATIVE_ARCH_TIMER=1" \
+   "copyio.o_CFLAGS_ADD=-march=armv8.1-a" "pcb.o_CFLAGS_ADD=-march=armv8.1-a" "platform_tests.o_CFLAGS_ADD=-march=armv8.1-a" \
+-  ${SEG[@]+"${SEG[@]}"} \
+-  OBJROOT=$OBJ SYMROOT=${OBJ%-obj}-sym DSTROOT=${OBJ%-obj}-dst
+-ls -la $OBJ/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped* 2>/dev/null
++  ${SEG[@]+"${SEG[@]}"} ${HOST_MAKE_ARGS[@]+"${HOST_MAKE_ARGS[@]}"} \
++  OBJROOT="$OBJ" SYMROOT="${OBJ%-obj}-sym" DSTROOT="${OBJ%-obj}-dst"
++ls -la "$OBJ/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"* 2>/dev/null || true

@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "tag": "v0.6.0",
+  "snapshot": "v0.6.0-20261221",
+  "date": "2026-12-21",
+  "device": "Xiaomi Pad 8 Pro (SM8750, 24 GB / 1 TB, dual-DSI)",
+  "macos": "27.3 (26C5035r userland on 27.3 kext base)",
+  "boot": {
+    "loader": "UniXNU",
+    "method": "ram-only temporary boot",
+    "identity": "Mac17,11 ADT, CRC32-verified 64 KiB NVV3 bank, nvram-raw=0, per-machine identity, en0 Wi-Fi",
+    "firmware_addon": "PIANO_FW_ADDON=1 carries fs19xx.fsm (4348 B) and vpu35_4v.mbn (2413256 B)"
+  },
+  "build": {
+    "host": "Debian Linux cross chain",
+    "target": "arm64e-apple-macos14.0",
+    "signing": "tooling/k27/sign_macho_4k.py (4 KiB-page-safe ad-hoc)",
+    "repro": "docs/reproducible-build/inventory.json pins + tools/repro-check.py --public"
+  },
+  "components": {
+    "gpu": "Native Metal V2 zero translation (piano-metal-v2-ws=1), PAC gates, CTR_COUNT=0, gen80000_sqe.fw 111892 B coalesced; A830 512 GiB VA / 7168 MiB paged cap / 32768 objects, slumber mask guard, PM4 fence hardening",
+    "kc": "AppleKeyStore personality stand-in; check-kc-gates.py Gates 1..6B per image",
+    "touch": "golden PianoTouch.o hash-protected; real 492488 B firmware (BOE + CSOT) gated vs 864 B stub",
+    "wifi": "WCN7860 5 GHz 160 MHz / 2402 Mbps, AWDL on (piano-wifi-awdl=1), en0 adoption with controls + airportd kick",
+    "audio": "fs19xx amp preset via addon or ESP pin path"
+  },
+  "gates": {
+    "unit_tests": "tools/tests suite green",
+    "kc_gates": "6/6 (check-kc-gates.py)",
+    "oss_parity": "green",
+    "repro_public": "hashes match",
+    "privacy_and_buildability": "0 hits, clean export PASS"
+  },
+  "issues_index": "../issues.json"
+}

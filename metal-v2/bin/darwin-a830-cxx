@@ -2,16 +2,53 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Cross-compile wrapper: clang++ -> arm64e-apple-macos14.0 (Adreno 830 F1 bundle).
 # Environment:
-#   MACOS_SDK  MacOSX SDK root (default: /opt/unixnu-linux/sdks/MacOSX26.1.sdk)
-#   LLVM_BIN   LLVM bin dir with clang++/lld (default: /opt/unixnu-linux/llvm/bin)
+#   MACOS_SDK  MacOSX SDK root (auto-probed across UNIXNU_TOOLCHAIN, /opt/macos-sdk, and Darwin xcrun)
+#   LLVM_BIN   LLVM bin dir with clang++/lld (auto-probed across UNIXNU_TOOLCHAIN, /usr/lib/llvm-*, PATH)
 # C++ gets -nostdinc++ -isystem "$MACOS_SDK/usr/include/c++/v1"; link
 # invocations (anything but -c/-S/-E/-fsyntax-only/-M/-MM/queries) also
 # get -B"$LLVM_BIN" -fuse-ld=lld.
-MACOS_SDK="${MACOS_SDK:-/opt/unixnu-linux/sdks/MacOSX26.1.sdk}"
-LLVM_BIN="${LLVM_BIN:-/opt/unixnu-linux/llvm/bin}"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+TOOLCHAIN="${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}"
+
+if [ -z "${MACOS_SDK:-}" ]; then
+  for cand in "${PIANO_MACOS_SDK:-}" "$TOOLCHAIN/sdks/MacOSX26.1.sdk" "$TOOLCHAIN/sdks/MacOSX.sdk" \
+              /opt/macos-sdk "$HOME/.local/share/macos-sdk" /usr/local/macos-sdk; do
+    if [ -n "$cand" ] && [ -d "$cand/System/Library/Frameworks" ]; then
+      MACOS_SDK="$cand"
+      break
+    fi
+  done
+  if [ -z "${MACOS_SDK:-}" ] && [ "$(uname -s)" = Darwin ] && command -v xcrun >/dev/null 2>&1; then
+    MACOS_SDK="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+  fi
+fi
+MACOS_SDK="${MACOS_SDK:-$TOOLCHAIN/sdks/MacOSX26.1.sdk}"
+
+if [ -z "${LLVM_BIN:-}" ]; then
+  for cand in "$TOOLCHAIN/llvm/bin" \
+              /usr/lib/llvm-24/bin /usr/lib/llvm-23/bin /usr/lib/llvm-22/bin \
+              /usr/lib/llvm-21/bin /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin /usr/lib/llvm-18/bin; do
+    if [ -x "$cand/clang++" ]; then
+      LLVM_BIN="$cand"
+      break
+    fi
+  done
+  if [ -z "${LLVM_BIN:-}" ] && [ "$(uname -s)" = Darwin ]; then
+    for cand in /opt/homebrew/opt/llvm/bin /usr/local/opt/llvm/bin; do
+      if [ -x "$cand/clang++" ]; then
+        LLVM_BIN="$cand"
+        break
+      fi
+    done
+  fi
+  if [ -z "${LLVM_BIN:-}" ] && command -v clang++ >/dev/null 2>&1; then
+    LLVM_BIN="$(dirname "$(command -v clang++)")"
+  fi
+fi
+LLVM_BIN="${LLVM_BIN:-$TOOLCHAIN/llvm/bin}"
 CLANGPP="${CLANGPP:-$LLVM_BIN/clang++}"
 
-LD="${DARWIN_LD_WRAPPER:-$(dirname "$0")/darwin-a830-ld}"
+LD="${DARWIN_LD_WRAPPER:-$SCRIPT_DIR/darwin-a830-ld}"
 
 case " $* " in
   *" -c "*|*" -S "*|*" -E "*|*" -fsyntax-only "*|*" -M "*|*" -MM "*|*" --version "*|*" -dumpmachine "*|*" -dumpversion "*|*" -print-*")

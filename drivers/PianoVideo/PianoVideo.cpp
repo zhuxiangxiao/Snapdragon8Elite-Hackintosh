@@ -128,13 +128,13 @@ void readArgs()
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-void vnote(const char *fmt, va_list ap)
+__attribute__((noinline)) void vnote(const char *fmt, va_list ap)
 {
   char line[480];
   vsnprintf(line, sizeof line, fmt, ap);
   IOLog("PianoVideo: %s\n", line);
 }
-void note(const char *fmt, ...)
+__attribute__((noinline)) void note(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
@@ -451,7 +451,7 @@ struct KernelHw {
   // In level 6 (VideoToolbox) the project image is mounted before launchd starts; bring-up levels 3-5 run on an early
   // kernel thread and wait up to 60 s for the mount.
   PianoFirmware fw = {};
-  int fwRead(const uint8_t **bytes, uint64_t *size)
+  __attribute__((noinline)) int fwRead(const uint8_t **bytes, uint64_t *size)
   {
     piano_fw_release(&fw);
     const int rc = piano_fw_load(&piano_fw_pianovideo_vpu35_4v_pin, piano_fw_pianovideo_vpu35_4v, piano_fw_pianovideo_vpu35_4v_size, 60,

@@ -393,6 +393,20 @@ def extract_signature_metadata(orig_raw: bytes) -> dict:
         raise ValueError("--preserve-from target has corrupt CodeDirectory header")
     if version < CS_SUPPORTSEXECSEG:
         exec_flags = CS_EXECSEG_MAIN_BINARY if info["filetype"] == MH_EXECUTE else 0
+    # SHA-256 CodeDirectory: carry the original slot -1 (Info.plist) and
+    # slot -3 (CodeResources) hashes forward so bundle-bound signatures
+    # survive re-signing of a patched thin slice.
+    info_plist_hash = None
+    code_res_hash = None
+    if _hsz == 32:
+        if n_spec >= 1:
+            slot1 = cd[hash_off - 32:hash_off]
+            if len(slot1) == 32 and slot1 != bytes(32):
+                info_plist_hash = slot1
+        if n_spec >= 3:
+            slot3 = cd[hash_off - 96:hash_off - 64]
+            if len(slot3) == 32 and slot3 != bytes(32):
+                code_res_hash = slot3
     ident_end = hash_off - n_spec * 32
     ident = cd[ident_off:ident_end].split(b"\0", 1)[0].decode("utf-8")
     sanitized_flags = (orig_flags & ~CS_PRESERVE_CLEAR_MASK) | CS_ADHOC
@@ -417,6 +431,8 @@ def extract_signature_metadata(orig_raw: bytes) -> dict:
         "exec_flags": exec_flags,
         "ent_xml_blob": ent_xml_blob,
         "ent_der_blob": ent_der_blob,
+        "info_plist_hash": info_plist_hash,
+        "code_res_hash": code_res_hash,
     }
 
 
@@ -487,9 +503,19 @@ def sign_macho_4k(
         else:
             exec_flags = CS_EXECSEG_MAIN_BINARY if info["filetype"] == MH_EXECUTE else 0
 
+    # Slot -1 / slot -3: explicit input wins, then a preserved non-zero hash
+    # from --preserve-from, then zero. Keeping the preserved hashes means a
+    # bundle-bound signature (Info.plist / CodeResources) survives re-signing.
+    slot1_hash = (hashlib.sha256(info_plist).digest() if info_plist is not None
+                  else preserved["info_plist_hash"] if preserved is not None and preserved.get("info_plist_hash")
+                  else bytes(32))
+    slot3_hash = (hashlib.sha256(code_res).digest() if code_res is not None
+                  else preserved["code_res_hash"] if preserved is not None and preserved.get("code_res_hash")
+                  else bytes(32))
+
     if ent_xml_blob is not None or ent_der_blob is not None:
         n_spec = 7
-    elif code_res is not None:
+    elif code_res is not None or slot3_hash != bytes(32):
         n_spec = 3
     else:
         n_spec = 2
@@ -502,9 +528,9 @@ def sign_macho_4k(
     cms_b = struct.pack(">2I", CSMAGIC_BLOBWRAPPER, 8)
 
     special_hashes = {
-        1: hashlib.sha256(info_plist).digest() if info_plist is not None else bytes(32),
+        1: slot1_hash,
         2: hashlib.sha256(req_b).digest(),
-        3: hashlib.sha256(code_res).digest() if code_res is not None else bytes(32),
+        3: slot3_hash,
         4: bytes(32),
         5: hashlib.sha256(ent_xml_blob).digest() if ent_xml_blob is not None else bytes(32),
         6: bytes(32),

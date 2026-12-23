@@ -40,6 +40,7 @@ LID=com.apple.system.powermanagement.clamshellstate
 SRC=com.apple.system.powersources.source
 SESSION=com.unixnu.piano.slim.session
 TICK=com.unixnu.piano.slim.tick
+NOTIFY_THERMAL=com.apple.system.thermalpressurelevel
 R=${PIANO_USERLAND_ROOT:-}
 PARENT=$R/private/var/db/piano-userland
 SLIM=$PARENT/slim
@@ -74,6 +75,29 @@ write_mode() {   # suffix, label, value
     say "$2 $3: machdep.piano_policy_$1=$3"
   else
     say "$2 $3: machdep.piano_policy_$1 unavailable"
+  fi
+}
+
+# PianoThermal -> notifyd thermal pressure bridge (publish-only; never watched here).
+read_thermal_level() {
+  ioreg -r -c PianoThermal -d 1 -w 0 2>/dev/null | awk '
+    /"ThermalState"[[:space:]]*=[[:space:]]*[0-9]+/ {
+      sub(/.*=[[:space:]]*/, ""); sub(/[^0-9].*/, ""); print; exit
+    }
+    /"thermal-state"[[:space:]]*=[[:space:]]*[0-9]+/ {
+      sub(/.*=[[:space:]]*/, ""); sub(/[^0-9].*/, ""); print; exit
+    }
+  '
+}
+sync_thermal_pressure() {   # 1 = force (cold start), 0 = publish only on change
+  raw="$(read_thermal_level)"
+  [ -n "$raw" ] || return 0
+  case "$raw" in 0|1|2|3|4) lvl="$raw" ;; *) lvl=0 ;; esac
+  cur="$(notifyutil -g "$NOTIFY_THERMAL" 2>/dev/null | awk '{print $NF}')"
+  if [ "${1:-0}" = 1 ] || [ "$cur" != "$lvl" ]; then
+    notifyutil -s "$NOTIFY_THERMAL" "$lvl" > /dev/null 2>&1 || true
+    notifyutil -p "$NOTIFY_THERMAL" > /dev/null 2>&1 || true
+    say "thermal pressure $lvl: $NOTIFY_THERMAL"
   fi
 }
 
@@ -460,6 +484,7 @@ say "started (pid $$): Low Power Mode -> machdep.piano_policy_lpm; High Power Mo
 energy_modes startup
 slim_start || exit 1
 slim start
+sync_thermal_pressure 1
 notifyutil -w "$LPM" -w "$HPM" -w "$LID" -w "$SRC" -w "$SESSION" -w "$TICK" | while read -r key _; do
   case "$key" in
     "$LPM") energy_modes; slim lpm ;;
@@ -469,5 +494,6 @@ notifyutil -w "$LPM" -w "$HPM" -w "$LID" -w "$SRC" -w "$SESSION" -w "$TICK" | wh
     "$SESSION") slim session ;;
     "$TICK") slim tick ;;
   esac
+  sync_thermal_pressure 0
 done
 say "notifyutil ended: exiting (launchd starts the agent again)"

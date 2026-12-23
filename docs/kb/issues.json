@@ -1,0 +1,167 @@
+{
+  "schema": 1,
+  "updated": "2026-12-22",
+  "note": "Index of recorded engineering issues. Each path is relative to the repo root and must exist. New issues follow docs/kb/templates/issue.md and land in the current version snapshot directory.",
+  "issues": [
+    {
+      "id": "ADT-001",
+      "domain": "adt",
+      "title": "27.3 Mac17,11 ADT identity — NVV3 nvram bank and en0 default",
+      "status": "resolved",
+      "snapshot": "v0.6.0-20261221",
+      "path": "docs/kb/v0.6.0-20261221/issues/adt/ADT-001-k273-nvv3-nvram-identity-and-en0-wifi-default.md"
+    },
+    {
+      "id": "AUDIO-001",
+      "domain": "audio",
+      "title": "fs19xx amp preset and VPU firmware — the addon contract",
+      "status": "resolved",
+      "snapshot": "v0.6.0-20261221",
+      "path": "docs/kb/v0.6.0-20261221/issues/audio/AUDIO-001-fs19xx-amp-and-vpu-firmware-addon-contract.md"
+    },
+    {
+      "id": "GPU-002",
+      "domain": "gpu",
+      "title": "Metal V2 zero-translation architecture — PAC gates and firmware pins",
+      "status": "resolved",
+      "snapshot": "v0.6.0-20261221",
+      "path": "docs/kb/v0.6.0-20261221/issues/gpu/GPU-002-metal-v2-zero-translation-pac-no-objc-try-and-ctr-el0.md"
+    },
+    {
+      "id": "GPU-003",
+      "domain": "gpu",
+      "title": "A830 VA layout, slumber guard, and PM4 fence hardening",
+      "status": "resolved",
+      "snapshot": "v0.6.0-20261221",
+      "path": "docs/kb/v0.6.0-20261221/issues/gpu/GPU-003-a830-512g-va-slumber-guard-and-pm4-fence-hardening.md"
+    },
+    {
+      "id": "KC-003",
+      "domain": "kc",
+      "title": "AppleKeyStore personality stand-in and monorepo repro gates",
+      "status": "resolved",
+      "snapshot": "v0.6.0-20261221",
+      "path": "docs/kb/v0.6.0-20261221/issues/kc/KC-003-applekeystore-personality-and-monorepo-repro-gates.md"
+    },
+    {
+      "id": "TOUCH-001",
+      "domain": "touch",
+      "title": "Real 492 KB touch firmware vs the 864-byte stub regression",
+      "status": "resolved",
+      "snapshot": "v0.6.0-20261221",
+      "path": "docs/kb/v0.6.0-20261221/issues/touch/TOUCH-001-real-492kb-touch-firmware-vs-864b-stub-regression.md"
+    },
+    {
+      "id": "WIFI-001",
+      "domain": "wifi",
+      "title": "WCN7860 5 GHz, AWDL interop, and en0 adoption",
+      "status": "resolved",
+      "snapshot": "v0.6.0-20261221",
+      "path": "docs/kb/v0.6.0-20261221/issues/wifi/WIFI-001-wcn7860-5ghz-awdl-continuity-and-en0-adoption.md"
+    },
+    {
+      "id": "BT-001",
+      "domain": "bluetooth",
+      "title": "sync-runtime.sh misses the piano-bluetooth-path1 LaunchDaemon plist",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/bluetooth/BT-001-sync-runtime-missing-launchdaemon-plist.md"
+    },
+    {
+      "id": "BT-002",
+      "domain": "bluetooth",
+      "title": "RX watermark and kick gating regressions on the polled UART transport",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/bluetooth/BT-002-polled-uart-rx-watermark-and-kick-gating-regression.md"
+    },
+    {
+      "id": "BOOT-001",
+      "domain": "boot",
+      "title": "Piano boot contract — UniXNU layout, RAM-only boot, persist rules",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/boot/BOOT-001-piano-24g-1tb-unixnu-layout-and-ram-boot-contract.md"
+    },
+    {
+      "id": "BUILD-001",
+      "domain": "build",
+      "title": "Debian cross toolchain — clang 24 kexts and Linux userland builds",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/build/BUILD-001-debian-cross-toolchain-clang24-and-linux-userland.md"
+    },
+    {
+      "id": "CAM-001",
+      "domain": "camera",
+      "title": "On-demand 4 KiB L3 camera SMMU and per-frame guard scanning",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/camera/CAM-001-4kib-l3-on-demand-smmu-and-per-frame-guard-scan.md"
+    },
+    {
+      "id": "DISPLAY-001",
+      "domain": "display",
+      "title": "120 Hz single-layer default — hwcursor flicker fix and pacing",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/display/DISPLAY-001-120hz-single-layer-hwcursor-flicker-and-pacing.md"
+    },
+    {
+      "id": "DISPLAY-002",
+      "domain": "display",
+      "title": "26C5035r on-demand dynamic-island re-pin workflow",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/display/DISPLAY-002-26c5035r-on-demand-dynamic-island-pin-workflow.md"
+    },
+    {
+      "id": "GPU-001",
+      "domain": "gpu",
+      "title": "Native Metal V2 — restricted flag, 5632 MiB proc cap, lease leak",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/gpu/GPU-001-native-metal-v2-restricted-flag-and-5632mib-proc-cap.md"
+    },
+    {
+      "id": "KC-001",
+      "domain": "kc",
+      "title": "k27 native kexts — touch firmware identity and the six gates",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/kc/KC-001-k273-native-kexts-touch-firmware-and-6-gates.md"
+    },
+    {
+      "id": "KC-002",
+      "domain": "kc",
+      "title": "TrustCache v2 module — 24-byte header ABI and num_entries updates",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/kc/KC-002-trustcache-v2-module-24b-header-num-entries-abi.md"
+    },
+    {
+      "id": "POWER-001",
+      "domain": "power",
+      "title": "SMC 0xb8 index errors, PerfPowerServices deny removal, thermal bridge",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/power/POWER-001-smc-0xb8-perfpowerservices-thermal-bridge-and-status.md"
+    },
+    {
+      "id": "USB-001",
+      "domain": "usb",
+      "title": "10 Gbps UASP DRD host and the 5-second wake-readiness window",
+      "status": "resolved",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/usb/USB-001-10gbps-uasp-drd-and-5s-wake-readiness.md"
+    },
+    {
+      "id": "BUILD-002",
+      "domain": "build",
+      "title": "GitHub Actions Linux clean-room kernel build & macOS Metal V2 CI workflow",
+      "status": "in_progress",
+      "snapshot": "v0.7.0-20261222",
+      "path": "docs/kb/v0.7.0-20261222/issues/build/BUILD-002-github-actions-linux-kernel-ci.md"
+    }
+  ]
+}

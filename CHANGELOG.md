@@ -7,12 +7,12 @@ All notable builds, live configuration updates, and verified artifact digests ar
 ## [Unreleased] — `v13.19` Target Milestone
 
 Planned unified integration build (`120hz` + `60hz` RAM images):
-- **Auth (`KeyStoreStandIn.cpp`)**: Prevent UID 501 `coreautha` / `coreauthd` / `SecurityAgent` from opening read-only `AppleKeyStore` under `piano-aks-ui=1` so Settings unlocks fall back cleanly to OpenDirectory ([ADR-002](docs/adr/ADR-002-keystore-auth-boundary.md)).
+- **Auth (`KeyStoreStandIn.cpp`)**: Prevent UID 501 `coreautha` / `coreauthd` / `SecurityAgent` from opening read-only `AppleKeyStore` under `piano-aks-ui=1` so Settings unlocks fall back cleanly to OpenDirectory ([ADR-002](docs/archive/adr/ADR-002-keystore-auth-boundary.md)).
 - **Bluetooth + Accessibility**: Stage `native_macos27.py`-patched `bluetoothd`, `QcaBTType0.dylib`, `BlueTool`, `piano-bt-runtime-mount`, extend `sign_macho_4k.py` with XML/DER entitlements, update `trustcache`, and enable `piano-bt=5 piano-bt-delay=60` (unblocks `+[HCUtilities supportsLEA2]` deadlock in Accessibility & eliminates `system_profiler SPBluetoothDataType` zombies).
-- **APFS Volume Group ([ADR-001](docs/adr/ADR-001-apfs-volume-group.md))**: Provision `PianoSystem (S)` + existing `Data (D)` in `disk3` alongside backwards-compatible single-volume XNU boot patch (fixes `.pkg` `rootVolumeOnly="true"` & Storage "macOS / System Data" calculation).
+- **APFS Volume Group ([ADR-001](docs/archive/adr/ADR-001-apfs-volume-group.md))**: Provision `PianoSystem (S)` + existing `Data (D)` in `disk3` alongside backwards-compatible single-volume XNU boot patch (fixes `.pkg` `rootVolumeOnly="true"` & Storage "macOS / System Data" calculation).
 - **CPU & Power Optimization**: Short-circuit unchanged `Ktz8866` brightness + remove per-apply `checkFullPwm()` 16-read spin; remove `PianoA830` `PianoThermal` `OSDictionary*` leak; eliminate `PianoVideo` WC cached reads, TLB shootdowns, double SHA-256, and per-frame `IOLog` flooding.
-- **2K/4K Video & Codecs ([ADR-003](docs/adr/ADR-003-video-4k-and-codecs.md))**: Enable 684 MiB mixed HEVC arena for 2K/4K `hvc1`+`hev1` P010 & Safari HEVC, widen H.264 >1080p/`refs`, port `vp09` (4K60 P010) from `UniXNU-sheng`, and test AV1 Gate A (`VTPV`) + Gate B (`vpu35_4v.mbn`).
-- **Dual CSI Camera ([ADR-004](docs/adr/ADR-004-camera-cmio-signing.md))**: Enable `piano-camera=5 piano-camera-pattern=0`, stage `piano-camera-grab`, and enable system-wide `CMIOExtension`.
+- **2K/4K Video & Codecs ([ADR-003](docs/archive/adr/ADR-003-video-4k-and-codecs.md))**: Enable 684 MiB mixed HEVC arena for 2K/4K `hvc1`+`hev1` P010 & Safari HEVC, widen H.264 >1080p/`refs`, port `vp09` (4K60 P010) from `UniXNU-sheng`, and test AV1 Gate A (`VTPV`) + Gate B (`vpu35_4v.mbn`).
+- **Dual CSI Camera ([ADR-004](docs/archive/adr/ADR-004-camera-cmio-signing.md))**: Enable `piano-camera=5 piano-camera-pattern=0`, stage `piano-camera-grab`, and enable system-wide `CMIOExtension`.
 
 ---
 

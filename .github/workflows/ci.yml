@@ -182,6 +182,12 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/ci-root"
           tooling/userland/sync-runtime.sh --root "$RUNNER_TEMP/ci-root" --apply --fix-wifi-en0
+      - name: Verify k27-tree patch series (0001..0003) and Linux bootstrap dry-run
+        run: |
+          bash tooling/k27/fetch-k27-tree.sh "$RUNNER_TEMP/k27-tree" configs/unixnu.lock
+          bash -n "$RUNNER_TEMP/k27-tree/build-k27-piano.sh"
+          bash tooling/linux/bootstrap-k27-linux.sh --dry-run
+          bash tools/doctor.sh --mode build || true
 
   rust-metal-v2-tests:
     runs-on: ubuntu-latest

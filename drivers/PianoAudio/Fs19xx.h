@@ -173,4 +173,19 @@ void fs19xx_status_names(uint16_t status, char *out, unsigned size);
 #ifdef __cplusplus
 }
 #endif
+
+#ifdef __cplusplus
+namespace pianoaudio {
+// The FS19xx soft-reset write (PWRCTRL 0x10, I2CR = bit 1 of the 16-bit value, carried in the low
+// byte) is intentionally not acknowledged (Fs19xx.h; Fs19xx.c fs19xx_start): busTransfer must skip
+// its retry so one NACK by design never stalls bring-up with recovery pauses between attempts. Pure
+// check over the 3-byte write frame fs19xx_write builds {reg, value >> 8, value}; host-tested in
+// tests/audio_host.cpp.
+inline bool isFs19xxSoftResetWrite(const uint8_t *out, uint32_t outLen, uint32_t inLen)
+{
+  return !inLen && out && outLen == 3 && out[0] == static_cast<uint8_t>(FS19XX_REG_PWRCTRL)
+         && (out[2] & static_cast<uint8_t>(FS19XX_PWRCTRL_I2CR));
+}
+}  // namespace pianoaudio
+#endif
 #endif

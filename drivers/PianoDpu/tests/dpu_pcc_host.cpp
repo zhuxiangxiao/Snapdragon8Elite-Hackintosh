@@ -523,6 +523,34 @@ static void testNightShiftBootReference(const char *outputDirectory)
   CHECK(std::abs(maximum.corrected().m[0][0] - decodeS3132(half, false).m.m[0][0] / 4) <= 1);
 }
 
+static void testNightShiftQuadLm()
+{
+  // Quad-pipe 4-LM panel path (LM0..3 -> DSPP0..3, mask 0xf): the whole night-shift
+  // chain programs every active DSPP instead of only the first two.
+  model::Dpu io;
+  io.regs[ctlReg(0, kCtlLayerActive)] = 0xf;
+  io.sleepMs(2);
+  const LivePath path = readPath(io);
+  CHECK(path.ok && path.dspps == 0xf);
+  PanelPcc base;
+  CHECK(capturePanelPcc(io, path, base) && base.dspps == 0xf);
+  NightShift state;
+  const uint64_t unity[9] = {s3132(1), 0, 0, 0, s3132(1), 0, 0, 0, s3132(1)};
+  const uint64_t warm[9] = {s3132(1), s3132(0.125), 0, s3132(-0.25), s3132(0.75), 0, 0, 0, s3132(0.5)};
+  CHECK(state.setMatrix(unity) == NightShift::Input::accepted && state.neutral());
+  CHECK(state.setMatrix(warm) == NightShift::Input::accepted && !state.neutral());
+  PanelPcc last = base;
+  PanelPcc wanted = nightShiftPrograms(base, state);
+  CHECK(wanted.dspps == 0xf);
+  auto update = updateNightShift(io, path, wanted, last, false);
+  CHECK(update.attempted && update.result.ok && same(last, wanted));
+  for (unsigned d = 0; d < kDsppCount; ++d)
+    CHECK(io.pccActive[d][0] == 1 && io.pccActive[d][4] == 0x8000);   // every DSPP got the shift matrix
+  // Mask admission: only the dual-pipe 0x3 and quad-pipe 0xf masks pass the gate.
+  CHECK(validPanelDspps(0x3u) && validPanelDspps(0xfu));
+  CHECK(!validPanelDspps(0x0u) && !validPanelDspps(0x5u) && !validPanelDspps(0x1fu));
+}
+
 static void testState()
 {
   State s;
@@ -595,6 +623,7 @@ int main(int argc, char **argv)
   testNightShift();
   testNightShiftRegisterWords();
   testNightShiftBootReference(argc == 2 ? argv[1] : nullptr);
+  testNightShiftQuadLm();
   testState();
   testGamma();
   if (failures) {

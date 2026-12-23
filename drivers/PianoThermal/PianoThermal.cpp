@@ -210,7 +210,7 @@ void readArgs()
   gArgs.hispeed[1] = bootArg("piano-cpufreq-hispeed1", 1800);
   gArgs.tickMs = clampU(bootArg("piano-cpufreq-tick-ms", 100), 20, 1000);
   gArgs.perf = clampU(bootArg("piano-cpufreq-perf", 0), 0, 2);
-  gArgs.perfTickMs = clampU(bootArg("piano-cpufreq-perf-tick-ms", 20), 20, 1000);
+  gArgs.perfTickMs = clampU(bootArg("piano-cpufreq-perf-tick-ms", 20), 4, 1000);
   gArgs.perfDownMs = clampU(bootArg("piano-cpufreq-perf-down-ms", 100), 0, 5000);
   gArgs.legacyCap[0] = clampU(bootArg("piano-cpufreq-legacy-cap0", 2400), 300, 5000);
   gArgs.legacyCap[1] = clampU(bootArg("piano-cpufreq-legacy-cap1", 2438), 300, 5000);
@@ -687,7 +687,7 @@ int sysctlPerfInt(struct sysctl_oid *oid, void *, int which, struct sysctl_req *
   int value = int(__atomic_load_n(slot, __ATOMIC_ACQUIRE));
   const int status = sysctl_handle_int(oid, &value, 0, req);
   if (status || !req->newptr) return status;
-  const bool bad = which == 1 ? (value < 20 || value > 1000)
+  const bool bad = which == 1 ? (value < 4 || value > 1000)
                  : which == 2 || which == 3 || which == 7 || which == 8 ? (value < 0 || value > 1)
                  : which == 4 || which == 5 ? (value < 0 || value > 5000)
                  : which == 6 ? value != 1

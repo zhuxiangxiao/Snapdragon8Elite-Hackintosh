@@ -6,8 +6,7 @@
 
 enum {
     PA_SDR_MIN_DBV = 8, PA_SDR_MAX_DBV = 2047,
-    PA_SDR_MIN_CODE = 178, PA_SDR_MAX_CODE = 1952,
-    PA_HBM_MAX_CODE = 2047,
+    PA_SDR_MIN_CODE = 178, PA_SDR_MAX_CODE = 1952, PA_HBM_MAX_CODE = 2047,
     PA_SDR_MAX_FIXED = 600 << 16,
 };
 /* CRC-32 of the observed (DBV, code) pairs serialized as little-endian uint16_t. */
@@ -197,68 +196,28 @@ static inline uint32_t pa_sdr_linear_fixed(uint16_t floor, uint16_t code)
     return lo + (uint32_t)(((uint64_t)(PA_SDR_MAX_FIXED - lo) * (code - floor) + span / 2) / span);
 }
 
-static inline uint32_t pa_sdr_permille(uint16_t code)
-{
-    return (code * 1000u + 1023) / 2047;
-}
-
+/* Full-range (178..2047) curve mapping 2..600 nits across the full KTZ8866 scale
+ * when piano-backlight-full-range=1 and no battery thermal cap is active. */
 static inline uint16_t pa_full_code(uint32_t nits_fixed)
 {
-    if (nits_fixed <= (2u << 16)) return PA_SDR_MIN_CODE;
-    if (nits_fixed >= PA_SDR_MAX_FIXED) return PA_HBM_MAX_CODE;
-    const uint64_t span = 598ull << 16;
-    const uint64_t dbv_micro =
-        PA_SDR_DBV_OFFSET + ((uint64_t)(nits_fixed - (2u << 16)) * PA_SDR_DBV_SPAN + span / 2) / span;
-    const uint64_t min_dbv_u = (uint64_t)PA_SDR_MIN_DBV * 1000000ull;
-    const uint64_t max_dbv_u = (uint64_t)PA_SDR_MAX_DBV * 1000000ull;
-    uint64_t sdr_micro;
-    if (dbv_micro <= min_dbv_u) {
-        sdr_micro = (uint64_t)PA_SDR_MIN_CODE * 1000000ull;
-    } else if (dbv_micro >= max_dbv_u) {
-        sdr_micro = (uint64_t)PA_SDR_MAX_CODE * 1000000ull;
-    } else {
-        const unsigned end = (unsigned)(sizeof pa_sdr_points / sizeof pa_sdr_points[0]) - 1u;
-        unsigned lo = 1u, hi = end;
-        while (hi - lo > 1u) {
-            const unsigned mid = lo + (hi - lo) / 2u;
-            if ((uint64_t)pa_sdr_points[mid][0] * 1000000ull <= dbv_micro) lo = mid;
-            else hi = mid;
-        }
-        const uint64_t x0 = (uint64_t)pa_sdr_points[lo][0] * 1000000ull;
-        const uint64_t x1 = (uint64_t)pa_sdr_points[hi][0] * 1000000ull;
-        const uint64_t y0 = (uint64_t)pa_sdr_points[lo][1] * 1000000ull;
-        const uint64_t y1 = (uint64_t)pa_sdr_points[hi][1] * 1000000ull;
-        const uint64_t dx = x1 - x0;
-        sdr_micro = y0 + ((dbv_micro - x0) * (y1 - y0) + dx / 2ull) / dx;
-    }
-    const uint64_t sdr_base = (uint64_t)PA_SDR_MIN_CODE * 1000000ull;
-    const uint64_t sdr_span = PA_SDR_MAX_CODE - PA_SDR_MIN_CODE;
-    const uint64_t full_span = PA_HBM_MAX_CODE - PA_SDR_MIN_CODE;
-    const uint64_t delta = sdr_micro > sdr_base ? sdr_micro - sdr_base : 0ull;
-    const uint64_t full_micro = (delta * full_span + sdr_span / 2ull) / sdr_span;
-    const uint32_t out = PA_SDR_MIN_CODE + (uint32_t)((full_micro + 500000ull) / 1000000ull);
-    return out >= PA_HBM_MAX_CODE ? PA_HBM_MAX_CODE : (uint16_t)out;
+    const uint16_t sdr = pa_sdr_code(nits_fixed);
+    if (sdr <= PA_SDR_MIN_CODE) return PA_SDR_MIN_CODE;
+    if (sdr >= PA_SDR_MAX_CODE) return PA_HBM_MAX_CODE;
+    const uint32_t sdr_span = PA_SDR_MAX_CODE - PA_SDR_MIN_CODE;
+    const uint32_t full_span = PA_HBM_MAX_CODE - PA_SDR_MIN_CODE;
+    return (uint16_t)(PA_SDR_MIN_CODE +
+                      ((uint64_t)(sdr - PA_SDR_MIN_CODE) * full_span + sdr_span / 2) / sdr_span);
 }
 
 static inline uint32_t pa_full_fixed_for_code(uint16_t code)
 {
-    if (code <= PA_SDR_MIN_CODE) return 2u << 16;
+    if (code <= PA_SDR_MIN_CODE) return pa_sdr_fixed_for_code(PA_SDR_MIN_CODE);
     if (code >= PA_HBM_MAX_CODE) return PA_SDR_MAX_FIXED;
-    uint32_t lo = 2u << 16, hi = PA_SDR_MAX_FIXED;
-    while (lo < hi) {
-        const uint32_t mid = lo + (hi - lo) / 2u;
-        if (pa_full_code(mid) < code) lo = mid + 1u;
-        else hi = mid;
-    }
-    const uint32_t first = lo;
-    lo = first;
-    hi = PA_SDR_MAX_FIXED;
-    while (lo < hi) {
-        const uint32_t mid = lo + (hi - lo + 1u) / 2u;
-        if (pa_full_code(mid) <= code) lo = mid;
-        else hi = mid - 1u;
-    }
-    return first + (lo - first) / 2u;
+    const uint32_t sdr_span = PA_SDR_MAX_CODE - PA_SDR_MIN_CODE;
+    const uint32_t full_span = PA_HBM_MAX_CODE - PA_SDR_MIN_CODE;
+    const uint16_t sdr = (uint16_t)(PA_SDR_MIN_CODE +
+                                    ((uint64_t)(code - PA_SDR_MIN_CODE) * sdr_span + full_span / 2) / full_span);
+    return pa_sdr_fixed_for_code(sdr);
 }
 
 static inline uint32_t pa_full_floor_fixed(uint16_t floor)
@@ -273,6 +232,11 @@ static inline uint32_t pa_full_linear_fixed(uint16_t floor, uint16_t code)
     if (code <= floor) return lo;
     if (code >= PA_HBM_MAX_CODE) return PA_SDR_MAX_FIXED;
     return lo + (uint32_t)(((uint64_t)(PA_SDR_MAX_FIXED - lo) * (code - floor) + span / 2) / span);
+}
+
+static inline uint32_t pa_sdr_permille(uint16_t code)
+{
+    return (code * 1000u + 1023) / 2047;
 }
 
 #endif

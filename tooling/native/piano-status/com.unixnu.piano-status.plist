@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UniXNU-piano: the PianoStatus menu bar telemetry and power panel agent. A
+     global launch agent: install as /Library/LaunchAgents/com.unixnu.piano-status.plist
+     (root:wheel 644) with the app bundle at /Applications/PianoStatus.app
+     (built by /usr/local/libexec/piano-status-build.sh, the staged copy of
+     tooling/native/piano-status/build-piano-status.sh). Aqua only: NSStatusItem
+     lives in the login session's menu bar, so a root LaunchDaemon could never
+     attach it (KeepAlive SuccessfulExit false; ThrottleInterval 10). -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.unixnu.piano-status</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/PianoStatus.app/Contents/MacOS/PianoStatus</string>
+  </array>
+  <key>LimitLoadToSessionType</key>
+  <array>
+    <string>Aqua</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key><false/>
+  </dict>
+  <key>ThrottleInterval</key><integer>10</integer>
+</dict>
+</plist>

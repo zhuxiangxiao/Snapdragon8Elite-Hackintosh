@@ -8,6 +8,8 @@
 #   tooling/firmware/build-fd.sh          JOBS (default 10); the log is out/fd/build-A-bundled.log
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
+# shellcheck source=tooling/lib/portable.sh
+. "$D/tooling/lib/portable.sh"
 R=${UNIXNU_RESEARCH:-$D/unixnu-research}
 M=$R/Mu-Silicium-piano
 B=$M/Build/pianoPkg/DEBUG_CLANGPDB
@@ -32,7 +34,7 @@ if [ -f "$FD_FILE" ] && ! cmp -s "$FD_FILE" "$B/FV/SILICIUM_UEFI.fd"; then
   done
 fi
 cp "$B/FV/SILICIUM_UEFI.fd" "$FD_FILE"
-SUM=$(shasum -a 256 "$FD_FILE" | cut -c1-64)
+SUM=$(piano_sha256_file "$FD_FILE")
 echo "$SUM" > "$FD_FILE.ram-payload-first"
 echo "$SUM 0x540000000" > "$FD_FILE.ram-window"
 echo "$FD_FILE: sha256 $SUM (RAM payload first; RAM window up to 21 GiB, compatible with 9/13 GiB ADTs)"

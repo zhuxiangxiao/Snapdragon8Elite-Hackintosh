@@ -2110,7 +2110,9 @@ void suspendGpu()
     return;
   }
   if (gDpu) gDpu->release();
-  gDpu = IOService::copyMatchingService(IOService::serviceMatching("PianoDpu"));
+  OSDictionary *matching = IOService::serviceMatching("PianoDpu");
+  gDpu = matching ? IOService::copyMatchingService(matching) : nullptr;
+  if (matching) matching->release();
   A830SuspendReport r{};
   // piano-gpu-suspend-fail-test=N (a test's switch, default 0): suspend N counts as a failed entry without touching the GPU (no gate,
   // no wait, no slumber; no GPU suspend for the rest of the boot, as after a real failed entry), for the opt-in cancel's proof.

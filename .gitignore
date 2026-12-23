@@ -50,6 +50,7 @@ sysextd
 # Build outputs
 target/
 build*/
+!docs/kb/**/build/
 reviews/test-evidence/**/*.o
 
 # Per-machine identity & local evidence (NEVER commit)

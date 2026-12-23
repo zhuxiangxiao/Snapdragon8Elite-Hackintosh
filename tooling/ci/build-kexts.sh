@@ -10,7 +10,12 @@
 #   Environment: WORK, OUT, K27_DIR, K27_TREE_TOP as tooling/ci/k27-kernel.sh.
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
+# shellcheck source=tooling/lib/portable.sh
+. "$D/tooling/lib/portable.sh"
 WORK=${WORK:-$PWD/out/ci}; OUT=${OUT:-$WORK/out}; M=${K27_DIR:-$WORK/k27-tree}; TOP=${K27_TREE_TOP:-0066}
+if [ "${PIANO_CI_NO_FIRMWARE:-0}" = 1 ]; then
+  export PIANO_GPU_NO_FIRMWARE=1 PIANO_TOUCH_NO_FIRMWARE=1 PIANO_KEYBOARD_NO_FIRMWARE=1
+fi
 [ -f "$M/out/k27/kernel-k27-$TOP-native.macho" ] || { echo "no $M/out/k27/kernel-k27-$TOP-native.macho: tooling/ci/k27-kernel.sh first" >&2; exit 1; }
 mkdir -p "$OUT" out/k27 out/k273
 export WORK OUT M TOP
@@ -28,4 +33,4 @@ bash tooling/ci/with-kernelcache.sh bash -c '
 ( cd out && find native-kexts -type f -name '*.o' | sort > "$WORK/kext-objects.txt" )
 [ -s "$WORK/kext-objects.txt" ] || { echo "no kext objects under out/native-kexts" >&2; exit 1; }
 tar -C out -czf "$OUT/piano-kexts.tar.gz" -T "$WORK/kext-objects.txt" -C "$D" tooling/k27/kext
-( cd "$OUT" && shasum -a 256 piano-kexts.tar.gz kernel-k273-native.macho > kexts.sha256 && cat kexts.sha256 )
+( cd "$OUT" && piano_sha256_lines piano-kexts.tar.gz kernel-k273-native.macho > kexts.sha256 && cat kexts.sha256 )

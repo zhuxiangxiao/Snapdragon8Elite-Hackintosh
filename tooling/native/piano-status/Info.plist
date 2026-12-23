@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UniXNU-piano: PianoStatus app bundle metadata (menu bar agent; LSUIElement
+     hides it from the Dock and the app switcher). -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.unixnu.piano-status</string>
+  <key>CFBundleExecutable</key><string>PianoStatus</string>
+  <key>CFBundleName</key><string>PianoStatus</string>
+  <key>CFBundleDisplayName</key><string>Xiaomi Pad Status</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>en</string>
+    <string>zh-Hans</string>
+  </array>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>

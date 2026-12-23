@@ -22,13 +22,14 @@
 </p>
 
 <p align="center">
+  <a href="docs/zh-CN/build-and-install.md">纯 Linux 构建与安装（含填三码）</a> ·
   <a href="docs/zh-CN/install.md">安装教程</a> ·
   <a href="docs/zh-CN/benchmarks.md">跑分与优化</a> ·
   <a href="docs/reproducible-build/PLAN.md">可复现构建</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a>
 </p>
 
-> 开发者与 AI Agent 从零构建？先看 [构建指南](docs/BUILD-GUIDE.md)。
+> 从零纯 Linux 构建并注入三码？先看 [纯 Linux 构建与安装指南](docs/zh-CN/build-and-install.md)（英文技术索引见 [BUILD-GUIDE.md](docs/BUILD-GUIDE.md)）。
 
 > 遇到问题？先看 [故障排查](docs/zh-CN/troubleshooting.md)。
 

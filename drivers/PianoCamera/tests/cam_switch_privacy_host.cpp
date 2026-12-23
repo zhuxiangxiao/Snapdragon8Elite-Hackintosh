@@ -64,9 +64,15 @@ class DmaPath {
     assert(!target_);
     route_ = planRoute(sizeof regs_, read());
     assert(route_.route == Route::window && !route_.matches);
-    assert(iova::buildWindow(window_, tables_.data(), tables_.data() + 512, kTablePa,
-                             kTargetPa, 2u << 20, kIovaWindowBase));
-    assert(!iova::apply(route_.window, kCamStream, kTablePa, read(), write(), [] { return true; }));
+    constexpr uint32_t arenaBytes = 2u << 20;   // the same 2 MiB extent, now as 512 x 4 KiB L3 pages
+    const uint32_t pageCount = arenaBytes / kIovaPageBytes;
+    const unsigned needTables = iova::tablePagesForRange(kIovaWindowBase, arenaBytes);
+    assert(needTables >= 3u && needTables <= iova::kMaxTablePages);
+    for (unsigned i = 0; i < needTables; ++i) tablePas_[i] = kTablePa + uint64_t(i) * kIovaPageBytes;
+    for (uint32_t i = 0; i < pageCount; ++i) pagePas_[i] = kTargetPa + uint64_t(i) * kIovaPageBytes;
+    assert(iova::buildPageWindow(window_, tables_.data(), tablePas_.data(), needTables, pagePas_.data(), pageCount,
+                                 kIovaWindowBase));
+    assert(!iova::apply(route_.window, kCamStream, window_.tablePa, read(), write(), [] { return true; }));
     target_ = std::make_unique<uint8_t>();
   }
 
@@ -94,7 +100,9 @@ class DmaPath {
  private:
   static constexpr uint64_t kTargetPa = 4ull << 30, kTablePa = 0x1000;
   std::array<uint32_t, 4096> regs_{};
-  std::array<uint64_t, 1024> tables_{};
+  std::array<uint64_t, iova::kMaxTablePages * 512> tables_{};   // L1 + L2 + L3 table pages (512 descriptors each)
+  std::array<uint64_t, iova::kMaxTablePages> tablePas_{};
+  std::array<uint64_t, (2u << 20) / kIovaPageBytes> pagePas_{};
   RoutePlan route_;
   iova::Window window_;
   std::unique_ptr<uint8_t> target_;

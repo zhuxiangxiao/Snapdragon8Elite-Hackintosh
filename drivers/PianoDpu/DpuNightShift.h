@@ -6,7 +6,11 @@
 
 namespace pianodpu::pcc {
 
-constexpr unsigned kPanelDspps = 0x3;
+// Strictly admit dual-pipe 2-LM (0x3) and quad-pipe 4-LM (0xf) panel DSPP masks.
+constexpr bool validPanelDspps(uint32_t dspps)
+{
+  return dspps == 0x3u || dspps == 0xfu;
+}
 
 class NightShift {
  public:
@@ -92,12 +96,15 @@ class NightShift {
 };
 
 struct PanelPcc {
+  uint32_t dspps = 0;   // panel DSPP mask this baseline was captured under (0x3: 2-LM, 0xf: 4-LM)
   Program dspp[kDsppCount]{};
 };
 
 inline bool same(const PanelPcc &a, const PanelPcc &b)
 {
-  for (unsigned d = 0; d < 2; ++d) {
+  if (a.dspps != b.dspps) return false;
+  for (unsigned d = 0; d < kDsppCount; ++d) {
+    if (!((a.dspps | b.dspps) & (1u << d))) continue;
     if (a.dspp[d].enabled != b.dspp[d].enabled) return false;
     for (unsigned o = 0; o < 3; ++o)
       for (unsigned i = 0; i < 3; ++i)
@@ -109,8 +116,10 @@ inline bool same(const PanelPcc &a, const PanelPcc &b)
 template <class Io>
 bool capturePanelPcc(Io &io, const LivePath &p, PanelPcc &base)
 {
-  if (!p.ok || p.dspps != kPanelDspps) return false;
-  for (unsigned d = 0; d < 2; ++d) {
+  if (!p.ok || !validPanelDspps(p.dspps)) return false;
+  base.dspps = p.dspps;
+  for (unsigned d = 0; d < kDsppCount; ++d) {
+    if (!((p.dspps >> d) & 1u)) continue;
     Program &program = base.dspp[d];
     program.enabled = io.rd(pccReg(d, 0)) & 1u;
     // Enabling PCC could activate offsets left in a bypassed block.
@@ -126,7 +135,9 @@ inline PanelPcc nightShiftPrograms(const PanelPcc &base, const NightShift &state
 {
   if (state.neutral()) return base;
   PanelPcc result;
-  for (unsigned d = 0; d < 2; ++d) {
+  result.dspps = base.dspps;
+  for (unsigned d = 0; d < kDsppCount; ++d) {
+    if (!((base.dspps >> d) & 1u)) continue;
     Matrix baseMatrix = identity();
     if (base.dspp[d].enabled) {
       for (unsigned o = 0; o < 3; ++o)
@@ -147,7 +158,9 @@ template <class Io>
 NightShiftApply updateNightShift(Io &io, const LivePath &path, const PanelPcc &wanted, PanelPcc &last, bool replay)
 {
   NightShiftApply update;
-  if (!path.ok || path.dspps != kPanelDspps || (!replay && same(wanted, last))) return update;
+  if (!path.ok || !validPanelDspps(path.dspps) || wanted.dspps != path.dspps ||
+      (!replay && same(wanted, last)))
+    return update;
   update.attempted = true;
   update.result = applyPrograms(io, path, wanted.dspp);
   if (update.result.ok) last = wanted;
