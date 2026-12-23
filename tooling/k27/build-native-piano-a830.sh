@@ -31,7 +31,7 @@ if [ -n "${PIANO_GPU_NO_FIRMWARE:-}" ]; then
 elif [ -n "${PIANO_GPU_PINS_FILE:-}" ]; then
   fw_args+=(--auto-pins --pins-file "$PIANO_GPU_PINS_FILE" --profile "${PIANO_GPU_FW_PROFILE:?Set PIANO_GPU_FW_PROFILE with PIANO_GPU_PINS_FILE}")
 fi
-python3 "$D/tooling/k27/stage-piano-gpu-firmware.py" "${fw_args[@]}"
+python3 "$D/tooling/k27/stage-piano-gpu-firmware.py" ${fw_args[@]+"${fw_args[@]}"}
 # PIANO_A830_HOST_TESTS: 1 always, 0 never, auto (default) when the driver sources, the kits or the test runner changed since the last
 # pass (out/native-kexts/PianoA830/host-tests/stamp): the image build links PianoA830 every time.
 HT=${PIANO_A830_HOST_TESTS:-auto}

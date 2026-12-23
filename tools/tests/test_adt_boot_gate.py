@@ -463,5 +463,70 @@ class Fat32AndAdtBounds(unittest.TestCase):
             gates.adt_properties(b"\x01\x00\x00\x00")
 
 
+class PianoAdtInvariantsAndPatch0020(unittest.TestCase):
+    def _build_device_tree_adt(self, root_uuid: str, owner_uuid: str = "00000000-0000-0000-0000-000000000000",
+                               include_wifi: bool = True) -> bytes:
+        chosen_props = [
+            ("name", b"chosen\0"),
+            ("owner-systemos-uuid", owner_uuid.encode("ascii") + b"\0"),
+            ("root-matching", f"<dict><string>{root_uuid}</string></dict>\0".encode("ascii")),
+        ]
+        if include_wifi:
+            chosen_props.append(("mac-address-wifi0", bytes.fromhex("020011223344")))
+        root_props = [
+            ("name", b"device-tree\0"),
+            ("serial-number", b"SYNTHSERIAL01\0"),
+            ("mlb-serial-number", b"SYNTHMLB012345678\0"),
+        ]
+        return pack((root_props, [(chosen_props, [])]))
+
+    def test_adt_invariants_legacy_and_adr001_and_env_override(self):
+        import os
+        inv = load_module("check_piano_adt_invariants_test", TOOLS / "check-piano-adt-invariants.py")
+        old_env = os.environ.get("PIANO_ROOT_UUID")
+        try:
+            os.environ.pop("PIANO_ROOT_UUID", None)
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                legacy_p = td_path / "legacy.adt"
+                legacy_p.write_bytes(self._build_device_tree_adt("54F9EA64-FF63-466F-B480-8406EF108E21"))
+                self.assertEqual(inv.check_invariants(legacy_p), 0)
+
+                # Packed boot image with ADR-001 macos-vg UUID at non-zero 4-byte aligned offset and missing wifi_mac.
+                vg_adt = self._build_device_tree_adt("44862903-2EB4-4C18-9221-7F2DA976B285", include_wifi=False)
+                packed_p = td_path / "boot-packed.img"
+                packed_p.write_bytes(b"\xaa" * 512 + vg_adt + b"\x55" * 128)
+                self.assertEqual(inv.check_invariants(packed_p), 0)
+
+                # Unknown root UUID fails.
+                bad_p = td_path / "bad.adt"
+                bad_p.write_bytes(self._build_device_tree_adt("11111111-2222-3333-4444-555555555555"))
+                self.assertEqual(inv.check_invariants(bad_p), 1)
+
+                # Explicit PIANO_ROOT_UUID override enforces custom UUID and rejects default UUIDs.
+                custom_uuid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+                os.environ["PIANO_ROOT_UUID"] = custom_uuid
+                self.assertEqual(inv.check_invariants(legacy_p), 1)
+                custom_p = td_path / "custom.adt"
+                custom_p.write_bytes(self._build_device_tree_adt(custom_uuid))
+                self.assertEqual(inv.check_invariants(custom_p), 0)
+        finally:
+            if old_env is None:
+                os.environ.pop("PIANO_ROOT_UUID", None)
+            else:
+                os.environ["PIANO_ROOT_UUID"] = old_env
+
+    def test_k273_patches_0018_to_0020_and_adt_script_executable(self):
+        import os
+        adt_script = TOOLS / "check-piano-adt-invariants.py"
+        self.assertTrue(os.access(adt_script, os.X_OK))
+        for name in (
+            "0021-k273-launch-constraint-data-getters.patch",
+            "0022-k273-dt-platform-preserve-nvram-options.patch",
+        ):
+            patch_file = REPO / "k27" / "patches" / "k273" / name
+            self.assertTrue(patch_file.is_file(), f"missing {name}")
+
+
 if __name__ == "__main__":
     unittest.main()

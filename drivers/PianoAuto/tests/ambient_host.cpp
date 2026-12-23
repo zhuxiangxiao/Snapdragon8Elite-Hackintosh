@@ -219,8 +219,70 @@ static void test_trim()
               "kept across invalidation and re-entry, pending before a target, none while manual, faulted or off)\n");
 }
 
+static void test_android_brightness()
+{
+  // 1. Verify IEEE CRC-32 of serialized little-endian (DBV, code) pairs matches PA_SDR_MAP_CRC.
+  uint32_t crc = 0xffffffffu;
+  const size_t nPoints = sizeof(pa_sdr_points) / sizeof(pa_sdr_points[0]);
+  for (size_t i = 0; i < nPoints; ++i) {
+    if (i > 0) {
+      CHECK(pa_sdr_points[i][0] > pa_sdr_points[i - 1][0]);
+      CHECK(pa_sdr_points[i][1] >= pa_sdr_points[i - 1][1]);
+    }
+    const uint8_t raw[4] = {
+      uint8_t(pa_sdr_points[i][0] & 0xffu), uint8_t(pa_sdr_points[i][0] >> 8),
+      uint8_t(pa_sdr_points[i][1] & 0xffu), uint8_t(pa_sdr_points[i][1] >> 8),
+    };
+    for (uint8_t b : raw) {
+      crc ^= b;
+      for (int bit = 0; bit < 8; ++bit)
+        crc = (crc >> 1) ^ ((crc & 1u) ? 0xedb88320u : 0u);
+    }
+  }
+  CHECK((crc ^ 0xffffffffu) == PA_SDR_MAP_CRC);
+
+  // 2. Endpoint clamping and monotonicity across 0..650 nits (16.16 fixed point) and 0..2047 codes.
+  CHECK(pa_sdr_code(0) == PA_SDR_MIN_CODE && pa_sdr_code(2u << 16) == PA_SDR_MIN_CODE);
+  CHECK(pa_sdr_code(PA_SDR_MAX_FIXED) == PA_SDR_MAX_CODE && pa_sdr_code(650u << 16) == PA_SDR_MAX_CODE);
+  CHECK(pa_full_code(0) == PA_SDR_MIN_CODE && pa_full_code(2u << 16) == PA_SDR_MIN_CODE);
+  CHECK(pa_full_code(PA_SDR_MAX_FIXED) == PA_HBM_MAX_CODE && pa_full_code(650u << 16) == PA_HBM_MAX_CODE);
+
+  uint16_t prevSdr = 0, prevFull = 0;
+  for (uint32_t fixed = 0; fixed <= (620u << 16); fixed += 1024u) {
+    const uint16_t sc = pa_sdr_code(fixed);
+    const uint16_t fc = pa_full_code(fixed);
+    CHECK(sc >= prevSdr && sc >= PA_SDR_MIN_CODE && sc <= PA_SDR_MAX_CODE);
+    CHECK(fc >= prevFull && fc >= PA_SDR_MIN_CODE && fc <= PA_HBM_MAX_CODE);
+    prevSdr = sc;
+    prevFull = fc;
+  }
+
+  uint32_t prevSdrFixed = 0, prevFullFixed = 0, prevLinSdr = 0, prevLinFull = 0;
+  for (uint16_t code = 0; code <= PA_HBM_MAX_CODE; ++code) {
+    const uint32_t sf = pa_sdr_fixed_for_code(code);
+    const uint32_t ff = pa_full_fixed_for_code(code);
+    const uint32_t ls = pa_sdr_linear_fixed(PA_SDR_MIN_CODE, code);
+    const uint32_t lf = pa_full_linear_fixed(PA_SDR_MIN_CODE, code);
+    CHECK(sf >= prevSdrFixed && ff >= prevFullFixed && ls >= prevLinSdr && lf >= prevLinFull);
+    prevSdrFixed = sf;
+    prevFullFixed = ff;
+    prevLinSdr = ls;
+    prevLinFull = lf;
+    if (code >= PA_SDR_MIN_CODE && code <= PA_HBM_MAX_CODE) {
+      const uint16_t rtFull = pa_full_code(ff);
+      // Upstream quantized pa_full_code maps flat low-nits LUT steps (<= 19 codes) idempotently.
+      CHECK((rtFull > code ? rtFull - code : code - rtFull) <= 19);
+      CHECK(pa_full_code(pa_full_fixed_for_code(rtFull)) == rtFull);
+    }
+  }
+  CHECK(pa_sdr_linear_fixed(PA_SDR_MIN_CODE, PA_SDR_MAX_CODE) == PA_SDR_MAX_FIXED);
+  CHECK(pa_full_linear_fixed(PA_SDR_MIN_CODE, PA_HBM_MAX_CODE) == PA_SDR_MAX_FIXED);
+  std::printf("PASS AndroidBrightness: CRC %#x, SDR/HBM monotonicity, round-trip and linear bounds\n", PA_SDR_MAP_CRC);
+}
+
 int main()
 {
+  test_android_brightness();
   test_ladder();
   test_modes();
   test_chain();
