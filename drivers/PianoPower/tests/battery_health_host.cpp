@@ -57,6 +57,15 @@ static CFMutableDictionaryRef serialized(const pianopower::BatteryValues &v) {
                                                  kCFPropertyListMutableContainers, nullptr, nullptr);
   CHECK(result); CFRelease(bytes); d->release(); return result;
 }
+static CFMutableDictionaryRef serializedBank(const pianopower::BatteryValues &v) {
+  Dictionary *d = pianopower::batteryBankProperties<Dictionary, String>(v, number);
+  if (!d) return nullptr;
+  CFDataRef bytes = CFPropertyListCreateData(nullptr, d->cf, kCFPropertyListBinaryFormat_v1_0, 0, nullptr);
+  CHECK(bytes);
+  auto result = (CFMutableDictionaryRef)CFPropertyListCreateWithData(nullptr, bytes,
+                                                 kCFPropertyListMutableContainers, nullptr, nullptr);
+  CHECK(result); CFRelease(bytes); d->release(); return result;
+}
 static CFMutableDictionaryRef data(CFMutableDictionaryRef props) {
   auto d = get(props, "BatteryData");
   return d && CFGetTypeID(d) == CFDictionaryGetTypeID() ? (CFMutableDictionaryRef)d : nullptr;
@@ -103,7 +112,11 @@ int main() {
   CHECK(v.healthStop == 80 && v.healthResume == 75 && v.healthEnabled && v.healthApplied);
   auto props = serialized(v); CHECK(props);
   auto d = data(props); CHECK(d);
-  CHECK(integer(props, "ID") == 0 && integer(props, "FeatureFlags") == 1024);
+  CHECK(integer(props, "ID") == 0 && integer(props, "BankCount") == 1 && integer(props, "FeatureFlags") == 1024);
+  auto bankProps = serializedBank(v); CHECK(bankProps);
+  auto bankData = data(bankProps); CHECK(bankData);
+  CHECK(integer(bankProps, "ID") == 0 && CFEqual(bankData, d));
+  CFRelease(bankProps);
   CHECK(integer(d, "RemainingCapacity") == 4750 && integer(d, "MaxCapacity") == 8781);
   CHECK(integer(d, "AppleRawMaxCapacity") == 8781);
   CHECK(integer(d, "DesignCapacity") == 9200 && integer(d, "NominalChargeCapacity") == 8781);
@@ -162,5 +175,8 @@ int main() {
   writes = 0; copy = serialized(v); CHECK(copy); CFRelease(copy); unsigned totalWrites = writes;
   for (unsigned i = 1; i <= totalWrites; ++i) { writes = 0; failWrite = i; CHECK(!serialized(v)); }
   failWrite = 0;
-  std::puts("battery_health_host: publisher schema and conditional healthy replay passed (storage assumed; UI unqualified)");
+  writes = 0; copy = serializedBank(v); CHECK(copy); CFRelease(copy); unsigned bankWrites = writes;
+  for (unsigned i = 1; i <= bankWrites; ++i) { writes = 0; failWrite = i; CHECK(!serializedBank(v)); }
+  failWrite = 0;
+  std::puts("battery_health_host: publisher schema, AppleSmartBatteryBank, and conditional healthy replay passed (storage assumed; UI unqualified)");
 }

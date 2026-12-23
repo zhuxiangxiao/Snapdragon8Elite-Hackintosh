@@ -22,12 +22,12 @@ inline bool healthPackReady(const BatteryValues &v)
 // The kernel uses OS collections; host tests use real CF collections and serialize
 // this exact schema before decoding it as powerd and SPPowerReporter do.
 template <class Dictionary, class String, class NumberWriter>
-Dictionary *batteryHealthProperties(const BatteryValues &v, NumberWriter number)
+Dictionary *batteryHealthDataDict(const BatteryValues &v, NumberWriter number)
 {
   if (!healthPackReady(v)) return nullptr;
-  Dictionary *props = Dictionary::withCapacity(3), *data = Dictionary::withCapacity(11);
+  Dictionary *data = Dictionary::withCapacity(11);
   String *serial = String::withCString(kLogicalBatterySerial);
-  bool ok = props && data && serial;
+  bool ok = data && serial;
   if (ok) {
     ok = data->setObject("Serial", serial);
     ok = number(data, "RemainingCapacity", v.rawMah, 32) && ok;
@@ -40,14 +40,44 @@ Dictionary *batteryHealthProperties(const BatteryValues &v, NumberWriter number)
     ok = number(data, "AverageCurrent", uint64_t(int64_t(v.amperageMa)), 32) && ok;
     ok = number(data, "FullyCharged", v.full ? 1 : 0, 32) && ok;
     if (v.temperatureValid) ok = number(data, "Temperature", uint64_t(int64_t(v.temperatureCenti)), 32) && ok;
+  }
+  if (serial) serial->release();
+  if (!ok && data) { data->release(); data = nullptr; }
+  return data;
+}
+
+template <class Dictionary, class String, class NumberWriter>
+Dictionary *batteryHealthProperties(const BatteryValues &v, NumberWriter number)
+{
+  if (!healthPackReady(v)) return nullptr;
+  Dictionary *props = Dictionary::withCapacity(4);
+  Dictionary *data = batteryHealthDataDict<Dictionary, String>(v, number);
+  bool ok = props && data;
+  if (ok) {
     ok = number(props, "ID", 0, 32) && ok; // one logical aggregate, matching the existing source
+    ok = number(props, "BankCount", 1, 32) && ok;
     ok = number(props, "FeatureFlags", kPackNominalHealthMetric, 64) && ok;
     ok = props->setObject("BatteryData", data) && ok;
   }
-  if (serial) serial->release();
   if (data) data->release();
   if (!ok && props) { props->release(); props = nullptr; }
   // PF status, auth, dates, Qmax and precomputed UI health are not gauge measurements we have.
+  return props;
+}
+
+template <class Dictionary, class String, class NumberWriter>
+Dictionary *batteryBankProperties(const BatteryValues &v, NumberWriter number)
+{
+  if (!healthPackReady(v)) return nullptr;
+  Dictionary *props = Dictionary::withCapacity(2);
+  Dictionary *data = batteryHealthDataDict<Dictionary, String>(v, number);
+  bool ok = props && data;
+  if (ok) {
+    ok = number(props, "ID", 0, 32) && ok;
+    ok = props->setObject("BatteryData", data) && ok;
+  }
+  if (data) data->release();
+  if (!ok && props) { props->release(); props = nullptr; }
   return props;
 }
 

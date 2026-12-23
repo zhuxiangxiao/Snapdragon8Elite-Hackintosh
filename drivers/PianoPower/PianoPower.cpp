@@ -2217,7 +2217,7 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     }
   }
   AdapterReal real;
-  if (fPolicyOn && piano_contract_fresh(&fContract, nowMs())) {
+  if (fPolicyOn && piano_contract_display_fresh(&fContract, nowMs())) {
     real.ok = real.pd = true;
     real.mv = int32_t(fContract.mv);
     real.ma = int32_t(piano_charge_adapter_ma(&fLink.st, fContract.ma, fContract.source_ma));
@@ -2242,7 +2242,8 @@ void PianoPower::publishBattery(uint64_t t, const PortState *port)
     // Independent power evidence keeps AC connected while charge is stopped,
     // even if this round's Type-C observer did not answer.
     const uint64_t now = nowMs();
-    const bool ucsiPower = piano_contract_status_fresh(&fContract, now) &&
+    const bool ucsiPower = (piano_contract_status_fresh(&fContract, now) ||
+                            piano_contract_status_display_fresh(&fContract, now)) &&
                            fContract.connected && fContract.sink;
     const bool busPower = piano_mca_has(&fMca, McaBusVoltage) && fMca.value[McaBusVoltage] >= 4000000;
     if (!ownBusNow && (ucsiPower || busPower)) v.external = v.chargeCapable = true;

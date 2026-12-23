@@ -1692,6 +1692,14 @@ static void detached(const PianoChargeConfig *c, const PianoChargeInput *in, Pia
     kick_reset(s, 1);   /* a stop of a restart in force is lifted below with any stop of ours */
     s->attached = 0;
     s->type = -1;
+    s->contract_ok = 0;
+    s->contract_recheck = 0;
+    s->contract_transition = 0;
+    s->contract_generation = 0;
+    s->contract_restore_generation = 0;
+    s->contract_notify_seen = 0;
+    s->contract_notify_since = 0;
+    s->notify_holds = 0;
     s->hv = PIANO_CHG_HV_OFF;
     s->hv_pps = s->pps_acked = s->pps_failed = 0;
     s->hv_qc = 0;
@@ -2031,6 +2039,14 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
                                               strict_hv(c, in, s, p, &t, now, charge_ok);
     const int hv_on = s->hv == PIANO_CHG_HV_ON && hv_ma;
     if (c->strict_contract) s->contract_ok = (uint8_t)strict_contract(in);   /* T-14b: what a notification hold may keep */
+    if (c->strict_contract && s->contract_recheck && !hv_on &&
+        s->contract_ok && !s->contract_transition &&
+        !volt_raised(s) && !(s->pending & (1u << PIANO_CHG_S_VOLT)) &&
+        in->contract_mv < HV_5V_MAX_MV &&
+        (in->valid & PIANO_CHG_IN_BUS) &&
+        in->bus_mv >= ONLINE_MV && in->bus_mv < HV_5V_MAX_MV) {
+        s->contract_recheck = 0;
+    }
     p->hv = s->hv;
     uint32_t icl;
     if (hv_on) {

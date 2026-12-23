@@ -148,6 +148,16 @@ static void invalidation() {
     auto previousSeq=p.c.seq; auto previousUpdated=p.c.updated_ms; auto previousWrites=p.writes;
     assert(p.c.valid && p.c.status_valid && p.c.notify_pending && p.c.generation==gen && p.c.pdos && p.c.ma);
     assert(!piano_contract_fresh(&p.c, p.now));
+    assert(piano_contract_display_fresh(&p.c, p.now));
+    assert(!piano_contract_display_fresh(&p.c, p.now + 15001));
+    const auto savedNotifyMs = p.c.notify_ms;
+    p.c.connector_event = 1;
+    assert(piano_contract_display_fresh(&p.c, p.now));
+    assert(!piano_contract_display_fresh(&p.c, savedNotifyMs + PIANO_CONTRACT_REVERIFY_MS + 1));
+    p.c.notify_ms = 0;
+    assert(!piano_contract_display_fresh(&p.c, p.now));
+    p.c.notify_ms = savedNotifyMs;
+    p.c.connector_event = 0;
     assert(p.step()==2); // delayed final ACK_COMPLETE notification: CCI only, no new GET/ACK
     assert(p.c.valid && !p.c.notify_pending && p.c.stage==PianoContractIdle);
     assert(p.c.generation==gen && p.c.seq==previousSeq && p.c.updated_ms==previousUpdated && p.writes==previousWrites);
@@ -348,6 +358,9 @@ static void asynchronousNonPd() {
         piano_contract_put32(notify+8,PIANO_CONTRACT_NOTIFY);
         assert(piano_contract_receive(&p.c,p.now,notify,24)==1);
         assert(!piano_contract_status_fresh(&p.c, p.now));
+        assert(!piano_contract_display_fresh(&p.c, p.now));  // non-PD keeps PD display_fresh false (so real.pd stays false)
+        assert(piano_contract_status_display_fresh(&p.c, p.now));
+        assert(!piano_contract_status_display_fresh(&p.c, p.c.updated_ms + 15001));
         p.cciConnector=1; p.snapshots=0;
         for(unsigned i=0;i<100 && p.c.seq==seq+1;++i) assert(p.step()>=0);
         assert(p.c.seq==seq+2 && p.c.generation==gen && !p.c.pd && p.c.status_valid);
@@ -364,4 +377,29 @@ static void asynchronousNonPd() {
     uint8_t request[544]; assert(!piano_contract_next(&stuck.c,deadline,request));
     assert(stuck.c.quarantined && stuck.c.last_error==PIANO_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
 }
-int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
+static void displayFreshAcrossNotifyHold() {
+    Ppm p;
+    p.complete();
+    assert(p.c.valid && p.c.connected && p.c.sink && p.c.pd);
+    assert(piano_contract_status_fresh(&p.c,p.now) && piano_contract_display_fresh(&p.c,p.now) &&
+           piano_contract_status_display_fresh(&p.c,p.now));
+    uint8_t notify[24]={};
+    piano_contract_put32(notify,PIANO_CONTRACT_OWNER);
+    piano_contract_put32(notify+8,PIANO_CONTRACT_NOTIFY);
+    assert(piano_contract_receive(&p.c,p.now,notify,24)==1 && p.c.notify_pending);
+    // Policy gate freezes on notify_pending, while UI/AC display freshness holds steady up to FRESH_MS.
+    assert(!piano_contract_status_fresh(&p.c,p.now));
+    assert(piano_contract_display_fresh(&p.c,p.now) && piano_contract_status_display_fresh(&p.c,p.now));
+    assert(piano_contract_display_fresh(&p.c,p.c.updated_ms+15000) &&
+           piano_contract_status_display_fresh(&p.c,p.c.updated_ms+15000));
+    assert(!piano_contract_display_fresh(&p.c,p.c.updated_ms+15001) &&
+           !piano_contract_status_display_fresh(&p.c,p.c.updated_ms+15001));
+    // Connector change event holds display freshness only within PIANO_CONTRACT_REVERIFY_MS grace, then drops.
+    p.c.connector_event=1;
+    assert(piano_contract_display_fresh(&p.c,p.now) && piano_contract_status_display_fresh(&p.c,p.now));
+    assert(!piano_contract_display_fresh(&p.c,p.c.notify_ms+PIANO_CONTRACT_REVERIFY_MS+1) &&
+           !piano_contract_status_display_fresh(&p.c,p.c.notify_ms+PIANO_CONTRACT_REVERIFY_MS+1));
+    p.c.notify_ms=0;
+    assert(!piano_contract_display_fresh(&p.c,p.now) && !piano_contract_status_display_fresh(&p.c,p.now));
+}
+int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); displayFreshAcrossNotifyHold(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, display vs status freshness, fresh non-PD refresh/events and timeout quarantine PASS"); }

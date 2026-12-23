@@ -138,16 +138,22 @@ class AppleSmartBattery : public IOPMPowerSource {
 
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 
-// powerd 27.3 matches this class and ID=0; a BatteryData property on the power
-// source alone cannot satisfy that lookup. This is the same logical A+B pack.
+// powerd 27.3 matches AppleSmartBatteryPack ID=0 and iterates BankCount (1) child
+// AppleSmartBatteryBank entries via IOObjectConformsTo(..., "AppleSmartBatteryBank").
 class AppleSmartBatteryPack : public IOService {
   OSDeclareDefaultStructors(AppleSmartBatteryPack)
 };
 OSDefineMetaClassAndStructors(AppleSmartBatteryPack, IOService)
 
+class AppleSmartBatteryBank : public IOService {
+  OSDeclareDefaultStructors(AppleSmartBatteryBank)
+};
+OSDefineMetaClassAndStructors(AppleSmartBatteryBank, IOService)
+
 namespace {
 AppleSmartBattery *gBattery;
 AppleSmartBatteryPack *gHealthPack;
+AppleSmartBatteryBank *gHealthBank;
 
 bool healthNumber(OSDictionary *dict, const char *key, uint64_t value, unsigned bits)
 {
@@ -161,8 +167,10 @@ void updateHealthPack(AppleSmartBattery *battery, const BatteryValues &v)
 {
   OSDictionary *props = batteryHealthProperties<OSDictionary, OSString>(v, healthNumber);
   if (!props) return; // keep the last complete sample across a transient invalid health report
+  const bool firstPublish = (gHealthPack == nullptr);
   AppleSmartBatteryPack *pack = gHealthPack;
-  if (!pack) {
+  AppleSmartBatteryBank *bank = gHealthBank;
+  if (firstPublish) {
     pack = OSTypeAlloc(AppleSmartBatteryPack);
     if (!pack || !pack->init() || !pack->attach(battery)) {
       IOLog("PianoPower: battery: FAILED to create the health pack\n");
@@ -170,23 +178,44 @@ void updateHealthPack(AppleSmartBattery *battery, const BatteryValues &v)
       props->release();
       return;
     }
+    bank = OSTypeAlloc(AppleSmartBatteryBank);
+    if (!bank || !bank->init() || !bank->attach(pack)) {
+      IOLog("PianoPower: battery: FAILED to create the health bank\n");
+      OSSafeReleaseNULL(bank);
+      pack->detach(battery);
+      pack->release();
+      props->release();
+      return;
+    }
   }
+  OSObject *dataObj = props->getObject("BatteryData");
   bool ok = true;
-  if (!gHealthPack) {
+  if (firstPublish) {
     ok = pack->setProperty("ID", props->getObject("ID")) &&
+         pack->setProperty("BankCount", props->getObject("BankCount")) &&
          pack->setProperty("FeatureFlags", props->getObject("FeatureFlags"));
+    if (ok && bank)
+      ok = bank->setProperty("ID", props->getObject("ID"));
   }
-  ok = ok && pack->setProperty("BatteryData", props->getObject("BatteryData"));
+  ok = ok && pack->setProperty("BatteryData", dataObj);
+  if (ok && bank)
+    ok = bank->setProperty("BatteryData", dataObj);
   props->release();
   if (!ok) {
     IOLog("PianoPower: battery: FAILED to publish the health pack properties\n");
-    if (!gHealthPack) { pack->detach(battery); pack->release(); }
+    if (firstPublish) {
+      if (bank) { bank->detach(pack); bank->release(); }
+      pack->detach(battery); pack->release();
+    }
     return;
   }
-  if (!gHealthPack) {
+  if (firstPublish) {
+    // Register child bank first so powerd never enumerates AppleSmartBatteryPack with 0 bank children.
+    bank->registerService();
+    gHealthBank = bank;
     pack->registerService(); // ready before the source is registered or its update notification is sent
     gHealthPack = pack;
-    IOLog("PianoPower: battery: ps-health: AppleSmartBatteryPack ID=0 published (nominal metric)\n");
+    IOLog("PianoPower: battery: ps-health: AppleSmartBatteryPack ID=0 BankCount=1 (AppleSmartBatteryBank ID=0) published (nominal metric)\n");
   }
 }
 }
