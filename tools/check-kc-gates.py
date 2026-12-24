@@ -63,6 +63,8 @@ COALESCE_SYMBOLS = ("_native_adreno_sqe_firmware_image",
                     "_native_adreno_sqe_firmware_image_size")
 # Mirrors tooling/k27/coalesce-weak.py's nlist filters.
 MH_MAGIC_64 = 0xfeedfacf
+MH_FILESET = 12
+LC_FILESET_ENTRY = 0x80000035
 LC_SYMTAB = 2
 N_STAB, N_EXT, N_TYPE, N_SECT, N_WEAK_DEF = 0xe0, 0x01, 0x0e, 0x0e, 0x0080
 
@@ -394,6 +396,19 @@ def gate6a_adt_boot_properties(adt):
         problems.append("/chosen:root-matching missing or without IOMedia")
     if not props.get(("/chosen", "piano-boot-args-ram")):
         problems.append("/chosen:piano-boot-args-ram missing or empty")
+    # The darwinboot adoption placeholders (optional; when present they must be the
+    # exact zero-filled sizes; adopted mode requires the excluded one).
+    for _name, _size in (("darwinboot-memory-excluded", 256), ("darwinboot-memory-outside", 1024),
+                         ("darwinboot-dram-banks", 256)):
+        _value = props.get(("/chosen", _name))
+        if _value is not None and (len(_value) != _size or _value != bytes(_size)):
+            problems.append(f"/chosen:{_name} must be a zero-filled {_size}-byte placeholder")
+    _boot_args = props.get(("/chosen", "piano-boot-args-ram"))
+    if _boot_args and b"piano-mem-mode=adopted" in _boot_args:
+        _excluded = props.get(("/chosen", "darwinboot-memory-excluded"))
+        if _excluded is None or len(_excluded) != 256:
+            problems.append("piano-mem-mode=adopted requires /chosen:darwinboot-memory-excluded"
+                           " to be a 256-byte placeholder")
     nvram = props.get(("/chosen", "nvram-proxy-data"))
     if nvram is not None:
         if len(nvram) != 65536 or nvram[:4] != b"3VVN":
@@ -670,12 +685,52 @@ def _prelink_entry_count(kc):
     return None
 
 
+def _fileset_kernel_cpusubtype(kc):
+    """(root cpusubtype, com.apple.kernel entry cpusubtype) when `kc` is a real
+    MH_FILESET collection carrying a com.apple.kernel entry; None for anything else
+    (synthetic fixtures) so the caller skips the check. The same '<QQI' walk
+    tooling/k27/kc-space.py and the k27 tree's scripts/fileset_kc.py use: the entry
+    command's va/fileoff/name_at at cmd+8, the bundle name at cmd+name_at."""
+    if len(kc) < 32 or struct.unpack_from('<I', kc, 0)[0] != MH_MAGIC_64:
+        return None
+    _magic, _cpu, root_cpusubtype, filetype, count, _sizeofcmds = struct.unpack_from('<6I', kc, 0)
+    if filetype != MH_FILESET:
+        return None
+    offset = 32
+    for _ in range(count):
+        if offset + 8 > len(kc):
+            break
+        cmd, size = struct.unpack_from('<II', kc, offset)
+        if size == 0:
+            break
+        if cmd == LC_FILESET_ENTRY and offset + 28 <= len(kc) and size >= 28:
+            _va, fileoff, name_at = struct.unpack_from('<QQI', kc, offset + 8)
+            start = offset + name_at
+            if 0 <= start <= offset + size:
+                name = kc[start:offset + size].split(b'\0', 1)[0]
+                if name == b'com.apple.kernel' and fileoff + 12 <= len(kc):
+                    entry_cpusubtype, = struct.unpack_from('<I', kc, fileoff + 8)
+                    return root_cpusubtype, entry_cpusubtype
+        offset += size
+    return None
+
+
 def gate4_kext_integrity(kc, kc_log_text=None, min_keeping=MIN_KEEPING_DEFAULT):
     found = {m.decode() for m in BUNDLE_ID_RE.findall(kc)}
     missing = sorted(MANDATORY_BUNDLES - found)
     details = [f"unique com.unixnu.driver.* bundles={len(found)} (need >=29), "
                f"missing_mandatory={missing or 'none'}"]
     ok = len(found) >= 29 and not missing
+    fileset_cpusubtypes = _fileset_kernel_cpusubtype(kc)
+    if fileset_cpusubtypes is not None:
+        root_cpusubtype, kernel_cpusubtype = fileset_cpusubtypes
+        if root_cpusubtype != kernel_cpusubtype:
+            details.append(f"cpusubtype mismatch: expected (fileset root) 0x{root_cpusubtype:x}, "
+                           f"actual (com.apple.kernel) 0x{kernel_cpusubtype:x}")
+            ok = False
+        else:
+            details.append(f"cpusubtype aligned (fileset root and com.apple.kernel both "
+                           f"0x{root_cpusubtype:x})")
     if kc_log_text is not None:
         vtables = [ln for ln in kc_log_text.splitlines() if "vtable check" in ln]
         bad_vtables = [ln for ln in vtables if not re.search(r'\b0 problem slots\b', ln)]

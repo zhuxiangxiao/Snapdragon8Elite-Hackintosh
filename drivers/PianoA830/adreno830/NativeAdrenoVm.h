@@ -97,6 +97,12 @@ extern "C" volatile uint32_t native_adreno_gpu_mem_reserve_mib;    /* the render
 /* UniXNU-piano (2026-12-11, r11.3): the per-process mapped-bytes cap of every client but the render server (0: 2048 MiB). The board
  * may set it from piano-gpu-mem-proc-cap-mib; defined in NativeAdrenoVm.cpp. */
 extern "C" volatile uint32_t native_adreno_gpu_mem_proc_cap_mib;
+/* UniXNU-piano: the BoAlloc wired soft caps (piano-gpu-mem-alloc-cap-mib / the global non-render cap) and the unique physical
+ * surface accounting (piano-gpu-mem-unique-surface); the board's probe reads the boot-args, the initial values serve host tests and
+ * boot before it. Defined in NativeAdrenoVm.cpp. */
+extern "C" volatile uint32_t native_adreno_gpu_mem_alloc_cap_mib;
+extern "C" volatile uint32_t native_adreno_gpu_mem_unique_surface;
+extern "C" volatile uint64_t native_adreno_gpu_non_render_wired_bytes;
 extern "C" volatile uint32_t native_adreno_gpu_pt_audit_s;         /* the tick audits the tables every N s (0: only on request) */
 /* Stage B.3 (r9.14): opt-in ARMv8 SMMU L2 2 MiB block hugepages (piano-gpu-pt-2m=1, default 0). */
 extern "C" volatile uint32_t native_adreno_pt_2m;
@@ -113,6 +119,10 @@ enum : uint64_t {NativeAdrenoVmPagedCapDefault=UINT64_C(7168)<<20,NativeAdrenoVm
     NativeAdrenoVmPagedRenderOverDefault=UINT64_C(512)<<20,NativeAdrenoProcCapDefault=UINT64_C(2048)<<20,
     /* UniXNU-piano (GPU-PAGED P1b): one tick's trim work under the VM lock, and the bytes of one step (64 level-3 tables) */
     NativeAdrenoVmPagedTrimBudgetUs=500,NativeAdrenoVmPagedTrimSlice=UINT64_C(128)<<20};
+/* UniXNU-piano: the BoAlloc wired soft caps: the per-process default in MiB (proc_cap 5632 + 512 MiB of headroom) and the global
+ * non-render default in bytes. piano-gpu-mem-alloc-cap-mib=0 turns the per-process cap off. */
+enum : uint32_t {NativeAdrenoAllocCapDefaultMib=6144};
+enum : uint64_t {NativeAdrenoGlobalAllocCapDefault=UINT64_C(8192)<<20};
 struct NativeAdrenoVmPagedConfig {
     unsigned input_bits=36,output_bits=40;   /* the context's: 36 bits = the 64 GiB aperture */
     uint64_t aperture=0;                     /* the space is [0, aperture) */
@@ -133,6 +143,7 @@ struct NativeAdrenoVmPagedStats {
     uint64_t l2_blocks=0,l2_blocks_peak=0,l2_splits=0;
     /* Stage B.5 (r9.16): huge2m admission figures for the pt4 row (why l2b may stay 0 on a real tablet). */
     uint64_t huge2m_en=0,huge2m_try=0,huge2m_ok=0,huge2m_fallback=0,huge2m_quar=0,huge2m_skip_wc=0,huge2m_skip_size=0,huge2m_live_bytes=0;
+    uint64_t unique_mapped=0,non_render_wired=0,l2_promotions=0;
 };
 /* Coherence level (ARCHITECTURE 4.14.1, 3.6 pagani-gpu-coherent): 0 every GPU mapping non-cacheable; 1 GPU-read-only imports
  * write-back inner-shareable (needs V9a); 2 also GPU-written imports and own BOs a client maps write-back (CachedCoherent, needs
@@ -186,6 +197,7 @@ class NativeAdrenoVm final {
     size_t capacity_=0,lower_count_=0,upper_count_=0,objects_=0;
     uint64_t rs_bytes_=0;   /* r11.3: the render server's share of bytes_ (paged mode) */
     uint64_t bytes_=0;   /* bytes of every live mapping (own, pooled, imported, scanout): the MEM row's vm */
+    uint64_t unique_bytes_=0;   /* UniXNU-piano: bytes of every physical page mapped once (the alias index's 0->1 transitions; the unique caps count it) */
     unsigned budget_=0;
     uint64_t next_handle_=1;
     bool attached_=false,poisoned_=false,distrust_write_combined_=false,coherent_walk_=false;
@@ -263,8 +275,9 @@ class NativeAdrenoVm final {
     PagedState::AliasBucket *aliasFind(uint32_t key) const;
     bool aliasHasAll(const NativeAdrenoMemory *) const;
     IOReturn growAlias(const NativeAdrenoMemory *);
-    void aliasRecord(const NativeAdrenoMemory *,unsigned cls2);
-    void aliasDrop(const NativeAdrenoMemory *);
+    uint64_t aliasRecord(const NativeAdrenoMemory *,unsigned cls2);
+    uint64_t aliasDrop(const NativeAdrenoMemory *);
+    uint64_t aliasNewBytes(const NativeAdrenoMemory *) const;
     uint64_t findConflictIova(uint64_t physical,unsigned mine) const;
     void releaseAliasState();
     IOReturn preflightPaged(const NativeAdrenoMemory *,uint64_t,unsigned,unsigned,unsigned) const;
@@ -374,6 +387,7 @@ public:
     bool attached() const {return attached_;}
     size_t objectCount() const {return objects_;}
     uint64_t mappedBytes() const {return __atomic_load_n(&bytes_,__ATOMIC_RELAXED);}   /* read without the VM lock (status row) */
+    uint64_t uniqueMappedBytes() const {return __atomic_load_n(&unique_bytes_,__ATOMIC_RELAXED);}   /* the physical pages mapped once (status row) */
     size_t spanCount() const {return lower_count_+upper_count_;}
     NativeAdrenoVmResult lastResult() const {return result_;}
     unsigned bank() const {return bank_;}

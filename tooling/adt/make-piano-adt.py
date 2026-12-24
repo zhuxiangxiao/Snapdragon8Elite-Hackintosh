@@ -24,7 +24,7 @@ The [arm-io.*] nodes of configs/k27-gop-display.toml go under /arm-io: /arm-io/g
   (paired with /chosen/nvram-raw = 0, which IONVRAMV3Handler requires), PIANO_SOC_NAME (environment or this file) or
   --soc-name overrides product-soc-name.
   The exported PIANO_* environment wins over the file; values are never printed and the public tomls keep their defaults.
-Environment: UNIXNU_RESEARCH (default ~/Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research).
+Environment: UNIXNU_RESEARCH (default the repository's unixnu-research/, i.e. DEVICE / 'unixnu-research').
 """
 import argparse
 import contextlib
@@ -47,23 +47,34 @@ except ModuleNotFoundError:
     sys.modules['tomllib'] = tomllib
 
 DEVICE = Path(__file__).resolve().parents[2]
-RESEARCH = Path(os.environ.get('UNIXNU_RESEARCH', Path.home() / 'Downloads/XiaomiPad8Pro-Ubuntu/unixnu-research'))
+RESEARCH = Path(os.environ.get('UNIXNU_RESEARCH', DEVICE / 'unixnu-research'))
 
 # The DRAM ranges: dts/piano.dts and configs/board.toml carry the 13 GiB run 0x8c0000000..0xc00000000; generate() caps an
 # owned-memory request at min(0x540000000, payload dram_size), so the 21 GiB tier needs both grown to 0x540000000.
 DRAM_13G = 0x340000000
 DRAM_21G = '0x540000000'
+DRAM_21G_INT = 0x540000000
+DRAM_22G = '0x580000000'
 
 
 def dram_size_for(owned_memory_size):
     """The payload dram_size an owned-memory request needs: None keeps the DTS/board's 13 GiB range (a 9 or 13 GiB window
     fits inside it unchanged); above it, the whole 0x540000000 range."""
+    if owned_memory_size > DRAM_21G_INT:
+        return DRAM_22G
     return DRAM_21G if owned_memory_size > DRAM_13G else None
 
 
 def dram_grow_command(dtb):
     """fdtput growing the temporary dtb's /memory@8c0000000 to 0x8c0000000 + 0x540000000 (two-cell size)."""
     return ['fdtput', '-t', 'x', str(dtb), '/memory@8c0000000', 'reg', '8', 'c0000000', '5', '40000000']
+
+
+
+def dram_grow_22g_command(dtb):
+    """fdtput growing the temporary dtb's /memory@8c0000000 to 0x880000000 + 0x580000000
+    (two-cell size; the adopted 22 GiB window's base and span)."""
+    return ['fdtput', '-t', 'x', str(dtb), '/memory@8c0000000', 'reg', '8', '80000000', '5', '80000000']
 
 
 def unixnu_modules():
@@ -396,6 +407,8 @@ def main():
     p.add_argument('--ram-window', type=lambda v: int(v, 0), help='bytes, 2 MiB steps, 256 MiB to 21 GiB')
     p.add_argument('--extra-ram', action='store_true',
                    help='add the 384-byte /chosen/piano-extra-ram placeholder for DarwinBoot GPU and region0 pools')
+    p.add_argument('--memory-adoption', action='store_true',
+                   help='inject the three /chosen darwinboot adoption placeholders (the 22 GiB adopted window)')
     p.add_argument('--bt-address-file', type=Path, help='the unit Bluetooth address (default: private/bluetooth-address if present)')
     p.add_argument('--no-bt-address', action='store_true', help='no /arm-io/piano-bt node')
     # The OS line's identity table: configs/k273-adt.toml is the 27.3 native line's (Mac17,11 -- the default;
@@ -434,8 +447,12 @@ def main():
     if a.vmm_present is not None:
         config['adt']['defaults']['u32']['vmm-present'] = a.vmm_present
     if a.ram_window is not None:
-        if not 0x10000000 <= a.ram_window <= 0x53fe00000 or a.ram_window % 0x200000:
-            raise SystemExit('--ram-window must be 256 MiB to 21 GiB minus 2 MiB in 2 MiB steps')
+        if a.memory_adoption:
+            if not 0x10000000 <= a.ram_window <= 0x57fe00000 or a.ram_window % 0x200000:
+                raise SystemExit('--ram-window must be 256 MiB to 22 GiB minus 2 MiB in 2 MiB steps')
+        else:
+            if not 0x10000000 <= a.ram_window <= 0x53fe00000 or a.ram_window % 0x200000:
+                raise SystemExit('--ram-window must be 256 MiB to 21 GiB minus 2 MiB in 2 MiB steps')
         config['payload']['adt']['owned_memory_size'] = hex(a.ram_window)
     # The per-unit identity overrides (None keeps the toml's truthful defaults: DVMPIANO001, Snapdragon 8 Elite, Mac17,11).
     serial, mlb, rom, soc, _prefix = identity_values(a)
@@ -458,7 +475,10 @@ def main():
     if owned:
         grown = dram_size_for(int(owned, 0) if isinstance(owned, str) else int(owned))
         if grown:
-            subprocess.run(dram_grow_command(dtb), check=True)
+            if grown == DRAM_22G:
+                subprocess.run(dram_grow_22g_command(dtb), check=True)
+            else:
+                subprocess.run(dram_grow_command(dtb), check=True)
             config['payload']['dram_size'] = grown
     extra = []
     if a.gop_display:
@@ -483,6 +503,10 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from adt_extra_ram import add_extra_ram
         tree = add_extra_ram(tree)
+    if a.memory_adoption:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from adt_extra_ram import add_memory_adoption_placeholders
+        tree = add_memory_adoption_placeholders(tree)
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_bytes(tree)
     injected = ([what for what, on in (('root serial-number', serial is not None),
@@ -495,6 +519,7 @@ def main():
           f'{", with the GpuAddon slot" if a.addon else ""}'
           f'{", with /arm-io/piano-bt (a private Bluetooth address)" if address else ""}'
           f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
+          f'{", with the /chosen darwinboot adoption placeholders" if a.memory_adoption else ""}'
           f'{", with per-unit identity (" + ", ".join(injected) + ")" if injected else ""}')
 
 

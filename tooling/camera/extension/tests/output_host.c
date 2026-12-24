@@ -160,16 +160,17 @@ static void discontinuity(void)
 int main(void)
 {
   PianoOutputFormat native = pianoOutputFormat(816, 459, 0), compat = pianoOutputFormat(816, 459, 1);
-  assert(native.width == 816 && native.height == 459 && native.minFps == 15 && native.maxFps == 15);
+  assert(native.width == 816 && native.height == 459 && native.minFps == 15 && native.maxFps == 30);
   assert(compat.width == 640 && compat.height == 480 && compat.minFps == 15 && compat.maxFps == 30);
   assert(pianoOutputDurationValid(0, 2, 30));
-  assert(!pianoOutputDurationValid(0, 1, 30));
+  assert(pianoOutputDurationValid(0, 1, 30));
   assert(pianoOutputDurationValid(1, 1, 15) && pianoOutputDurationValid(1, 1, 24));
   assert(pianoOutputDurationValid(1, 1, 30) && pianoOutputDurationValid(1, 1001, 30000));
   assert(!pianoOutputDurationValid(1, 1, 31) && !pianoOutputDurationValid(1, 1, 14));
   assert(!pianoOutputDurationValid(1, INT64_MAX, INT32_MAX));
   assert(!pianoOutputDurationValid(1, -1, 30) && !pianoOutputDurationValid(1, 1, 0));
-  assert(!pianoOutputDurationValid(2, 1, 15));
+  assert(pianoOutputDurationValid(2, 1, 15));
+  assert(!pianoOutputDurationValid(7, 1, 15));
   geometry(816, 459, 640, 480, 0, 60, 640, 360);
   geometry(1020, 768, 640, 480, 1, 0, 638, 480);
   geometry(816, 459, 816, 459, 0, 0, 816, 459);

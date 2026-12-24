@@ -1,0 +1,22 @@
+diff --git a/EXTERNAL_HEADERS/TrustCache/Types.h b/EXTERNAL_HEADERS/TrustCache/Types.h
+--- a/EXTERNAL_HEADERS/TrustCache/Types.h
++++ b/EXTERNAL_HEADERS/TrustCache/Types.h
+@@ -249,6 +249,9 @@
+     /* Most first party trust cache types are loadable ones */
+     kTCQueryTypeLoadable = 0x02,
+ 
++    /* macOS 27.3 secondary loadable trust cache chain (+0x8 in mutableRT) */
++    kTCQueryTypeSecondaryLoadable = 0x03,
++
+     kTCQueryTypeTotal,
+ };
+ 
+@@ -294,6 +297,8 @@
+ typedef struct _TrustCacheMutableRuntime {
+     /* Loadable trust caches on the system */
+     TrustCache_t *loadableTCHead;
++    /* macOS 27.3 libTrustCache secondary mutable chain head (+0x8) */
++    TrustCache_t *secondaryLoadableTCHead;
+ } TrustCacheMutableRuntime_t;
+ 
+ /* Data structure expected to be stored within immutable memory */

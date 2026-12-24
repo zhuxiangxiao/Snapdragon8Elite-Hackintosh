@@ -185,6 +185,62 @@ int main ()
   }
   // native-ufs-suspend=0 and native-ufs-ahit absent (today's): nothing here ever held the queue, entered Hibern8 or set AHIT.
   assert (!gHostHeld && gHoldWaits == 0 && m.enterCommands == 0 && reg (0x18) == 0 && gPower.suspends == 0);
+  // A write past one command's kXferMax splits into kDataMax chunks through the slot's data area: no bad-argument refusal,
+  // one WRITE(10) per chunk, and the model keeps the last command's data area (its bytes and the command count).
+  reset ();
+  assert (hostStoreOpen (100, 512));
+  static std::array<uint8_t, 288 * 4096> src;
+  src.fill (0x5a);
+  assert (hostWrite4k (0, 100, 288, src.data ()) == kIOReturnSuccess);
+  assert (m.doorbells == 9);   // 288 blocks = 9 chunks of 32
+  unsigned writeEvents = 0;
+  for (const auto &event : m.events) writeEvents += event == "write";
+  assert (writeEvents == 9);
+  assert (m.written.size () == 32 * 4096 &&
+          std::all_of (m.written.begin (), m.written.end (), [] (uint8_t x) { return x == 0x5a; }));
+  const uint8_t *lastCmd = m.device.data () + ufsSlotUcdOffset (m.lastSlot) + 16;
+  assert (lastCmd[0] == 0x2a && lastCmd[1] == 0);   // WRITE(10), no FUA
+  assert (lastCmd[2] == 0 && lastCmd[3] == 0 && lastCmd[4] == 1 && lastCmd[5] == 0x64);   // the last chunk at LBA 356
+  assert (lastCmd[7] == 0 && lastCmd[8] == 32);   // 32 blocks = 128 KiB per chunk
+  // The live flag ORs in across chunks: a chunk that completed through the slot's data area leaves it as it was; the next
+  // chunk, zero copy from the caller's page and rung but not completed, ORs it in (the entry reset happens once, never per chunk).
+  for (Fault f : { Fault::Timeout, Fault::Fatal }) {
+    for (bool write : { false, true }) {
+      reset ();
+      uint8_t *second = stage + 32 * 4096;
+      gTestDmaStage = second;
+      assert (hostStoreOpen (100, 512));
+      bool liveFlag = false;
+      m.onBlockCommand = [f] (uint8_t, const uint8_t *, uint8_t *) { if (m.fault == Fault::None) m.fault = f; };
+      const auto result = write ? hostWrite4k (0, 100, 33, stage, true, &liveFlag) : hostRead4k (0, 100, 33, stage, &liveFlag);
+      m.onBlockCommand = nullptr;
+      assert (result != kIOReturnSuccess && liveFlag);
+      assertQuarantined ();
+    }
+  }
+  // A single chunk zero copy from the caller's page, rung and not completed, ORs the live flag in from a false start.
+  for (Fault f : { Fault::Timeout, Fault::Fatal }) {
+    for (bool write : { false, true }) {
+      reset (f);
+      gTestDmaStage = stage;
+      assert (hostStoreOpen (100, 64));
+      bool liveFlag = false;
+      const auto result = write ? hostWrite4k (0, 100, 1, stage, true, &liveFlag) : hostRead4k (0, 100, 1, stage, &liveFlag);
+      assert (result != kIOReturnSuccess && liveFlag);
+      assertQuarantined ();
+    }
+  }
+  // A multi-chunk request whose first chunk is not zero copy fails fast through the data area: the loop does not run on
+  // (one doorbell), the flag stays as the entry reset left it, and the transport is quarantined.
+  for (bool write : { false, true }) {
+    reset (Fault::Timeout);
+    gTestDmaStage = stage;
+    assert (hostStoreOpen (100, 512));
+    bool liveFlag = false;
+    const auto result = write ? hostWrite4k (0, 100, 33, stage, false, &liveFlag) : hostRead4k (0, 100, 33, stage, &liveFlag);
+    assert (result == kIOReturnTimeout && !liveFlag && m.doorbells == 1);
+    assertQuarantined ();
+  }
   // RPMB well-known LU 0xC4 (non-quarantining): UFS 3.x + UFS 2.x descriptors, SPO/SPI frames, unit-attention retry, and fault isolation.
   {
     reset ();

@@ -9,7 +9,7 @@
 #          says which it took: a DHCP lease with Internet Sharing, or fe80::...: the interface is added as its scope)
 # ACCOUNT  the tablet's account: DESK_SSH_USER, else this Mac's user name
 # -n       print the ssh command instead of running it (DESK_SSH_MAC=<another interface's MAC> with it: a test without the tablet)
-# The key is out/desk-dev/id_ed25519 (made once by tooling/k27/build-desktop-images.sh desk-dev, the public half in the image). The
+# The key is out/desk-dev/id_ed25519 (generated once locally, the public half staged in the image). The
 # Mac's end of the link is the interface with MAC 02:50:49:41:4e:03 (usb-console.py --list names it); for a 169.254 address ssh is
 # bound to it (-B): macOS routes 169.254/16 to its primary interface (Wi-Fi), not to the cable, and a socket bound to the cable's
 # address takes the route scoped to it. The tablet's host keys are new each boot (its Data is volatile), so none is kept or checked:
@@ -22,7 +22,7 @@ while getopts a:u:n o; do
 done
 shift $((OPTIND - 1))
 key=$D/out/desk-dev/id_ed25519
-[ -f "$key" ] || { echo "desk-ssh: no $key (tooling/k27/build-desktop-images.sh desk-dev makes it)" >&2; exit 1; }
+[ -f "$key" ] || { echo "desk-ssh: no $key (generate an ed25519 key pair at $key first)" >&2; exit 1; }
 ether=${DESK_SSH_MAC:-02:50:49:41:4e:03} mac=
 for i in $(ifconfig -l); do
   ifconfig "$i" 2> /dev/null | grep -q "ether $ether" && { mac=$i; break; }

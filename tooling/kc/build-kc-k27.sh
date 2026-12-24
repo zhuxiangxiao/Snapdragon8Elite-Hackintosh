@@ -92,6 +92,9 @@ python3 "${KC_BUILDER:-k27/kc-build27-piano.py}" "$KC_LINK_INPUT" "$KERNEL" "$OU
 grep -E "problem|wrote" "${OUT%.bin}.log" | cut -c1-120
 grep -q "^native placement ($KC_NATIVE_PLACEMENT)" "${OUT%.bin}.log" \
   || echo "note: the k27 tree's KC builder lacks patches/k27-kc/0001: native kexts placed first fit in link order (patches/k27-kc/README.md)"
+# The builder can leave the com.apple.kernel entry's cpusubtype off the fileset root's; align it in place before
+# anything measures or hashes the KC (tools/check-kc-gates.py gate 4 enforces the same equality).
+python3 "$PIANO_REPO/tooling/kc/align-kc-cpusubtype.py" "$OUT"
 python3 "$PIANO_REPO/tooling/k27/kc-space.py" "$OUT" --brief || true
 python3 "$PIANO_REPO/tooling/k27/check-native-kexts.py" "$PIANO_REPO" --kc-log "${OUT%.bin}.log" || { rm -f "$OUT"; exit 2; }
 # KC_COMPACT_LINKEDIT=1 (the 27.3 line: tooling/k273/build-k273-image.sh): only the kept entries' symbols in __LINKEDIT

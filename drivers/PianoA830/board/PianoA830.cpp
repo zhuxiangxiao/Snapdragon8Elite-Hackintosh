@@ -1590,7 +1590,7 @@ int sysctlGpuPaged(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 // ---- GPU-PAGED P1 (adreno830/NativeAdrenoVm.h paged mode; private P1-GATE.md) ----------------------------------------------------
 // piano-gpu-mem=paged (read at probe, before S3): no BO pool, tables on demand, one record per mapping; piano-gpu-mem-cap-mib and
 // piano-gpu-mem-ws-reserve-mib (0: 7168 / 1536); piano-gpu-pt-audit=N (the tick audits every N s; 0: only on request).
-// machdep.piano_gpu_pt (read-only): the mode, then the paged VM's figures (NativeAdrenoPagedLine rows 1-4).
+// machdep.piano_gpu_pt (read-only): the mode, then the paged VM's figures (NativeAdrenoPagedLine rows 1-5).
 // machdep.piano_gpu_pt_audit (root, write 1): the whole table tree audited now against the records (EIO when it finds a fault).
 bool gpuMemPagedArg()
 {
@@ -1603,7 +1603,7 @@ int sysctlGpuPt(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   if(req->newptr)return EPERM;
   NativeAdrenoVmPagedStats s{};
   if(NativeAdrenoVm *vm=NativeAdrenoGpuContextVm())vm->pagedStats(&s);
-  for(unsigned row=0;row<5;++row) {
+  for(unsigned row=0;row<6;++row) {
     char line[200];
     const int count=NativeAdrenoPagedLine(row,s,line,sizeof(line)-1);
     if(count<=0)break;
@@ -2436,6 +2436,8 @@ IOService *PianoA830::probe(IOService *provider, SInt32 *score)
   __atomic_store_n(&native_adreno_gpu_mem_cap_mib, bootArg("piano-gpu-mem-cap-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_mem_reserve_mib, bootArg("piano-gpu-mem-ws-reserve-mib", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_mem_proc_cap_mib, bootArg("piano-gpu-mem-proc-cap-mib", 0), __ATOMIC_RELEASE);  // r11.3: 0 = 2048
+  __atomic_store_n(&native_adreno_gpu_mem_alloc_cap_mib, bootArg("piano-gpu-mem-alloc-cap-mib", NativeAdrenoAllocCapDefaultMib), __ATOMIC_RELEASE);  // 0 = off
+  __atomic_store_n(&native_adreno_gpu_mem_unique_surface, bootArg("piano-gpu-mem-unique-surface", 1) != 0 ? 1u : 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_gpu_pt_audit_s, bootArg("piano-gpu-pt-audit", 0), __ATOMIC_RELEASE);
   __atomic_store_n(&native_adreno_pt_2m, bootArg("piano-gpu-pt-2m", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);
   NativeAdrenoMemory::setHuge2mUser(__atomic_load_n(&native_adreno_pt_2m, __ATOMIC_ACQUIRE) != 0);

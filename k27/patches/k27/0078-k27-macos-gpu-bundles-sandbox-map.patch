@@ -335,8 +335,7 @@ index 2992727..da49a5a 100644
  	MAC_CHECK(vnode_check_access, cred, vp, mac_vnode_label(vp), mask);
  	VFS_KERNEL_DEBUG_END1(29, vp);
  	return error;
-@@ -2178,9 +2408,20 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
- 	cred = vfs_context_ucred(ctx);
+@@ -2179,10 +2409,21 @@ mac_vnode_check_open(vfs_context_t ctx, struct vnode *vp, int acc_mode)
  	if (!mac_cred_check_enforce(cred)) {
  		return 0;
  	}
@@ -356,6 +355,8 @@ index 2992727..da49a5a 100644
 +				continue;
 +			}
  			if (piano_ck_sandbox_allow != 0 &&
+ 			    (acc_mode & (O_CREAT | FWRITE)) != 0 &&
+ 			    piano_ck_is_sandbox_policy(mpc) &&
 @@ -2241,6 +2487,11 @@ mac_vnode_check_readdir(vfs_context_t ctx, struct vnode *dvp)
  		return 0;
  	}

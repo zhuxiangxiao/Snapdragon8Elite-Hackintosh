@@ -56,7 +56,7 @@ int main(void)
     assert(!applyTargets(nil, YES, read, set) && reads == 0 && writes == 0);
     // nil is never inferred to be a genuinely absent history by automatic mode.
     assert(!applyTargets(front, NO, read, set) && writes == 0);
-    map = both(@[]); assert(applyTargets(front, NO, read, set) && writes == 2);
+    map = both(@[]); assert(applyTargets(front, NO, read, set) && writes == 7);
     assert(checkTargets(read, app));
     unsigned before = writes;
     assert(applyTargets(front, NO, read, set) && writes == before);
@@ -65,7 +65,7 @@ int main(void)
 
     // A current synthetic choice is replaceable. Older history may be retained by AVFoundation.
     map = both(history(PIANO_PATTERN_ID.lowercaseString));
-    assert(applyTargets(front, NO, read, set) && writes == before + 2); before = writes;
+    assert(applyTargets(front, NO, read, set) && writes == before + 7); before = writes;
     // A deliberate rear choice, including older history entries, survives automatic login policy.
     NSArray *rear = @[history(PIANO_REAR_ID)[0], history(PIANO_PATTERN_ID)[0]];
     map = both(rear); NSDictionary *unchanged = [map copy];
@@ -74,7 +74,7 @@ int main(void)
     map = both(history(@"fixture-disconnected-real-camera")); unchanged = [map copy];
     assert(applyTargets(front, NO, read, set) && writes == before && [map isEqual:unchanged]);
     // Only the explicit operation intentionally changes a real selected camera.
-    assert(applyTargets(front, YES, read, set) && writes == before + 2); before = writes;
+    assert(applyTargets(front, YES, read, set) && writes == before + 7); before = writes;
 
     for (id invalid in @[@YES, @"unknown", @{}, @[@{}],
         @[@{@"CreatorID":@"fixture", @"DeviceUID":PIANO_PATTERN_ID}],
@@ -101,7 +101,7 @@ int main(void)
     map = both(@[]); assert(checkTargets(read, app));
     map = both(history(PIANO_REAR_ID)); assert(!checkTargets(read, app));
     apps[qtChoice] = PIANO_FRONT_ID; assert(!checkTargets(read, app));             // Photo Booth still holds the rear
-    map[historyKey(@"com.apple.PhotoBooth")] = history(PIANO_FRONT_ID); assert(checkTargets(read, app));
+    for (NSString *domain in targetDomains()) map[historyKey(domain)] = history(PIANO_FRONT_ID); assert(checkTargets(read, app));   // every target front now
     apps[qtChoice] = PIANO_FRONT_ID.lowercaseString; assert(checkTargets(read, app));
     map = both(history(PIANO_FRONT_ID)); apps[qtChoice] = PIANO_REAR_ID; assert(!checkTargets(read, app));   // the app's choice wins
     apps[qtChoice] = @""; assert(checkTargets(read, app));

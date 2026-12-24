@@ -35,6 +35,7 @@ static inline int NativeAdrenoPagedLine(unsigned row,const NativeAdrenoVmPagedSt
     case 4:return snprintf(out,size,"pt4: h2m en %llu try %llu ok %llu fb %llu quar %llu skip_wc %llu skip_sz %llu live %lluM",
         u64(s.huge2m_en),u64(s.huge2m_try),u64(s.huge2m_ok),u64(s.huge2m_fallback),u64(s.huge2m_quar),u64(s.huge2m_skip_wc),
         u64(s.huge2m_skip_size),u64(s.huge2m_live_bytes>>20));
+    case 5:return snprintf(out,size,"pt5: uniq %lluM wired %lluM l2_prom %llu",u64(s.unique_mapped>>20),u64(s.non_render_wired>>20),u64(s.l2_promotions));
     default:return 0;
     }
 }

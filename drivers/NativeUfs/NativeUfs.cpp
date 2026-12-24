@@ -29,6 +29,7 @@ extern const uint8_t verified_root_key[];
 #include <IOKit/IOBSD.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
+#include <kern/thread_call.h>   // the engine's deferred delivery, timeout watchdog and recovery thread calls
 #include <machine/machine_routines.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -44,10 +45,14 @@ extern const uint8_t verified_root_key[];
 #include <stdarg.h>
 #include <PianoPowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include <PianoDiskIdentity.h>    // UniXNU-piano: the windows as internal UFS disks to diskutil (piano-disk-identity)
+#include <Sm8750SmmuLock.h>       // UniXNU-piano: the apps-SMMU owner lock serializing the shared register window
 #include "GccUfs.h"
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
 #include "SmmuTakeover.h"
+#include "UfsAsyncQueue.h"   // the 31+1 slot async engine, the retry policy and the hibern8 error rule
+#include "UfsCpuQos.h"       // the CPU exit-latency QoS hold (the port below wires it to the kernel's idle hold)
+#include "UfsReset.h"        // the clean-room controller reset and re-establishment (the error handler's chain)
 
 SYSCTL_DECL (_machdep);
 
@@ -414,6 +419,8 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
 }
 static uintptr_t gExtraSmmu, gExtraCb;
 static unsigned gExtraBank;
+// The storage stream's SMMU stream-match slot and context bank (set once at bring-up; all ones until then).
+static unsigned gUfsSmmuSlot = 0xffffffffU;
 
 static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,
                               uint64_t dma, uint64_t bytes)
@@ -423,70 +430,84 @@ static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, u
     panic ("NATIVE_UFS smmu: map failed");
   }
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
-  // UniXNU-piano: piano's firmware leaves SID 0x60's exact entry (mask 0) on translation bank 1 (s2cr 1, 2026-11-11); the planner
-  // accepts only PKX110's bank 0 (s2cr 0) for it. Present piano's entry as that one, so it is redirected to the bypass bank the same way.
+  // UniXNU-piano: piano's firmware leaves SID 0x60's exact entry (mask 0) on translation bank 1 (s2cr 1, 2026-11-11);
+  // the planner migrates a transferable mapping as it is, so this read-side log only records what the firmware left.
   auto planRead = [smmu, stream](unsigned offset) {
     uint32_t value = read32 (smmu, offset);
-    if (stream == 0x60 && offset >= 0xc00 && offset < 0xe00 && (value & ~0xffU) == 0 &&
+    if (stream == 0x60 && offset >= 0xc00 && offset < 0xe00 && (value & ~0xffU) == 0 && value &&
         read32 (smmu, 0x800 + (offset - 0xc00)) == 0x80000060U) {
       static bool logged;
-      if (!logged && value) {
+      if (!logged) {
         const unsigned pages = 1U << (((read32 (smmu, 0x24) >> 28) & 7) + 1);
         IOLog ("NativeUfs: SID 0x60 found on bank %u (sctlr %x cbar %x cba2r %x); redirecting it\n", value, read32 (smmu, (pages + value) * 4096),
                read32 (smmu, 0x1000 + 4 * value), read32 (smmu, 0x1800 + 4 * value));
         logged = true;
       }
-      return 0U;
     }
     return value;
   };
-  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, planRead);
-#else
-  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });
 #endif
-  gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);
-  gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
-  gRootDiagnostic.smmuSlot = plan.slot;
-  if (plan.error) {
-    rootStage ("SMMU planning");
-    IOLog ("NativeUfs: SMMU plan for stream %#x: %s (slot %u smr %x s2cr %x idr0 %x idr1 %x)\n", stream, plan.error, plan.slot,
-           plan.smr, plan.s2cr, read32 (smmu, 0x20), read32 (smmu, 0x24));
-    gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
-    gRootDiagnostic.smr = plan.smr; gRootDiagnostic.s2cr = plan.s2cr;
-    rootDiagnosticFailure (plan.error);
-    panic ("NATIVE_UFS smmu: %s slot=%u smr=%x s2cr=%x", plan.error, plan.slot, plan.smr, plan.s2cr);
-  }
-  unsigned bank = plan.bank, index = plan.slot;
-  uintptr_t cb = smmu + (plan.pages + bank) * 4096;
-  const char *failure = configureUfsSmmu (plan, stream,
-    [smmu](unsigned offset) { return read32 (smmu, offset); },
-    [smmu](unsigned offset, uint32_t value) {
-      write32 (smmu, offset, value);
-      __asm__ volatile ("dsb sy" ::: "memory");
-    });
+  uintptr_t cb = 0;
+  uint32_t smr = 0, s2cr = 0, cbar = 0, sctlr = 0;
+  unsigned bank = 0, index = 0;
+  const char *failure = nullptr;
+  {
+    // The apps SMMU is shared with the display, USB and video streams: only the pure register window, the TLB sync
+    // and the readback run under the owner lock (the map above completed outside it).
+    Sm8750AppsSmmuGuard smmuGuard (0x55465330u);
+    if (!smmuGuard.held) {
+      panic ("NATIVE_UFS smmu: apps SMMU lock timeout (owner=%#x)",
+             __atomic_load_n (&sm8750_apps_smmu_owner, __ATOMIC_ACQUIRE));
+    }
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
-  // UniXNU-piano (from the SM8750 UniXNU ports): the bypass entry takes effect only after a global TLB sync.
-  if (!failure) {
-    uint64_t deadline;
-    uint32_t tlbStatus = 0;
-    clock_interval_to_deadline (100, kMillisecondScale, &deadline);
-    if (!syncUfsSmmu (
-        [smmu](unsigned offset) { return read32 (smmu, offset); },
-        [smmu](unsigned offset, uint32_t value) {
-          write32 (smmu, offset, value);
-          __asm__ volatile ("dsb sy" ::: "memory");
-        }, [&]() { return mach_absolute_time () >= deadline; }, tlbStatus))
-      failure = "SMMU TLB sync timeout";
-  }
+    UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, planRead);
+#else
+    UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });
 #endif
-  uint32_t smr = read32 (smmu, 0x800 + 4 * index), s2cr = read32 (smmu, 0xc00 + 4 * index);
-  uint32_t cbar = read32 (smmu, 0x1000 + 4 * bank), sctlr = read32 (cb, 0x0);
+    gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);
+    gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
+    gRootDiagnostic.smmuSlot = plan.slot;
+    if (plan.error) {
+      rootStage ("SMMU planning");
+      IOLog ("NativeUfs: SMMU plan for stream %#x: %s (slot %u smr %x s2cr %x idr0 %x idr1 %x)\n", stream, plan.error, plan.slot,
+             plan.smr, plan.s2cr, read32 (smmu, 0x20), read32 (smmu, 0x24));
+      gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
+      gRootDiagnostic.smr = plan.smr; gRootDiagnostic.s2cr = plan.s2cr;
+      rootDiagnosticFailure (plan.error);
+      panic ("NATIVE_UFS smmu: %s slot=%u smr=%x s2cr=%x", plan.error, plan.slot, plan.smr, plan.s2cr);
+    }
+    bank = plan.bank; index = plan.slot;
+    cb = smmu + (plan.pages + bank) * 4096;
+    failure = configureUfsSmmu (plan, stream,
+      [smmu](unsigned offset) { return read32 (smmu, offset); },
+      [smmu](unsigned offset, uint32_t value) {
+        write32 (smmu, offset, value);
+        __asm__ volatile ("dsb sy" ::: "memory");
+      });
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+    // UniXNU-piano (from the SM8750 UniXNU ports): the bypass entry takes effect only after a global TLB sync.
+    if (!failure) {
+      uint64_t deadline;
+      uint32_t tlbStatus = 0;
+      clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+      if (!syncUfsSmmu (
+          [smmu](unsigned offset) { return read32 (smmu, offset); },
+          [smmu](unsigned offset, uint32_t value) {
+            write32 (smmu, offset, value);
+            __asm__ volatile ("dsb sy" ::: "memory");
+          }, [&]() { return mach_absolute_time () >= deadline; }, tlbStatus))
+        failure = "SMMU TLB sync timeout";
+    }
+#endif
+    smr = read32 (smmu, 0x800 + 4 * index), s2cr = read32 (smmu, 0xc00 + 4 * index);
+    cbar = read32 (smmu, 0x1000 + 4 * bank), sctlr = read32 (cb, 0x0);
+    gRootDiagnostic.smr = smr; gRootDiagnostic.s2cr = s2cr;
+    gRootDiagnostic.cbar = cbar; gRootDiagnostic.sctlr = sctlr;
+    gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
+    gRootDiagnostic.cba2r = read32 (smmu, 0x1800 + 4 * bank);
+  }
   IOLog ("NativeUfs: SMMU stream %#x -> slot %u bank %u: smr %x s2cr %x cbar %x sctlr %x%s%s\n", stream, index, bank, smr, s2cr, cbar, sctlr,
          failure ? ": " : "", failure ? failure : "");
-  gRootDiagnostic.smr = smr; gRootDiagnostic.s2cr = s2cr;
-  gRootDiagnostic.cbar = cbar; gRootDiagnostic.sctlr = sctlr;
-  gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
-  gRootDiagnostic.cba2r = read32 (smmu, 0x1800 + 4 * bank);
   if (failure) {
     rootStage ("SMMU readback");
     gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
@@ -497,6 +518,136 @@ static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, u
   report[0] = index | (bank << 16);
   report[1] = cbar;
   report[2] = sctlr;
+}
+
+// The command path's cache maintenance (defined below with its hooks); declared here for the stage-1 setup above it.
+namespace { void cacheCivac (const void *start, size_t length); }
+
+// SID 0x60's stage-1 coherent stream (the default): a pure L0/L1 identity table (512 x 1 GiB WB-RWA ISH
+// blocks) programmed into the stream's context bank, so the CPU's and the SMMU's views of every DMA buffer share one
+// attribute and the per-command cache maintenance is replaced by the two barriers (RootCommands.h). The map, the
+// table allocation and the clean run outside the owner lock; only the register window, the check translation and the
+// TLB sync run under it.
+static void configureStorageStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,
+                                    uint64_t dma, uint64_t bytes)
+{
+  uintptr_t smmu = mapPhys (0x15000000ULL, kUfsSmmuMapBytes, keep);
+  if (!smmu) {
+    panic ("NATIVE_UFS smmu: map failed");
+  }
+  // 16K-page safe: the size rounds up to the kernel's page size; the walk reads only the table's first 8192 bytes.
+  const vm_size_t tableBytes = round_page (static_cast<vm_size_t> (8192));
+  static IOBufferMemoryDescriptor *table = nullptr;
+  if (!table) {
+    table = IOBufferMemoryDescriptor::inTaskWithOptions (
+      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+      static_cast<IOOptionBits> (kIOMemoryMapperNone), tableBytes, 4096);
+  }
+  if (!table) {
+    panic ("NATIVE_UFS smmu: identity table allocation");
+  }
+  uint64_t *entry = reinterpret_cast<uint64_t *> (table->getBytesNoCopy ());
+  IOByteCount contiguous = 0;
+  const uint64_t tablePhys = table->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
+  if (!entry || !tablePhys || (tablePhys & 4095) || contiguous < tableBytes) {
+    panic ("NATIVE_UFS smmu: identity table physical");
+  }
+  const uint32_t idr2 = read32 (smmu, 0x28);
+  const unsigned ias = ufsSmmuAddressBits (idr2 & 15);
+  if (ias < 32 || ias > 48) {
+    panic ("NATIVE_UFS smmu: address width %u unsupported", ias);
+  }
+  const uint64_t ttbr0Phys = buildUfsStage1IdentityTable (entry, tablePhys, ias);
+  cacheCivac (entry, 8192);
+  unsigned bank = 0, index = 0;
+  uint32_t sctlrValue = 0x67U;
+  {
+    // The apps SMMU is shared with the display, USB and video streams: only the pure register window, the check
+    // translation and the TLB sync run under the owner lock.
+    Sm8750AppsSmmuGuard smmuGuard (0x55465330u);
+    if (!smmuGuard.held) {
+      panic ("NATIVE_UFS smmu: apps SMMU lock timeout (owner=%#x)",
+             __atomic_load_n (&sm8750_apps_smmu_owner, __ATOMIC_ACQUIRE));
+    }
+    const auto readGr = [smmu] (unsigned offset) { return read32 (smmu, offset); };
+    const auto writeGr = [smmu] (unsigned offset, uint32_t value) {
+      write32 (smmu, offset, value);
+      __asm__ volatile ("dsb sy" ::: "memory");
+    };
+    UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, readGr);
+    if (plan.error) {
+      rootStage ("SMMU planning");
+      IOLog ("NativeUfs: SMMU plan for stream %#x: %s (slot %u smr %x s2cr %x)\n", stream, plan.error, plan.slot,
+             plan.smr, plan.s2cr);
+      rootDiagnosticFailure (plan.error);
+      panic ("NATIVE_UFS smmu: %s slot=%u smr=%x s2cr=%x", plan.error, plan.slot, plan.smr, plan.s2cr);
+    }
+    bank = plan.bank; index = plan.slot;
+    const uintptr_t cb = smmu + (plan.pages + bank) * 4096;
+    if (const char *failure = prepareUfsContext (plan, readGr, writeGr)) {
+      rootStage ("SMMU context");
+      rootDiagnosticFailure (failure);
+      panic ("NATIVE_UFS smmu: %s", failure);
+    }
+    // Stage 1 on the stream's bank: prepareUfsContext already wrote and read back the bypass CBAR; program the
+    // table, the ASID, the translation controls and the memory attributes, clear the stale fault status, invalidate
+    // and sync, then enable and read every register back.
+    write32 (cb, 0x0, 0);                                    // SCTLR: translation off while the table is set
+    write32 (cb, 0x10, ((idr2 >> 4) & 7U) | (7U << 15));     // TCR2: PASize = the hardware's OAS, SEP 7
+    write32 (cb, 0x20, static_cast<uint32_t> (ttbr0Phys));
+    write32 (cb, 0x24, ufsSmmuTtbr0Hi (ttbr0Phys, bank));
+    write32 (cb, 0x28, 0);
+    write32 (cb, 0x2c, ufsSmmuTtbr1Hi (bank));
+    const uint32_t tcr = (64U - ias) | (1U << 8) | (1U << 10) | (3U << 12) | (1U << 23);
+    write32 (cb, 0x30, tcr);                                 // TCR: T0SZ 64 - ias, 4 KiB granule
+    write32 (cb, 0x38, 0x0444ffU);                           // MAIR0: attribute 0 Normal WB RWA ISH
+    write32 (cb, 0x3c, 0);                                   // MAIR1 unused
+    write32 (cb, 0x58, ~0U);                                 // FSR: write-one-to-clear
+    write32 (cb, 0x618, ~0U); write32 (cb, 0x7f0, ~0U);      // TLBIALL, TLBSYNC
+    __asm__ volatile ("dsb sy" ::: "memory");
+    uint32_t spin = 0;
+    while ((read32 (cb, 0x7f4) & 1U) && ++spin < 100000U) { }
+    if (spin >= 100000U) {
+      rootStage ("SMMU TLB sync");
+      rootDiagnosticFailure ("SMMU TLB sync timeout");
+      panic ("NATIVE_UFS smmu: TLB sync timeout");
+    }
+    write32 (cb, 0x0, sctlrValue);                           // SCTLR: M and the fault/abort enables
+    __asm__ volatile ("dsb sy; isb" ::: "memory");
+    if (read32 (cb, 0x0) != sctlrValue || read32 (cb, 0x30) != tcr || read32 (cb, 0x20) != static_cast<uint32_t> (ttbr0Phys) ||
+        read32 (cb, 0x24) != ufsSmmuTtbr0Hi (ttbr0Phys, bank) || read32 (cb, 0x2c) != ufsSmmuTtbr1Hi (bank)) {
+      rootStage ("SMMU readback");
+      rootDiagnosticFailure ("SMMU context readback");
+      panic ("NATIVE_UFS smmu: context readback mismatch");
+    }
+    if (const char *failure = attachUfsStream (plan, stream, readGr, writeGr)) {
+      rootStage ("SMMU attach");
+      rootDiagnosticFailure (failure);
+      panic ("NATIVE_UFS smmu: %s", failure);
+    }
+    uint64_t deadline;
+    uint32_t tlbStatus = 0;
+    clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+    if (!syncUfsSmmu (readGr, writeGr, [&]() { return mach_absolute_time () >= deadline; }, tlbStatus)) {
+      rootStage ("SMMU TLB sync");
+      rootDiagnosticFailure ("SMMU TLB sync timeout");
+      panic ("NATIVE_UFS smmu: TLB sync timeout");
+    }
+    gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);
+    gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
+    gRootDiagnostic.smmuSlot = index;
+    gRootDiagnostic.smr = plan.smr;
+    gRootDiagnostic.s2cr = plan.s2cr;
+    gRootDiagnostic.cbar = 0x10000U;
+    gRootDiagnostic.sctlr = sctlrValue;
+    gRootDiagnostic.cba2r = read32 (smmu, 0x1800 + 4 * bank);
+  }
+  gUfsSmmuSlot = index;
+  report[0] = index | (bank << 16);
+  report[1] = 0x10000U;
+  report[2] = sctlrValue;
+  IOLog ("NativeUfs: stage-1 active SID=%#x slot=%u bank=%u asid=%u ias=%u sctlr=%#x\n", stream, index, bank,
+         ufsSmmuAsid (bank), ias, sctlrValue);
 }
 
 void NativeUfs::adoptAndRead (unsigned level)
@@ -1103,18 +1254,18 @@ static void hostPowerPanic (const char *text)
 // commands whose bits are clear and wakes only their waiters; a waiter rechecks its own doorbell bit and OCS. A wait polls for its
 // spin budget (gSpinUs) first and then sleeps until its slot's completion. Bring-up and the panic path always poll; without the
 // interrupt (attach refused) the host polls as before.
-#if !(defined(NATIVE_UFS_POLL_ONLY) && NATIVE_UFS_POLL_ONLY)
-extern "C" IOReturn armcpu_spi_attach (uint32_t, bool, void (*) (void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
-extern "C" IOReturn armcpu_spi_mask (uint32_t, bool) __attribute__((weak_import));
-#endif
+extern "C" IOReturn armcpu_spi_attach (uint32_t, bool, void (*) (void *), void *, uint32_t *, uint64_t *);
+extern "C" IOReturn armcpu_spi_mask (uint32_t, bool);
 constexpr uint32_t kUfsIrq = 265 + 32;
+constexpr uint32_t kUfsIrqReadbackMask = 0xFF07u;
+constexpr uint32_t kUfsIrqReadbackLevel = 0xA003u;
 static volatile uint32_t gIrqCount = 0;
-static bool gIrqMode = false;
+static volatile bool gIrqMode = false;
 extern "C" volatile uint64_t native_ufs_irq_sleeps = 0, native_ufs_irqs = 0;
 extern "C" volatile uint32_t native_ufs_irq_mode = 0;
 
 static uint32_t hostCompletionCount (unsigned slot) { return __atomic_load_n (&gSlotGen[slot], __ATOMIC_ACQUIRE); }
-static bool hostInterruptMode (void) { return gIrqMode && !gHostPanic; }
+static bool hostInterruptMode (void) { return __atomic_load_n (&gIrqMode, __ATOMIC_ACQUIRE) && !gHostPanic; }
 static uint64_t gSpinTicks = 0;
 static uint32_t gSpinTicksUs = ~0U;
 
@@ -1220,8 +1371,649 @@ static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)
   thread_block (THREAD_CONTINUE_NULL);
 }
 
+// ---- The async engine, the CPU QoS hold and the error handler ---------------------------------------------------
+// The engine (UfsAsyncQueue.h) rides the completion interrupt: hostIssue rings through it and hostAwait waits the
+// direct-wait completion; the store windows' async path submits through it and the callback runs in the delivery
+// threads. The CPU QoS hold (UfsCpuQos.h) keeps the CPUs in WFI while commands are in flight. The error handler
+// (UfsReset.h's chain) runs in its own thread call when the engine starts a recovery. Everything here is thread
+// context except what the engine calls back into the interrupt (readOcs, wakeDirect); the fallback mode's cache
+// maintenance of descriptors and payloads runs in the delivery threads and the waiting threads, never here.
+
+// The slot's direct-wait state: the engine's interrupt fills it and wakes the waiter (no thread-call hop); the
+// managed flag says the slot's current command rode the engine (the error handler's own commands do not).
+struct UfsDirectWait {
+  volatile uint32_t done = 0;
+  int status = kUfsAsyncIoError;
+  uint32_t ocs = kUfsOcsInvalid;
+  bool live = false;
+};
+static UfsDirectWait gDirectWait[kSlots];
+static volatile uint8_t gAsyncManaged[kSlots] = {};
+// The error handler's thread: its own commands ring raw and poll (hostAsyncSubmitDirect refuses it), so the
+// reset's transfers never wait on the engine the reset is restarting.
+static thread_t gRecoverOwner = nullptr;
+// The error handler's own thread (RootCommands.h's hostIssue/hostAwait ask this): its commands ring raw and poll
+// on the reserved slot, and a single failed attempt is the handler's to weigh -- not a quarantined transport.
+static bool hostRecoverOwner (void)
+{
+  const thread_t owner = __atomic_load_n (&gRecoverOwner, __ATOMIC_ACQUIRE);
+  return owner != nullptr && owner == current_thread ();
+}
+
+static constexpr unsigned kDeliveryWorkers = 8;
+static thread_call_t gDeliveryCalls[kDeliveryWorkers] = {};
+static thread_call_t gTimeoutCall = nullptr, gRecoverCall = nullptr;
+static thread_call_t gRequeueCalls[kSlots] = {};
+static IOSimpleLock *gIrqLock = nullptr;
+static IOLock *gTimeoutLock = nullptr;
+static bool gAsyncReady = false;
+static bool hostAsyncOwned (void) { return hostInterruptMode () && gAsyncReady; }
+
+// The controller's registers: the read ordered after itself (the engine re-reads the doorbells and the OCS), the
+// write fenced both sides (the doorbell lands after the descriptor is visible).
+struct XnuUfsMmio {
+  uint32_t read32 (unsigned offset)
+  {
+    const uint32_t value = ::read32 (gHost.hc, offset);
+    __asm__ volatile ("dmb oshld" ::: "memory");
+    return value;
+  }
+  void write32 (unsigned offset, uint32_t value)
+  {
+    __asm__ volatile ("dsb sy" ::: "memory");
+    ::write32 (gHost.hc, offset, value);
+    __asm__ volatile ("dsb sy" ::: "memory");
+  }
+};
+static XnuUfsMmio gUfsMmio;
+
+// The engine's port: the slot state's lock (brief, also taken from the primary interrupt, so it masks the local
+// CPU's interrupts while held -- the primary interrupt must not re-enter it), the completion status (the same cache rule as the poll port's completedOcs: the 64-byte line
+// invalidated first in the fallback mode, and only that line), the direct wait's wake (thread_wakeup_prim with
+// THREAD_AWAKENED: the waiter is runnable, no hop), the deferred delivery (round-robin across the workers), the
+// lazy one-shot timeout (thread_call_enter_delayed takes an absolute deadline), the timeout lock (IOLock, thread
+// context), the recovery's schedule, and the taken-back command's descriptor reset (thread context, never the
+// interrupt).
+struct XnuUfsAsyncPort {
+  // The interrupt state lockIrq saved: the lock is also taken from the primary interrupt, so it must mask the
+  // local CPU's interrupts while held (IOSimpleLockLock alone only disables preemption -- SPI 297 on the same
+  // core would re-enter handleInterrupt on the held lock and deadlock). The engine takes lockIrq/unlockIrq in
+  // matched pairs, and the saved state is read back before the lock is released, so the lock serialises it.
+  IOInterruptState savedState = false;
+  void lockIrq () { savedState = IOSimpleLockLockDisableInterrupt (gIrqLock); }
+  void unlockIrq () { const IOInterruptState s = savedState; IOSimpleLockUnlockEnableInterrupt (gIrqLock, s); }
+  uint64_t now () { return mach_absolute_time (); }
+  uint32_t readOcs (unsigned slot)
+  {
+    const UfsSlot &s = ufsSlot (slot);
+    if (gUfsCoherent) ufsDmaRmb ();
+    else if (!gListUncached)
+      cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (s.utrd) & ~uintptr_t (63)), 64);
+    return *reinterpret_cast<volatile uint32_t *> (s.utrd + 8) & 0xff;
+  }
+  void wakeDirect (unsigned slot, int status, uint32_t ocs, bool live)
+  {
+    UfsDirectWait &w = gDirectWait[slot];
+    w.status = status;
+    w.ocs = ocs;
+    w.live = live;
+    __atomic_store_n (&gAsyncManaged[slot], 0, __ATOMIC_RELEASE);
+    __atomic_and_fetch (&gOutstanding, ~gSlotGeom[slot].bit, __ATOMIC_RELEASE);
+    __atomic_store_n (&w.done, 1, __ATOMIC_RELEASE);
+    thread_wakeup_prim ((event_t) (uintptr_t) &w, TRUE, THREAD_AWAKENED);
+  }
+  void scheduleDelivery (unsigned count)
+  {
+    // Wake up to kDeliveryWorkers workers (round-robin), enough for this batch's completions; atomic so
+    // concurrent deliveries do not race the rotation index.
+    const unsigned n = count < kDeliveryWorkers ? count : kDeliveryWorkers;
+    if (!n) return;
+    static unsigned next = 0;
+    const unsigned base = __atomic_fetch_add (&next, n, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < n; ++i)
+      thread_call_enter (gDeliveryCalls[(base + i) % kDeliveryWorkers]);
+  }
+  void armTimeout (uint64_t deadline) { thread_call_enter_delayed (gTimeoutCall, deadline); }
+  void cancelTimeout () { thread_call_cancel_wait (gTimeoutCall); }
+  void lockTimeout () { IOLockLock (gTimeoutLock); }
+  void unlockTimeout () { IOLockUnlock (gTimeoutLock); }
+  void scheduleRecovery () { if (gRecoverCall) thread_call_enter (gRecoverCall); }
+  void prepareRequeue (unsigned slot)
+  {
+    const UfsSlot &s = ufsSlot (slot);
+    if (!gUfsCoherent) {
+      if (!gListUncached)
+        cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (s.utrd) & ~uintptr_t (63)), 64);
+      cacheInvalidate (s.ucd, kPrdtOffset);
+    }
+    *reinterpret_cast<volatile uint32_t *> (s.utrd + 8) = 0x0fU;   // OCS: invalid again
+    bzero (s.ucd + kRspOffset, 512);
+    if (!gUfsCoherent) {
+      if (!gListUncached) cacheCivac (s.utrd, 32);
+      cacheCivac (s.ucd, kPrdtOffset);
+    }
+  }
+};
+static XnuUfsAsyncPort gAsyncPort;
+static UfsSdbQueue<XnuUfsMmio> gUfsSdbQueue;
+static UfsAsyncEngine<UfsSdbQueue<XnuUfsMmio>, XnuUfsAsyncPort> gAsyncEngine;
+
+// The CPU QoS hold's port (UfsCpuQos.h): the IOLock is thread context only (never the primary interrupt, never
+// under gIrqLock); the hold is the kernel's idle-latency vote when the kernel exports it (the build defines
+// NATIVE_UFS_CPU_QOS only then), unavailable otherwise.
+static IOLock *gCpuQosLock = nullptr;
+static thread_call_t gCpuQosCall = nullptr;
+struct XnuCpuQosPort {
+  uint64_t now () { return mach_absolute_time (); }
+  uint64_t ticks (uint32_t us) { uint64_t t = 0; nanoseconds_to_absolutetime (uint64_t (us) * 1000, &t); return t; }
+  int hold (uint32_t limitUs)
+  {
+#if defined(NATIVE_UFS_CPU_QOS) && NATIVE_UFS_CPU_QOS
+    return piano_cpuidle_latency_hold (limitUs);
+#else
+    (void) limitUs;
+    return -1;
+#endif
+  }
+  void release (int handle)
+  {
+#if defined(NATIVE_UFS_CPU_QOS) && NATIVE_UFS_CPU_QOS
+    piano_cpuidle_latency_release (handle);
+#else
+    (void) handle;
+#endif
+  }
+  bool wanted () { return hostInterruptMode (); }
+  void arm (uint64_t delayTicks) { thread_call_enter_delayed (gCpuQosCall, mach_absolute_time () + delayTicks); }
+  void cancel () { thread_call_cancel_wait (gCpuQosCall); }
+  void lock () { IOLockLock (gCpuQosLock); }
+  void unlock () { IOLockUnlock (gCpuQosLock); }
+};
+static XnuCpuQosPort gCpuQosPort;
+static UfsCpuQos gCpuQos;
+
+static void hostCpuQosTimer (void *param, void *ref)
+{
+  (void) param; (void) ref;
+  ufsCpuQosTimer (gCpuQosPort, gCpuQos);
+}
+static void hostCpuQosBegin (void) { if (gAsyncReady) ufsCpuQosBegin (gCpuQosPort, gCpuQos); }
+static void hostCpuQosEnd (void) { if (gAsyncReady) ufsCpuQosEnd (gCpuQosPort, gCpuQos); }
+// The engine's lazy watchdog off for the system sleep's drain; the wake's first command re-arms it.
+static void hostAsyncDisarmTimeout (void) { if (gAsyncReady) gAsyncEngine.disarmTimeout (); }
+
+// The delivery threads: the engine's ready ring drains here (thread context), so the fallback mode's cache
+// maintenance of the completions runs here, never in the interrupt.
+static void hostDeliveryWorker (void *param, void *ref)
+{
+  (void) param; (void) ref;
+  gAsyncEngine.drainCompletions ();
+}
+static void hostTimeoutRun (void *param, void *ref)
+{
+  (void) param; (void) ref;
+  gAsyncEngine.checkTimeouts (mach_absolute_time ());
+}
+
+// The store windows' async context: one per slot (the engine keeps a slot's command singular), the callback's
+// carrier. The caller's callback runs exactly once: BUSY / TASK SET FULL is requeued after the queue delay on
+// the slot's requeue call, the verdict policy is ufsRetryVerdict.
+struct UfsStoreAsync {
+  unsigned slot = 0;
+  uint8_t opcode = 0;
+  bool fua = false;
+  uint64_t lba = 0;
+  uint32_t blocks = 0;
+  unsigned prds = 0;
+  const void *buffer = nullptr;
+  bool physPages = false;   // the batch physical-page submit: the PRDTs live in gSlotPrds (dataSynced), buffer is null
+  void (*done) (void *ctx, int ok, bool live) = nullptr;
+  void *ctx = nullptr;
+  uint64_t startedTick = 0;
+  unsigned errors = 0;
+};
+static UfsStoreAsync gStoreAsync[kSlots];
+
+static uint64_t hostStoreElapsedUs (uint64_t startedTick)
+{
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds (mach_absolute_time () - startedTick, &ns);
+  return ns / 1000;
+}
+
+static void hostStoreAsyncDone (void *ref, int status, uint32_t ocs, bool live)
+{
+  UfsStoreAsync *sa = static_cast<UfsStoreAsync *> (ref);
+  const UfsSlot slot = ufsSlot (sa->slot);
+  uint32_t scsi = 0xffff;
+  if (status == kUfsAsyncOk) {
+    // The response's cache maintenance, in the delivery thread (never the interrupt): the coherent stream's read
+    // barrier, or the fallback's invalidate of the whole response UPIU region -- and, for a read, the payload --
+    // so the bytes read below are the device's, not stale cache lines.
+    if (gUfsCoherent) {
+      ufsDmaRmb ();
+    } else {
+      if (!gListUncached)
+        cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
+      cacheInvalidate (slot.ucd, kPrdtOffset);
+      // The batch physical-page submit carries no caller buffer (its pages are the caller's, maintained around the
+      // batch): only the buffer-carrying reads invalidate one here.
+      if (!sa->physPages && sa->opcode == 0x28 && sa->buffer && sa->blocks)
+        cacheInvalidate (sa->buffer, sa->blocks * 4096U);
+    }
+    const uint8_t *rsp = slot.ucd + kRspOffset;
+    // The response UPIU's header, as hostResponseHeader checks it for the sync path: type, task tag, LUN, the
+    // overflow / underflow and residual flags. A malformed header (or all-zero memory the device never rewrote)
+    // is a failure, not a success over a zero status.
+    const bool headerOk = rsp[0] == 0x21 && rsp[3] == static_cast<uint8_t> (slot.entry) && rsp[2] == 0 &&
+                          !(rsp[1] & 0x60) && loadBe32 (rsp + 12) == 0;
+    if (headerOk) {
+      scsi = (uint32_t (rsp[6]) << 8) | rsp[7];
+      gRootDiagnostic.scsi = scsi;
+      const unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
+      if (length) {   // the sense data, when the device returned some (a Check Condition's description)
+        const unsigned senseLength = (unsigned (rsp[32]) << 8) | rsp[33];
+        if (length >= 2 && senseLength <= length - 2) {
+          const uint8_t *sense = rsp + 34;
+          if (senseLength >= 14 && ((sense[0] & 0x7f) == 0x70 || (sense[0] & 0x7f) == 0x71))
+            gRootDiagnostic.sense = (uint32_t (sense[2] & 15) << 16) | (uint32_t (sense[12]) << 8) | sense[13];
+          else if (senseLength >= 4 && ((sense[0] & 0x7f) == 0x72 || (sense[0] & 0x7f) == 0x73))
+            gRootDiagnostic.sense = (uint32_t (sense[1] & 15) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
+        }
+      }
+      if ((scsi == 0x08 || scsi == 0x28) && sa->errors < kUfsRequeueMax) {
+        const UfsRetry verdict = ufsRetryVerdict (true, false, live, sa->errors, hostStoreElapsedUs (sa->startedTick));
+        if (verdict == UfsRetry::Busy) {
+          ++sa->errors;
+          __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);   // clear before the requeue window
+          uint64_t delayTicks = 0;
+          nanoseconds_to_absolutetime (uint64_t (kUfsQueueDelayMs) * 1000 * 1000, &delayTicks);
+          thread_call_enter_delayed (gRequeueCalls[sa->slot], mach_absolute_time () + delayTicks);
+          return;
+        }
+      }
+    }
+  } else if (status == kUfsAsyncIoError && sa->errors < kUfsRequeueMax) {
+    const UfsRetry verdict = ufsRetryVerdict (false, true, live, sa->errors, hostStoreElapsedUs (sa->startedTick));
+    if (verdict == UfsRetry::Again) {
+      ++sa->errors;
+      __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);   // clear before the requeue window
+      uint64_t delayTicks = 0;
+      nanoseconds_to_absolutetime (uint64_t (kUfsQueueDelayMs) * 1000 * 1000, &delayTicks);
+      thread_call_enter_delayed (gRequeueCalls[sa->slot], mach_absolute_time () + delayTicks);
+      return;
+    }
+  }
+  // The final verdict: completed and the response well-formed with a zero status. The submit's QoS hold is
+  // released here (not on the requeue returns above -- the requeue re-submits, or fails and releases it there).
+  const int ok = (status == kUfsAsyncOk && scsi == 0) ? 1 : 0;
+  __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);
+  hostCpuQosEnd ();
+  hostSlotGive (slot, true);
+  if (sa->done) sa->done (sa->ctx, ok, live);
+}
+
+static void hostStoreRequeueRun (void *param, void *ref)
+{
+  const unsigned slot = static_cast<unsigned> ((uintptr_t) ref);
+  UfsStoreAsync &sa = gStoreAsync[slot];
+  const UfsSlot s = ufsSlot (slot);
+  uint32_t timeoutUs = 1000000;
+  if (sa.opcode == 0x2a) timeoutUs = 2000000;
+  else if (sa.opcode == 0x35) timeoutUs = 10000000;
+  const uint32_t direction = sa.opcode == 0x28 ? 2 : sa.opcode == 0x2a ? 1 : 0;
+  const uint32_t bytes = sa.blocks * 4096;
+  if (gHost.poisoned || !gHost.ready || !hostClearUcd (s)) {
+    hostCpuQosEnd ();   // the submit's hold, released once (the requeue failed before re-submitting)
+    hostSlotGive (s, true);
+    if (sa.done) sa.done (sa.ctx, 0, false);
+    return;
+  }
+  // Fill the command descriptor and CDB first, then the request fields and the cache maintenance: the flush must
+  // see the bytes the descriptor wrote, or the fallback mode rings a zeroed NOP OUT. The batch physical-page submit
+  // re-prepares from the slot's gSlotPrds table (dataSynced; no caller buffer), the ordinary path rebuilds the
+  // table from the caller's buffer.
+  hostStoreDescriptor (s, sa.opcode, sa.fua, sa.lba, sa.blocks);
+  const bool prepared = sa.physPages
+      ? gSlotPrds != nullptr &&
+            hostPrepareCommand (s, direction, bytes, gSlotPrds[slot], sa.prds, nullptr, true, hostInterruptMode ())
+      : hostPrepareCommand (s, direction, bytes, nullptr, sa.prds, sa.buffer, false, hostInterruptMode ());
+  if (!prepared) {
+    hostCpuQosEnd ();
+    hostSlotGive (s, true);
+    if (sa.done) sa.done (sa.ctx, 0, false);
+    return;
+  }
+  uint64_t deadline = 0;
+  clock_interval_to_deadline (timeoutUs, kMicrosecondScale, &deadline);
+  __atomic_or_fetch (&gOutstanding, s.bit, __ATOMIC_RELEASE);
+  if (!gAsyncEngine.submit (slot, s.entry, deadline, hostStoreAsyncDone, &sa)) {
+    __atomic_and_fetch (&gOutstanding, ~s.bit, __ATOMIC_RELEASE);
+    hostCpuQosEnd ();
+    hostSlotGive (s, true);
+    if (sa.done) sa.done (sa.ctx, 0, false);
+  }
+}
+
+// The store path's engine submit (RootCommands.h's hostStore*Async): the prepared slot rides the engine with the
+// slot's callback carrier; the callback runs in the delivery threads (hostStoreAsyncDone).
+static bool hostAsyncStoreSubmit (const UfsSlot &slot, uint8_t opcode, bool fua, uint64_t lba, uint32_t blocks,
+                                  unsigned prds, const void *buffer, void (*done) (void *ctx, int ok, bool live), void *ctx,
+                                  bool physPages)
+{
+  if (!gAsyncReady || gAsyncEngine.isDown () || gHost.poisoned || !gHost.ready) return false;
+  if (!gAsyncEngine.isRecovering () && (read32 (gHost.hc, 0x20) & kUfsFatalStatus)) gAsyncEngine.startRecovery ();
+  UfsStoreAsync &sa = gStoreAsync[slot.index];
+  sa.slot = slot.index;
+  sa.opcode = opcode;
+  sa.fua = fua;
+  sa.lba = lba;
+  sa.blocks = blocks;
+  sa.prds = prds;
+  sa.buffer = buffer;
+  sa.physPages = physPages;
+  sa.done = done;
+  sa.ctx = ctx;
+  sa.startedTick = mach_absolute_time ();
+  sa.errors = 0;
+  uint32_t timeoutUs = 1000000;
+  if (opcode == 0x2a) timeoutUs = 2000000;
+  else if (opcode == 0x35) timeoutUs = 10000000;
+  uint64_t deadline = 0;
+  clock_interval_to_deadline (timeoutUs, kMicrosecondScale, &deadline);
+  __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+  // The CPU QoS hold for the in-flight command, taken before the ring (hostIssue's pattern) so a fast completion
+  // cannot reach its End before this Begin; a refusal puts it straight back, and a flown command's hold is
+  // released once at its final completion (hostStoreAsyncDone) or requeue failure (hostStoreRequeueRun).
+  hostCpuQosBegin ();
+  if (!gAsyncEngine.submit (slot.index, slot.entry, deadline, hostStoreAsyncDone, &sa)) {
+    __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);
+    hostCpuQosEnd ();
+    return false;
+  }
+  return true;
+}
+
+// hostIssue's async branch (RootCommands.h): the slot rings through the engine and hostAwait waits the direct
+// completion. The error handler's own commands are refused here (it rings raw and polls); a failure leaves the
+// caller on its poll ring.
+static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline)
+{
+  if (!gAsyncReady || gAsyncEngine.isDown () || gHost.poisoned || !gHost.ready) return false;
+  const thread_t owner = __atomic_load_n (&gRecoverOwner, __ATOMIC_ACQUIRE);
+  if (owner && owner == current_thread ()) return false;
+  if (!gAsyncEngine.isRecovering () && (read32 (gHost.hc, 0x20) & kUfsFatalStatus)) gAsyncEngine.startRecovery ();
+  UfsDirectWait &w = gDirectWait[slot.index];
+  w.status = kUfsAsyncIoError;
+  w.ocs = kUfsOcsInvalid;
+  w.live = false;
+  __atomic_store_n (&w.done, 0, __ATOMIC_RELEASE);
+  __atomic_store_n (&gAsyncManaged[slot.index], 1, __ATOMIC_RELEASE);
+  __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+  if (!gAsyncEngine.submitDirect (slot.index, slot.entry, deadline)) {
+    __atomic_store_n (&gAsyncManaged[slot.index], 0, __ATOMIC_RELEASE);
+    __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);
+    return false;
+  }
+  return true;
+}
+
+static bool hostAsyncWaitDirect (const UfsSlot &slot, uint64_t deadline, uint32_t *ocs, IOReturn *result, bool *live)
+{
+  UfsDirectWait &w = gDirectWait[slot.index];
+  if (!__atomic_load_n (&gAsyncManaged[slot.index], __ATOMIC_ACQUIRE) && !__atomic_load_n (&w.done, __ATOMIC_ACQUIRE))
+    return false;   // never rung through the engine (the error handler's own command): the poll path waits it
+  if (!ml_get_interrupts_enabled ()) return false;   // cannot block here: the poll path's spin handles it
+  // Once the engine owns the slot the deadline is the watchdog's, not this wait's: a managed slot is waited out to
+  // its completion (or the engine's finishRecovery wake), never dropped to the poll path at the deadline -- which
+  // would leak the QoS hold, poison the controller and leave the engine ringing a slot the caller gave back. Past
+  // the deadline a single checkTimeouts nudge covers timer jitter; the wait then continues on &w.
+  bool nudged = false;
+  for (;;) {
+    if (__atomic_load_n (&w.done, __ATOMIC_ACQUIRE)) break;
+    if (!nudged && mach_absolute_time () >= deadline) {
+      nudged = true;
+      gAsyncEngine.checkTimeouts (mach_absolute_time ());
+    }
+    assert_wait_timeout ((event_t) (uintptr_t) &w, THREAD_UNINT, 100000, NSEC_PER_USEC);
+    if (__atomic_load_n (&w.done, __ATOMIC_ACQUIRE)) { clear_wait (current_thread (), THREAD_AWAKENED); break; }
+    thread_block (THREAD_CONTINUE_NULL);
+  }
+  *ocs = w.ocs;
+  if (live) *live = w.live;
+  *result = w.status == kUfsAsyncOk ? kIOReturnSuccess : (w.status == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError);
+  return true;
+}
+
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+// The error handler's port: the same operations the bring-up uses (RootQueue.h's wait and the request list start,
+// RootCommands.h's NOP OUT and queries, the UIC DME commands), over the live controller under gHost.lock. The
+// lane-FSM slot is informational (the link path re-establishes the lane); the power-mode slot is confirmed by the
+// init query; neither needs a register write.
+struct XnuResetPort {
+  uint32_t read32 (unsigned offset) { return ::read32 (gHost.hc, offset); }
+  void write32 (unsigned offset, uint32_t value) { hostWrite (offset, value); }
+  bool waitReg (unsigned offset, uint32_t mask, uint32_t value, uint32_t timeoutMs)
+  {
+    return hostWaitRegister (offset, mask, value, timeoutMs);
+  }
+  bool dmeGet (uint32_t attribute, uint32_t selector, uint32_t *value)
+  {
+    if (attribute == ufs_reset::kCapturePowerMode) {
+      uint32_t v = 0;
+      if (hostQueryRead (0x03, 0x02, &v) != kIOReturnSuccess) return false;
+      *value = v;
+      return true;
+    }
+    const char *why = nullptr;
+    if (!hostLinkCommand (0x01, (attribute << 16) | selector, &why)) return false;
+    *value = ::read32 (gHost.hc, 0x9c);
+    return true;
+  }
+  bool dmeSet (uint32_t attribute, uint32_t selector, uint32_t value)
+  {
+    if (!waitReg (0x30, 1U << 3, 1U << 3, 100)) return false;   // HCS.UCRDY (bit 3)
+    write32 (0x20, (1U << 10) | (attribute == ufs_reset::kDmePaPwrMode ? (1U << 4) : 0U));
+    write32 (0x94, (attribute << 16) | selector);
+    write32 (0x98, 0);
+    write32 (0x9c, value);
+    write32 (0x90, 0x02);                                        // DME_SET
+    if (!waitReg (0x20, 1U << 10, 1U << 10, 100)) return false;   // UCCS
+    write32 (0x20, 1U << 10);
+    return (read32 (0x98) & 0xff) == 0;
+  }
+  bool waitPowerMode ()
+  {
+    if (!waitReg (0x20, 1U << 4, 1U << 4, 500)) return false;
+    write32 (0x20, 1U << 4);
+    const uint32_t upmcrs = (read32 (0x30) >> 8) & 7U;
+    return upmcrs == 1U || upmcrs == 0U;
+  }
+  bool linkStartup ()
+  {
+    const char *why = nullptr;
+    return hostLinkCommand (0x16, 0, &why);
+  }
+  bool startQueue ()
+  {
+    const char *why = nullptr;
+    return hostStartQueue (&why);
+  }
+  bool nopOut (uint32_t timeoutUs)
+  {
+    (void) timeoutUs;   // the driver's NOP OUT carries its own bounded budget
+    return hostNop () == kIOReturnSuccess;
+  }
+  bool deviceInit (uint32_t timeoutMs)
+  {
+    (void) timeoutMs;
+    uint32_t v = 0;
+    return hostQueryRead (0x03, 0x02, &v) == kIOReturnSuccess;
+  }
+  bool unitReady ()
+  {
+    uint8_t tur[6] = { 0, 0, 0, 0, 0, 0 };
+    uint32_t scsi = 0;
+    return hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess && scsi == 0;
+  }
+  void delayUs (uint32_t us) { IODelay (us); }
+  void sleepMs (uint32_t ms) { IOSleep (ms); }
+};
+static XnuResetPort gResetPort;
+// The link's static state, taken once at bring-up (before the runtime timer starts) for the error handler.
+static ufs_reset::Snapshot gLinkSnapshot;
+static bool gLinkSnapshotValid = false;
+
+// The error handler: the reset chain under gHost.lock, then the hardware-level DMA circuit breaker when it
+// failed (the stream fenced at the SMMU under the owner lock, or the controller confirmed stopped), then the
+// engine's end. The runtime timer and the WriteBooster flags come back as they were when the reset succeeded.
+static void hostRecoverRun (void *param, void *ref)
+{
+  (void) param; (void) ref;
+  __atomic_store_n (&gRecoverOwner, current_thread (), __ATOMIC_RELEASE);
+  bool recovered = false;
+  IOLockLock (gHost.lock);
+  if (gLinkSnapshotValid) recovered = ufs_reset::recover (gResetPort, gLinkSnapshot);
+  IOLockUnlock (gHost.lock);
+  bool dmaStopped = false;
+  if (!recovered) {
+    bool smmuFenced = false;
+    if (gUfsSmmuSlot != 0xffffffffU && gHost.smmu) {
+      uintptr_t smmu = gHost.smmu;
+      const unsigned slot = gUfsSmmuSlot;
+      Sm8750AppsSmmuGuard smmuGuard (0x55465330u);
+      if (smmuGuard.held) {
+        const auto readGr = [smmu] (unsigned offset) { return read32 (smmu, offset); };
+        const auto writeGr = [smmu] (unsigned offset, uint32_t value) {
+          write32 (smmu, offset, value);
+          __asm__ volatile ("dsb sy" ::: "memory");
+        };
+        writeGr (0xc00 + 4 * slot, kSmmuS2crFault);
+        uint64_t deadline;
+        uint32_t tlbStatus = 0;
+        clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+        smmuFenced = syncUfsSmmu (readGr, writeGr, [&]() { return mach_absolute_time () >= deadline; }, tlbStatus);
+      }
+    }
+    dmaStopped = smmuFenced || (read32 (gHost.hc, 0x34) & 1U) == 0;
+    gHost.ready = false;
+    gHost.poisoned = true;
+  } else {
+    gHost.poisoned = false;
+    gHost.ready = true;
+    if (gPower.ahitRuntime) {
+      const uint32_t wanted = gPower.ahitRuntime;
+      hostWrite (0x18, wanted);
+      if (read32 (gHost.hc, 0x18) != wanted) {
+        // The timer did not take back: stop auto-hibernate so the engine does not monitor Hibern8 bits the
+        // controller will not honour, and clear the runtime value the next recovery would re-write.
+        hostWrite (0x18, 0);
+        gPower.ahitRuntime = 0;
+        gAsyncEngine.setAutoHibern8 (false, true);
+        IOLog ("NativeUfs: recovery: AHIT %08x did not read back (%08x); auto-hibernate stays off\n", wanted,
+               read32 (gHost.hc, 0x18));
+      }
+    }
+    uint32_t wb = 0;
+    if (PE_parse_boot_argn ("native-ufs-wb", &wb, sizeof (wb)) && wb == 1) {
+      UfsDeviceState state;
+      hostDeviceState (true, &state);
+    }
+  }
+  gAsyncEngine.finishRecovery (recovered, dmaStopped);
+  __atomic_store_n (&gRecoverOwner, (thread_t) nullptr, __ATOMIC_RELEASE);
+}
+#endif
+
+// The engine's plumbing: the locks and thread calls, once, before the first command can ride the engine. A
+// failure leaves it off (the hooks fall back to the poll path).
+static void hostAsyncInit (void)
+{
+  if (gAsyncReady) return;
+  IOSimpleLock *irqLock = IOSimpleLockAlloc ();
+  IOLock *timeoutLock = IOLockAlloc ();
+  IOLock *qosLock = IOLockAlloc ();
+  thread_call_t timeoutCall = thread_call_allocate (hostTimeoutRun, nullptr);
+  thread_call_t qosCall = thread_call_allocate (hostCpuQosTimer, nullptr);
+  thread_call_t deliveries[kDeliveryWorkers] = {};
+  thread_call_t requeues[kSlots] = {};
+  for (unsigned i = 0; i < kDeliveryWorkers; ++i)
+    deliveries[i] = thread_call_allocate_with_options (hostDeliveryWorker, nullptr, THREAD_CALL_PRIORITY_KERNEL, 0);
+  for (unsigned i = 0; i < kSlots; ++i)
+    requeues[i] = thread_call_allocate (hostStoreRequeueRun, (void *) (uintptr_t) i);
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+  thread_call_t recoverCall = thread_call_allocate (hostRecoverRun, nullptr);
+#endif
+  bool ok = irqLock && timeoutLock && qosLock && timeoutCall && qosCall;
+  for (unsigned i = 0; i < kDeliveryWorkers; ++i) ok = ok && deliveries[i] != nullptr;
+  for (unsigned i = 0; i < kSlots; ++i) ok = ok && requeues[i] != nullptr;
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+  ok = ok && recoverCall != nullptr;
+#endif
+  if (!ok) {
+    IOLog ("NativeUfs: async engine plumbing allocation failed; the command path stays on poll\n");
+    return;
+  }
+  gIrqLock = irqLock;
+  gTimeoutLock = timeoutLock;
+  gCpuQosLock = qosLock;
+  gTimeoutCall = timeoutCall;
+  gCpuQosCall = qosCall;
+  for (unsigned i = 0; i < kDeliveryWorkers; ++i) gDeliveryCalls[i] = deliveries[i];
+  for (unsigned i = 0; i < kSlots; ++i) gRequeueCalls[i] = requeues[i];
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+  gRecoverCall = recoverCall;
+#endif
+  gUfsSdbQueue.bind (&gUfsMmio);
+  gAsyncEngine.bind (&gUfsSdbQueue, &gAsyncPort);
+  gAsyncReady = true;
+}
+
+// The power hooks RootPower.h declares (the Data store's sync on the sleep's way down and its release on the
+// wake -- the registered callbacks), the CPU QoS hold's quiesce and release around the sleep, the engine's
+// manual-Hibern8 notice, and the WriteBooster flags re-applied on the wake.
+static bool (*gPowerStoreSuspendCb) (void *ctx) = nullptr;   // false vetoes the suspend (the store did not sync)
+static void *gPowerStoreSuspendCtx = nullptr;
+static void (*gPowerStoreResumeCb) (void *ctx) = nullptr;
+static void *gPowerStoreResumeCtx = nullptr;
+static void (*gStoreReadyCb) (void *ctx) = nullptr;
+static void *gStoreReadyCtx = nullptr;
+
+static bool hostPowerStoreSuspend (void)
+{
+  // The callback is published after its context (register_power_cb): an acquire load of the callback orders
+  // the context load below after it.
+  const auto cb = __atomic_load_n (&gPowerStoreSuspendCb, __ATOMIC_ACQUIRE);
+  return !cb || cb (__atomic_load_n (&gPowerStoreSuspendCtx, __ATOMIC_ACQUIRE));
+}
+static void hostPowerStoreResume (void)
+{
+  const auto cb = __atomic_load_n (&gPowerStoreResumeCb, __ATOMIC_ACQUIRE);
+  if (cb) cb (__atomic_load_n (&gPowerStoreResumeCtx, __ATOMIC_ACQUIRE));
+}
+static void hostCpuQosQuiesce (void) { if (gAsyncReady) ufsCpuQosQuiesce (gCpuQosPort, gCpuQos); }
+static void hostCpuQosResume (void) { if (gAsyncReady) ufsCpuQosResume (gCpuQosPort, gCpuQos); }
+static void hostManualHibern8Notify (bool on) { if (gAsyncReady) gAsyncEngine.setManualHibern8 (on); }
+static void hostRestoreWriteBooster (void)
+{
+  uint32_t wb = 0;
+  if (PE_parse_boot_argn ("native-ufs-wb", &wb, sizeof (wb)) && wb == 1) {
+    UfsDeviceState state;
+    hostDeviceState (true, &state);
+  }
+}
+
 static void hostInterrupt (void *)
 {
+  if (hostInterruptMode () && gAsyncReady) {
+    // The engine owns the interrupt: it reaps completions, wakes direct waiters, schedules delivery and acks
+    // UTRCS itself, so the legacy gOutstanding scan below must not also run on the same slots (it would bump
+    // gSlotGen and wake waiters for commands the engine already completed or took back).
+    __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
+    gAsyncEngine.handleInterrupt ();
+    return;
+  }
   if (read32 (gHost.hc, 0x20) & 1) {
     write32 (gHost.hc, 0x20, 1);
     __asm__ volatile ("dsb sy" ::: "memory");
@@ -1239,9 +2031,7 @@ static void hostInterrupt (void *)
   }
 }
 
-// Zero copy (RootCommands.h): a kernel page's physical address, if the storage stream can reach it (gDmaLimit, from the SMMU's
-// bypass width and the controller's 64-bit addressing, set at bring-up; 0 until then, so no zero copy).
-static uint64_t gDmaLimit = 0;
+// Zero copy (gDmaLimit, RootCommands.h): a kernel page's physical address, if the storage stream can reach it.
 static uint64_t hostDmaAddress (const void *va)
 {
   const uint64_t address = ml_vtophys (reinterpret_cast<vm_offset_t> (va));
@@ -1252,6 +2042,11 @@ static uint64_t hostDmaAddress (const void *va)
 extern "C" void dcache_incoherent_io_flush64 (addr64_t pa, unsigned int count, unsigned int remaining, unsigned int *res);
 static void hostFlushPhys (const UfsPrd *prd, unsigned prds)
 {
+  if (gUfsCoherent) {
+    ufsDmaWmb ();
+    ufsDmaRmb ();
+    return;
+  }
   const uint64_t start = hostPerfNow ();
   uint64_t bytes = 0;
   for (unsigned i = 0; i < prds; ++i) {
@@ -1267,20 +2062,34 @@ extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
 
 static void hostEnableInterrupt (void)
 {
-#if defined(NATIVE_UFS_POLL_ONLY) && NATIVE_UFS_POLL_ONLY
-  // UniXNU-piano: k27 links an ArmCpu without armcpu_spi_attach/mask, and its KC linker takes no weak imports;
-  // completion stays on the UTRCE polling path.
-  (void) kUfsIrq;
-  (void) hostInterrupt;
-  return;
-#else
-  if (gIrqMode || !&armcpu_spi_attach || !&armcpu_spi_mask) return;
-  if (armcpu_spi_attach (kUfsIrq, false, hostInterrupt, nullptr, nullptr, nullptr) != kIOReturnSuccess) return;
-  hostWrite (0x24, 1);                      // UTRCE only
-  if (armcpu_spi_mask (kUfsIrq, false) != kIOReturnSuccess) { hostWrite (0x24, 0); return; }
-  gIrqMode = true;
-  native_ufs_irq_mode = 1;
-#endif
+  if (__atomic_load_n (&gIrqMode, __ATOMIC_ACQUIRE)) return;
+  // Mask controller interrupts and clear stale UTRCS before attaching GIC SPI 265 (INTID 297).
+  hostWrite (0x24, 0);
+  hostWrite (0x20, ~0U);
+  uint32_t readback = 0;
+  uint64_t router = 0;
+  const IOReturn attached = armcpu_spi_attach (kUfsIrq, false, hostInterrupt, nullptr, &readback, &router);
+  if (attached != kIOReturnSuccess || (readback & kUfsIrqReadbackMask) != kUfsIrqReadbackLevel) {
+    if (attached == kIOReturnSuccess) (void) armcpu_spi_mask (kUfsIrq, true);
+    IOLog ("NativeUfs: SPI %u attach fallback to poll (ret=%#x readback=%#x)\n", kUfsIrq, attached, readback);
+    return;
+  }
+  const IOReturn enabled = armcpu_spi_mask (kUfsIrq, false);
+  if (enabled != kIOReturnSuccess) {
+    if (enabled == kIOReturnUnsupported && (readback & 2u) != 0) {
+      IOLog ("NativeUfs: SPI %u already enabled by attach (readback=%#x)\n", kUfsIrq, readback);
+    } else {
+      (void) armcpu_spi_mask (kUfsIrq, true);
+      IOLog ("NativeUfs: SPI %u enable failed (%#x); fallback to poll\n", kUfsIrq, enabled);
+      return;
+    }
+  }
+  // Publish IRQ mode before unmasking HC IE so the first interrupt observes IRQ mode active.
+  __atomic_store_n (&gIrqMode, true, __ATOMIC_RELEASE);
+  __atomic_store_n (&native_ufs_irq_mode, 1u, __ATOMIC_RELEASE);
+  hostWrite (0x24, kUfsIrqEnableMask);      // UTRCS | FATAL — the engine's base mask; the AH8 bits follow setAutoHibern8
+  IOLog ("NativeUfs: IRQ enabled INTID=%u readback=%#x router=%#llx\n", kUfsIrq, readback,
+         static_cast<unsigned long long> (router));
 }
 
 // The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
@@ -1321,10 +2130,22 @@ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
 {
   if (gListDma || regionSlots < 2 || entries < regionSlots) return;
   uint8_t *cached = nullptr; uint64_t listPhys = 0;
-  IOBufferMemoryDescriptor *list = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cached, &listPhys);
+  // Coherent (stage-1) stream: the request list is ordinary cached memory - the CPU's view and the SMMU's stage-1
+  // table carry the same attribute (WB-RWA ISH) and no write-combined mapping is made; the fallback keeps its WC page.
+  const IOOptionBits cache = gUfsCoherent ? 0 : kIOMapWriteCombineCache;
+  IOBufferMemoryDescriptor *list = hostContiguous (4096, cache, wide, &cached, &listPhys);
   if (!list) return;
-  OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
-  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
+  uint8_t *listVirt = cached;
+  OSSharedPtr<IOMemoryMap> map;
+  if (!gUfsCoherent) {
+    IOMemoryMap *wc = list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+    if (wc) {
+      map = OSSharedPtr<IOMemoryMap> (wc, OSNoRetain);
+      listVirt = reinterpret_cast<uint8_t *> (map->getVirtualAddress ());
+    } else {
+      listVirt = nullptr;
+    }
+  }
   if (!listVirt) { list->release (); return; }
   for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
   __asm__ volatile ("dsb sy" ::: "memory");
@@ -1333,7 +2154,7 @@ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
   for (unsigned s = 0; s < regionSlots; ++s)
     hostSlotGeometry (s, listVirt + 32 * s, s, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
                       gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
-  gListUncached = true;
+  gListUncached = !gUfsCoherent;
   unsigned total = regionSlots;
   native_ufs_list_mode = 1;
   uint8_t *b = nullptr; uint64_t bPhys = 0;
@@ -1400,6 +2221,7 @@ static bool hostBringUp (const char **why)
   const unsigned entries = (read32 (gHost.hc, 0) & 0x1f) + 1;
   unsigned slots = (entries + 1) / 2 < kRegionSlots ? (entries + 1) / 2 : kRegionSlots;
   gHost.lock = IOLockAlloc ();
+  hostAsyncInit ();
   // Smaller regions keep the same layout for their first slots: 16, then 8, then 1.
   const uint32_t sizes[3] = { uint32_t (kDmaBytes), uint32_t (kDmaBytesEightSlots), uint32_t (kDmaBytesOneSlot) };
   const unsigned counts[3] = { kRegionSlots, 8, 1 };
@@ -1441,7 +2263,16 @@ static bool hostBringUp (const char **why)
   uint32_t report[3] = { 0, 0, 0 };
   rootStage ("SMMU and request list");
   if (!hostStopQueue (why)) return false;
-  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
+  // The emergency fallback switch: the last native-ufs-dma-coherent on the merged line wins (PE_parse_boot_argn's
+  // first match would let the profile's own token shadow an appended =0); absent means coherent.
+  uint32_t coherentArg = 2;
+  (void) ufsParseLastBootArgU32 (PE_boot_args (), "native-ufs-dma-coherent", &coherentArg);
+  gUfsCoherent = coherentArg != 0;
+  if (gUfsCoherent) {
+    configureStorageStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
+  } else {
+    smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
+  }
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
   // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
   // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
@@ -1479,36 +2310,46 @@ static bool hostBringUp (const char **why)
         l2[(kExtraIova >> 21) + i] = (bpa + i * kBlock) | (1ULL << 11) | (1ULL << 10) | share | (1ULL << 6) | 1;   // block, non-global, AF, inner shareable, readable and writable by unprivileged requesters, attribute index 0
       for (uint32_t off = 0; off < 8192; off += 64) __asm__ volatile ("dc civac, %0" :: "r" (reinterpret_cast<uint8_t *> (l1) + off) : "memory");
       __asm__ volatile ("dsb sy" ::: "memory");
-      uintptr_t smmuBase = extraMap->getVirtualAddress ();
-      unsigned pages = 1U << (((read32 (smmuBase, 0x24) >> 28) & 7) + 1);
-      uintptr_t cb = smmuBase + (pages + (extraReport[0] >> 16)) * 4096;
-      write32 (cb, 0x0, 0);                               // stage 1 off while the table is set
-      write32 (cb, 0x20, static_cast<uint32_t> (tablesPa)); write32 (cb, 0x24, static_cast<uint32_t> (tablesPa >> 32));
-      write32 (cb, 0x10, 5);                              // TCR2: 48-bit output
-      write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
-      write32 (cb, 0x38, attr == 1 ? 0x44 : 0xff);        // MAIR attribute 0: write-back (or non-cacheable)
-      write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);     // TLB invalidate all, sync
-      __asm__ volatile ("dsb sy" ::: "memory");
-      write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE
-      __asm__ volatile ("dsb sy; isb" ::: "memory");
-      gExtraSmmu = smmuBase; gExtraCb = cb; gExtraBank = extraReport[0] >> 16;
-      // Ask the context bank to translate every page of the window (stage 1, privileged read): count the pages that fault or land elsewhere than the table says.
+      // The apps SMMU is shared with the storage, USB and video streams: the bank's register window and its check
+      // translation run under the owner lock (the buffer and table allocations above, and the mapping below, do not).
       {
-        uint32_t tested = 0, faults = 0, wrong = 0, first = 0;
-        for (uint64_t iova = kExtraIova; iova < kExtraIova + static_cast<uint64_t> (kExtraBlocks) * kBlock; iova += 4096) {
-          write32 (cb, 0x800, static_cast<uint32_t> (iova)); write32 (cb, 0x804, 0);
-          uint32_t spin = 0;
-          while ((read32 (cb, 0x8f0) & 1) && ++spin < 100000) { }
-          if (spin >= 100000) { native_ufs_extra_atos[3] = 0xdead0000U | tested; break; }
-          const uint32_t parLo = read32 (cb, 0x50), parHi = read32 (cb, 0x54);
-          ++tested;
-          if (tested == 1) { native_ufs_extra_atos[4] = parLo; native_ufs_extra_atos[5] = parHi; native_ufs_extra_atos[6] = static_cast<uint32_t> (bpa); native_ufs_extra_atos[7] = static_cast<uint32_t> (bpa >> 32); }
-          if (parLo & 1) { if (!faults++) first = static_cast<uint32_t> (iova); continue; }
-          const uint64_t pa = ((static_cast<uint64_t> (parHi) << 32) | parLo) & 0x0000fffffffff000ULL;
-          if (pa != ((bpa + (iova - kExtraIova)) & ~0xfffULL)) { if (!wrong++ && !first) first = static_cast<uint32_t> (iova); }
+        Sm8750AppsSmmuGuard wifiSmmuGuard (0x57494649u);
+        if (!wifiSmmuGuard.held) {
+          panic ("NATIVE_UFS smmu: apps SMMU lock timeout (owner=%#x)",
+                 __atomic_load_n (&sm8750_apps_smmu_owner, __ATOMIC_ACQUIRE));
         }
-        native_ufs_extra_atos[0] = tested; native_ufs_extra_atos[1] = faults; native_ufs_extra_atos[2] = wrong;
-        if (native_ufs_extra_atos[3] == 0) native_ufs_extra_atos[3] = first;
+        uintptr_t smmuBase = extraMap->getVirtualAddress ();
+        unsigned pages = 1U << (((read32 (smmuBase, 0x24) >> 28) & 7) + 1);
+        uintptr_t cb = smmuBase + (pages + (extraReport[0] >> 16)) * 4096;
+        write32 (cb, 0x0, 0);                               // stage 1 off while the table is set
+        write32 (cb, 0x20, static_cast<uint32_t> (tablesPa)); write32 (cb, 0x24, static_cast<uint32_t> (tablesPa >> 32));
+        write32 (cb, 0x10, 5);                              // TCR2: 48-bit output
+        write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
+        write32 (cb, 0x38, attr == 1 ? 0x44 : 0xff);        // MAIR attribute 0: write-back (or non-cacheable)
+        write32 (cb, 0x618, ~0U); write32 (cb, 0x7f0, ~0U);
+        __asm__ volatile ("dsb sy" ::: "memory");
+        for (uint32_t tlbSpin = 0; (read32 (cb, 0x7f4) & 1U) && tlbSpin < 100000U; ++tlbSpin) { }
+        write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE
+        __asm__ volatile ("dsb sy; isb" ::: "memory");
+        gExtraSmmu = smmuBase; gExtraCb = cb; gExtraBank = extraReport[0] >> 16;
+        // Ask the context bank to translate every page of the window (stage 1, privileged read): count the pages that fault or land elsewhere than the table says.
+        {
+          uint32_t tested = 0, faults = 0, wrong = 0, first = 0;
+          for (uint64_t iova = kExtraIova; iova < kExtraIova + static_cast<uint64_t> (kExtraBlocks) * kBlock; iova += 4096) {
+            write32 (cb, 0x800, static_cast<uint32_t> (iova)); write32 (cb, 0x804, 0);
+            uint32_t spin = 0;
+            while ((read32 (cb, 0x8f0) & 1) && ++spin < 100000) { }
+            if (spin >= 100000) { native_ufs_extra_atos[3] = 0xdead0000U | tested; break; }
+            const uint32_t parLo = read32 (cb, 0x50), parHi = read32 (cb, 0x54);
+            ++tested;
+            if (tested == 1) { native_ufs_extra_atos[4] = parLo; native_ufs_extra_atos[5] = parHi; native_ufs_extra_atos[6] = static_cast<uint32_t> (bpa); native_ufs_extra_atos[7] = static_cast<uint32_t> (bpa >> 32); }
+            if (parLo & 1) { if (!faults++) first = static_cast<uint32_t> (iova); continue; }
+            const uint64_t pa = ((static_cast<uint64_t> (parHi) << 32) | parLo) & 0x0000fffffffff000ULL;
+            if (pa != ((bpa + (iova - kExtraIova)) & ~0xfffULL)) { if (!wrong++ && !first) first = static_cast<uint32_t> (iova); }
+          }
+          native_ufs_extra_atos[0] = tested; native_ufs_extra_atos[1] = faults; native_ufs_extra_atos[2] = wrong;
+          if (native_ufs_extra_atos[3] == 0) native_ufs_extra_atos[3] = first;
+        }
       }
       // The CPU reaches the buffer through a second mapping that is not cached (the buffer's own kernel mapping is cached), so what the CPU writes is in
       // memory when the endpoint reads it and what the endpoint writes is seen at once, whether or not the link is cache coherent. The cached lines are
@@ -1622,11 +2463,20 @@ static bool hostBringUp (const char **why)
     uint32_t scsi = 0;
     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
       gHost.ready = true;
+#if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
+      uint32_t resetSnap = 0;
+      (void) ufsParseLastBootArgU32 (PE_boot_args (), "native-ufs-reset-snap", &resetSnap);
+      if (resetSnap == 1) {
+        gLinkSnapshot = ufs_reset::take (gResetPort);
+        gLinkSnapshotValid = gLinkSnapshot.valid;
+      }
+#endif
       hostEnableInterrupt ();
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
-      // UniXNU-piano: native-ufs-ahit=MS, the runtime auto-hibernate timer (RootPower.h); without it AHIT stays 0 as hostWakeLink left it.
       uint32_t ahitMs = 0;
-      if (PE_parse_boot_argn ("native-ufs-ahit", &ahitMs, sizeof (ahitMs))) hostAutoHibernateStart (ahitMs);
+      (void) ufsParseLastBootArgU32 (PE_boot_args (), "native-ufs-ahit", &ahitMs);
+      hostAutoHibernateStart (ahitMs);
+      if (gAsyncReady) gAsyncEngine.setAutoHibern8 (ahitMs != 0);
 #endif
       return true;
     }
@@ -1869,6 +2719,96 @@ extern "C" int native_ufs_store_sync (void)
   const int ok = hostSyncCache () == kIOReturnSuccess;
   storeAccount (&native_ufs_store_sync_ops, &native_ufs_store_sync_ticks, t0);
   return ok;
+}
+
+// ---- The async store operations (for the consumers that can queue) -------------------------------------------------
+// One command each through the engine (zero copy only), the callback running outside the interrupt exactly once.
+// 1: submitted (the callback runs exactly once); 0: the transport or the window is not usable for it now (as the
+// synchronous path fails); -1: refused before the doorbell (no zero-copy qualification, over the transfer maximum,
+// the pool full or held, the interrupt path not live) -- the caller falls back to the chunked synchronous path.
+using NativeUfsStoreCallback = void (*)(void *ctx, int ok, bool live);
+
+extern "C" int native_ufs_store_read_async (uint64_t rel, uint32_t blocks, void *dst, NativeUfsStoreCallback cb, void *ctx)
+{
+  if (!cb || !dst || !blocks || !hostInterruptMode ()) return -1;
+  if (!gHost.ready || gHost.poisoned || gHostPanic || !gStoreRegionBlocks || rel >= gStoreRegionBlocks ||
+      blocks > gStoreRegionBlocks - rel)
+    return 0;
+  return hostStoreReadAsync (gStoreRegionFirst + rel, blocks, dst, cb, ctx) ? 1 : -1;
+}
+
+extern "C" int native_ufs_store_write_async (uint64_t rel, uint32_t blocks, const void *src, bool fua,
+                                             NativeUfsStoreCallback cb, void *ctx)
+{
+  if (!cb || !src || !blocks || !hostInterruptMode ()) return -1;
+  if (storeMode () != 2 || !gStoreRegionBlocks || rel >= gStoreRegionBlocks ||
+      blocks > gStoreRegionBlocks - rel || !gHost.ready || gHost.poisoned || gHostPanic)
+    return 0;
+  return hostStoreWriteAsync (gStoreRegionFirst + rel, blocks, src, fua, cb, ctx) ? 1 : -1;
+}
+
+extern "C" int native_ufs_store_sync_async (NativeUfsStoreCallback cb, void *ctx)
+{
+  if (!cb || !hostInterruptMode ()) return -1;
+  if (storeMode () != 2 || !gStoreRegionBlocks || !gHost.ready || gHost.poisoned || gHostPanic) return 0;
+  return hostStoreSyncAsync (cb, ctx) ? 1 : -1;
+}
+
+// The batch physical-page submit (the Data store's zero-copy fast path, RootCommands.h's hostStoreSubmitPagesBatchAsync):
+// mdPtr is the request's IOMemoryDescriptor and baseOffset its first byte of data; the segments come from
+// getPhysicalSegment. More than 0: that many commands submitted (each callback runs exactly once); 0: the transport
+// or the window is not usable now; -1: refused before the doorbell -- the caller falls back to the chunked path.
+extern "C" int native_ufs_store_submit_pages_batch_async (int write, int fua, uint64_t rel, uint32_t blocks,
+                                                          void *mdPtr, uint64_t baseOffset,
+                                                          NativeUfsStoreCallback cb, void *ctx)
+{
+  if (!cb || !mdPtr || !blocks || !hostInterruptMode ()) return -1;
+  if (write && storeMode () != 2) return 0;
+  if (!gStoreRegionBlocks || rel >= gStoreRegionBlocks || blocks > gStoreRegionBlocks - rel || !gHost.ready ||
+      gHost.poisoned || gHostPanic)
+    return 0;
+  struct Segments {
+    IOMemoryDescriptor *buffer;
+    uint64_t operator() (uint64_t at, uint64_t *length) {
+      IOByteCount segment = 0;
+      const addr64_t address = buffer->getPhysicalSegment (at, &segment, kIOMemoryMapperNone);
+      *length = segment;
+      return address;
+    }
+  } segments = { static_cast<IOMemoryDescriptor *> (mdPtr) };
+  return hostStoreSubmitPagesBatchAsync (write != 0, fua != 0, gStoreRegionFirst + rel, blocks, segments, baseOffset, cb, ctx);
+}
+
+extern "C" int native_ufs_store_register_ready_cb (void (*cb) (void *ctx), void *ctx)
+{
+  if (!cb) return -1;
+  // Publish the context before the callback: a reader that sees the callback must see its context (the
+  // seq_cst store below is the release for the context store above; the fire site consumes the same way).
+  __atomic_store_n (&gStoreReadyCtx, ctx, __ATOMIC_RELEASE);
+  __atomic_store_n (&gStoreReadyCb, cb, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n (&gStoreGeometry.valid, __ATOMIC_ACQUIRE) && gHost.ready) {
+    const auto fire = __atomic_exchange_n (&gStoreReadyCb, nullptr, __ATOMIC_SEQ_CST);   // consume once, never twice
+    if (fire) fire (__atomic_load_n (&gStoreReadyCtx, __ATOMIC_ACQUIRE));
+  }
+  return 1;
+}
+
+extern "C" int native_ufs_store_register_power_cb (bool (*onSuspend) (void *ctx), void (*onResume) (void *ctx), void *ctx)
+{
+  // Registering publishes both contexts before either callback; unregistering (both null) takes the callbacks
+  // down first, the contexts after -- a reader that saw a callback must not find its context cleared under it.
+  if (onSuspend || onResume) {
+    __atomic_store_n (&gPowerStoreSuspendCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n (&gPowerStoreResumeCtx, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n (&gPowerStoreSuspendCb, onSuspend, __ATOMIC_RELEASE);
+    __atomic_store_n (&gPowerStoreResumeCb, onResume, __ATOMIC_RELEASE);
+  } else {
+    __atomic_store_n (&gPowerStoreSuspendCb, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n (&gPowerStoreResumeCb, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n (&gPowerStoreSuspendCtx, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n (&gPowerStoreResumeCtx, nullptr, __ATOMIC_RELEASE);
+  }
+  return 1;
 }
 
 // ---- Read-only access to other partitions, by GPT name ------------------------------------------------------------
@@ -2610,11 +3550,14 @@ bool NativeUfsBlock::start (IOService *provider)
   }
   online = true;
   if (product[0] && !pianodisk::publish (this, product, "1.0")) product[0] = 0;   // internal, UFS, solid state (PianoDiskIdentity.h)
-  // native-ufs-maxio=KiB: the read size the layers above may send (IOBlockStorageDriver, the BSD client's DKIOCGETMAXBYTECOUNTREAD that
-  // sizes the file systems' clusters); set before registerService, which starts IOBlockStorageDriver. Write keys stay absent.
+  // native-ufs-maxio=KiB: the read/write size the layers above may send (IOBlockStorageDriver, the BSD client's
+  // DKIOCGETMAXBYTECOUNTREAD/WRITE that sizes the file systems' clusters); set before registerService, which starts
+  // IOBlockStorageDriver.
   if (gMaxIoBytes) {
     setProperty (kIOMaximumByteCountReadKey, gMaxIoBytes, 64);
     setProperty (kIOMaximumBlockCountReadKey, gMaxIoBytes / 512, 64);
+    setProperty (kIOMaximumByteCountWriteKey, gMaxIoBytes, 64);
+    setProperty (kIOMaximumBlockCountWriteKey, gMaxIoBytes / 512, 64);
   }
   registerService ();
   return true;
@@ -2780,10 +3723,15 @@ bool NativeUfsBlock::readDirect (IOMemoryDescriptor *buffer, UInt64 block, UInt6
       return address;
     }
   } segments = { buffer };
-  UfsPrd prd[kMaxPrds];
+  UfsPrd *prd = static_cast<UfsPrd *> (IOMalloc (kMaxPrds * sizeof (UfsPrd)));
+  if (!prd) {
+    buffer->complete (kIODirectionIn);
+    return false;
+  }
   for (uint64_t at = 0; at < length; at += kXferMax) {
     const uint64_t piece = length - at < kXferMax ? length - at : kXferMax;
     if (!hostPrdsFromSegments (segments, at, piece, prd, gDmaLimit)) {
+      IOFree (prd, kMaxPrds * sizeof (UfsPrd));
       buffer->complete (kIODirectionIn);
       return false;
     }
@@ -2810,6 +3758,7 @@ bool NativeUfsBlock::readDirect (IOMemoryDescriptor *buffer, UInt64 block, UInt6
     __atomic_fetch_add (&native_ufs_bytes_read, piece, __ATOMIC_RELAXED);
   }
   if (result.status == kIOReturnSuccess && result.done != length) result.status = kIOReturnIOError;   // never a short success
+  IOFree (prd, kMaxPrds * sizeof (UfsPrd));
   if (!*held) buffer->complete (kIODirectionIn);
   hostPerfSpan (kUfsPerfDirect, directStart, result.done);
   *outcome = result;
@@ -3411,6 +4360,11 @@ bool NativeUfs::start (IOService *provider)
     }
     bzero (gScratch, kDataMax);
   }
+  // The batch physical-page PRDT tables (RootCommands.h's hostStoreSubmitPagesBatchAsync): one kMaxPrds-entry table
+  // per slot for the kext's lifetime -- the reset path never frees them, stop does. A failed allocation leaves them
+  // null, and the batch submit refuses (-1) so its caller falls back to the chunked path.
+  if (!gSlotPrds)
+    gSlotPrds = static_cast<UfsPrd (*)[kMaxPrds]> (IOMallocZero (kSlots * kMaxPrds * sizeof (UfsPrd)));
   // UniXNU-piano: the read path switches (all off by default: the read path as before); see "Read path switches" above.
   {
     uint32_t fast = 0, perf = 0, workers = 0, bounceKiB = 0, maxioKiB = 0, nap = 0, napSpin = 30, direct = 0;
@@ -3607,6 +4561,11 @@ bool NativeUfs::startRoot (IOService *provider)
   }
   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
+  // The async store path's ready notice, once (the export registered it before the layout was up): an atomic
+  // consume so a concurrent register_ready_cb never fires it twice. The context is published before the
+  // callback (register_ready_cb), so the seq_cst exchange below orders the context's acquire load after it.
+  const auto fire = __atomic_exchange_n (&gStoreReadyCb, nullptr, __ATOMIC_SEQ_CST);
+  if (fire) fire (__atomic_load_n (&gStoreReadyCtx, __ATOMIC_ACQUIRE));
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
   gRootObjects = layout->objects;
   for (unsigned i = 0; i < layout->objects; ++i) gRootObject[i] = layout->object[i];
@@ -3707,6 +4666,12 @@ void NativeUfs::stop (IOService *provider)
   if (fPowerJoined) {
     PMstop ();
     fPowerJoined = false;
+  }
+  // The batch physical-page PRDT tables live for the kext's lifetime (start allocates them; the reset path never
+  // frees them), so they go here.
+  if (gSlotPrds) {
+    IOFree (gSlotPrds, kSlots * kMaxPrds * sizeof (UfsPrd));
+    gSlotPrds = nullptr;
   }
   fCmdDesc.reset ();
   fMap.reset ();

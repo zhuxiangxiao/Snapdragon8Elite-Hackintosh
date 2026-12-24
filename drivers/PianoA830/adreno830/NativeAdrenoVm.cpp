@@ -96,6 +96,11 @@ extern "C" {uint64_t (*native_adreno_vm_now_us)(void)=nullptr;volatile uint64_t 
 extern "C" {volatile uint64_t native_adreno_vm_kind_us[NativeAdrenoVmKinds][3];}
 extern "C" {volatile uint32_t native_adreno_vm_reserve_refused[2];}
 extern "C" {volatile uint32_t native_adreno_gpu_mem_proc_cap_mib;}   /* r11.3: 0 = NativeAdrenoProcCapDefault */
+/* UniXNU-piano: the BoAlloc wired soft caps and the unique physical surface accounting; the board's probe reads piano-gpu-mem-alloc-cap-mib
+ * and piano-gpu-mem-unique-surface, the initial values serve host tests and boot before it. */
+extern "C" {volatile uint32_t native_adreno_gpu_mem_alloc_cap_mib=NativeAdrenoAllocCapDefaultMib;}
+extern "C" {volatile uint32_t native_adreno_gpu_mem_unique_surface=1;}
+extern "C" {volatile uint64_t native_adreno_gpu_non_render_wired_bytes=0;}
 namespace {
 struct PhaseClock {
     uint64_t last=native_adreno_vm_now_us?native_adreno_vm_now_us():0,began=last;
@@ -265,7 +270,7 @@ IOReturn NativeAdrenoVm::detach()
         /* GPU-PAGED P1: the records go; the table pages stay owned until releasePaged (after the bank is disabled) */
         NativeAdrenoDeleteMeta(ranges_,ArmSmmu4KRange,capacity_);NativeAdrenoDeleteMeta(mappings_,Mapping,NativeAdrenoVmMaxObjects);index_.release();
         attached_=false;regions_[0]={};regions_[1]={};context_=nullptr;kit_streams_=nullptr;has_programmer_=false;
-        sync_after_map_=false;
+        sync_after_map_=false;unique_bytes_=0;
         capacity_=0;ranges_=nullptr;mappings_=nullptr;stream_count_=0;window_count_=0;fence_=nullptr;
     }
     lockFree(lock_);lock_=nullptr;
@@ -751,7 +756,10 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
         native_adreno_trace_stage=13;
         if(paged)return paged;
         clock.lap(1,3);
-        if(!(record->permissions&ArmSmmu4KPrivileged))aliasDrop(record->memory);
+        if(!(record->permissions&ArmSmmu4KPrivileged)) {
+            const uint64_t dropped=aliasDrop(record->memory);
+            __atomic_store_n(&unique_bytes_,unique_bytes_>=dropped?unique_bytes_-dropped:0,__ATOMIC_RELAXED);
+        }
         erase(at,1,0);record->mapped_spans=0;result_.completed_spans=spans;
     } else {
     if(at>=spanCount() || ranges_[at].iova!=record->iova || spans>spanCount()-at)return fail(ArmSmmu4KStateMismatch);
@@ -1449,10 +1457,11 @@ IOReturn NativeAdrenoVm::growAlias(const NativeAdrenoMemory *memory)
     growLockDrop(grow_lock_);
     return result;
 }
-void NativeAdrenoVm::aliasRecord(const NativeAdrenoMemory *memory,unsigned cls2)
+uint64_t NativeAdrenoVm::aliasRecord(const NativeAdrenoMemory *memory,unsigned cls2)
 {
     bool has_last=false;uint32_t last_key=0;
     PagedState::AliasBucket *last_b=nullptr;
+    uint64_t added=0;
     for(size_t j=0;j<memory->spanCount();++j) {
         uint64_t cur=memory->spans()[j].physical;
         const uint64_t end=cur+memory->spans()[j].bytes;
@@ -1463,17 +1472,19 @@ void NativeAdrenoVm::aliasRecord(const NativeAdrenoMemory *memory,unsigned cls2)
             has_last=true;last_key=key;last_b=b;
             for(uint64_t p=cur;p<stop;p+=4096) {
                 uint32_t &e=b->pages[(p>>12)&1023u];
-                if(!e) {e=(1u<<2)|cls2;++b->active;}
+                if(!e) {e=(1u<<2)|cls2;++b->active;added+=4096;}
                 else e+=1u<<2;
             }
             cur=stop;
         }
     }
+    return added;
 }
-void NativeAdrenoVm::aliasDrop(const NativeAdrenoMemory *memory)
+uint64_t NativeAdrenoVm::aliasDrop(const NativeAdrenoMemory *memory)
 {
     bool has_last=false;uint32_t last_key=0;
     PagedState::AliasBucket *last_b=nullptr;
+    uint64_t dropped=0;
     for(size_t j=0;j<memory->spanCount();++j) {
         uint64_t cur=memory->spans()[j].physical;
         const uint64_t end=cur+memory->spans()[j].bytes;
@@ -1484,12 +1495,35 @@ void NativeAdrenoVm::aliasDrop(const NativeAdrenoMemory *memory)
             has_last=true;last_key=key;last_b=b;
             for(uint64_t p=cur;p<stop;p+=4096) {
                 uint32_t &e=b->pages[(p>>12)&1023u];
-                if((e>>2)==1u) {e=0;--b->active;}
+                if((e>>2)==1u) {e=0;--b->active;dropped+=4096;}
                 else e-=1u<<2;
             }
             cur=stop;
         }
     }
+    return dropped;
+}
+/* The bytes of this memory no live mapping holds yet (the unique accounting's map-time count): a 4 MiB segment the alias index does
+ * not have (or has empty) counts whole, an existing segment only its unmapped pages. Under the VM lock (mapPagedLocked's cap test). */
+uint64_t NativeAdrenoVm::aliasNewBytes(const NativeAdrenoMemory *memory) const
+{
+    uint64_t added=0;
+    bool has_last=false;uint32_t last_key=0;
+    PagedState::AliasBucket *last_b=nullptr;
+    for(size_t j=0;j<memory->spanCount();++j) {
+        uint64_t cur=memory->spans()[j].physical;
+        const uint64_t end=cur+memory->spans()[j].bytes;
+        while(cur<end) {
+            const uint32_t key=uint32_t(cur>>22);
+            const uint64_t stop=end<((uint64_t(key)+1ULL)<<22)?end:((uint64_t(key)+1ULL)<<22);
+            PagedState::AliasBucket *b=(has_last && key==last_key)?last_b:aliasFind(key);
+            has_last=true;last_key=key;last_b=b;
+            if(!b || !b->active)added+=stop-cur;
+            else for(uint64_t p=cur;p<stop;p+=4096)if(!b->pages[(p>>12)&1023u])added+=4096;
+            cur=stop;
+        }
+    }
+    return added;
 }
 uint64_t NativeAdrenoVm::findConflictIova(uint64_t physical,unsigned mine) const
 {
@@ -1588,22 +1622,29 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
      * past the cap up to cap + render_over_bytes; while it is past the cap every other client is refused (Pressure). The others'
      * reserve test counts their own bytes only (bytes_ - rs_bytes_), so the render server's own mappings no longer eat its reserve. */
     const bool render=client && !keep_reserve;
-    const uint64_t cap=pg_->config.cap_bytes,others=bytes_-rs_bytes_;
-    if(render && bytes_+bytes>cap+pg_->config.render_over_bytes) {
+    /* UniXNU-piano (unique physical surfaces): with piano-gpu-mem-unique-surface on, the caps count the physical pages mapped once
+     * (unique_bytes_: the alias index's 0->1 transitions), an import costing only the pages no live mapping holds yet; off, every
+     * mapping's bytes exactly as before (cur_bytes/add_bytes/others are then bytes_/bytes/bytes_-rs_bytes_). */
+    const bool unique=__atomic_load_n(&native_adreno_gpu_mem_unique_surface,__ATOMIC_RELAXED)!=0;
+    const uint64_t cur_bytes=unique?unique_bytes_:bytes_;
+    const uint64_t add_bytes=(unique && !(permissions&ArmSmmu4KPrivileged) && memory->imported())?aliasNewBytes(memory):bytes;
+    const uint64_t others=cur_bytes>rs_bytes_?cur_bytes-rs_bytes_:0;
+    const uint64_t cap=pg_->config.cap_bytes;
+    if(render && cur_bytes+add_bytes>cap+pg_->config.render_over_bytes) {
         ++pg_->stats.refused_cap;
-        return VM_REFUSE(Cap,kIOReturnNoResources,bytes_,bytes,cap+pg_->config.render_over_bytes,memory);
+        return VM_REFUSE(Cap,kIOReturnNoResources,cur_bytes,add_bytes,cap+pg_->config.render_over_bytes,memory);
     }
-    if(client && !render && bytes_>cap) {
+    if(client && !render && cur_bytes>cap) {
         ++pg_->stats.refused_pressure;
-        return VM_REFUSE(Pressure,kIOReturnNoResources,bytes_,bytes,cap,memory);
+        return VM_REFUSE(Pressure,kIOReturnNoResources,cur_bytes,add_bytes,cap,memory);
     }
-    if(client && !render && bytes_+bytes>cap) {
+    if(client && !render && cur_bytes+add_bytes>cap) {
         ++pg_->stats.refused_cap;
-        return VM_REFUSE(Cap,kIOReturnNoResources,bytes_,bytes,cap,memory);
+        return VM_REFUSE(Cap,kIOReturnNoResources,cur_bytes,add_bytes,cap,memory);
     }
-    if(client && !render && others+bytes+pg_->config.reserve_bytes>cap) {
+    if(client && !render && others+add_bytes+pg_->config.reserve_bytes>cap) {
         ++pg_->stats.refused_reserve;native_adreno_vm_reserve_refused[1]=native_adreno_vm_reserve_refused[1]+1;
-        return VM_REFUSE(ReserveBytes,kIOReturnNoResources,others,bytes,pg_->config.reserve_bytes,memory);
+        return VM_REFUSE(ReserveBytes,kIOReturnNoResources,others,add_bytes,pg_->config.reserve_bytes,memory);
     }
     IOReturn checked=preflightPaged(memory,iova,permissions,writeback,shareability);if(checked)return checked;
     if(!(permissions&ArmSmmu4KPrivileged) && !aliasHasAll(memory)) {pg_->short_alias=true;return kIOReturnNoResources;}
@@ -1661,7 +1702,10 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     const size_t slot=size_t(record-mappings_);
     ranges_[spanCount()]={iova,uint64_t(slot),bytes,permissions,writeback,shareability};
     insert(1,0);record->mapped_spans=1;result_.completed_spans=memory->spanCount();
-    if(!(permissions&ArmSmmu4KPrivileged))aliasRecord(memory,aliasCls2(writeback,shareability));
+    if(!(permissions&ArmSmmu4KPrivileged)) {
+        const uint64_t added=aliasRecord(memory,aliasCls2(writeback,shareability));
+        __atomic_store_n(&unique_bytes_,unique_bytes_+added,__ATOMIC_RELAXED);
+    }
     if(needsSubmitMaintenance(memory,permissions,writeback))linkMaintained(*record);
     clock.lap(0,4);clock.done(0,bytes);
     {
@@ -1894,6 +1938,9 @@ void NativeAdrenoVm::pagedStats(NativeAdrenoVmPagedStats *out) const
     out->l2_blocks=pg_->space.counters.l2_blocks;
     out->l2_blocks_peak=pg_->space.counters.l2_blocks_peak;
     out->l2_splits=pg_->space.counters.l2_splits;
+    out->unique_mapped=__atomic_load_n(&unique_bytes_,__ATOMIC_RELAXED);
+    out->non_render_wired=__atomic_load_n(&native_adreno_gpu_non_render_wired_bytes,__ATOMIC_RELAXED);
+    out->l2_promotions=pg_->space.counters.l2_promotions;
     out->huge2m_en=NativeAdrenoMemory::huge2mUser()?1:0;
     out->huge2m_try=NativeAdrenoMemory::huge2mTries();
     out->huge2m_ok=NativeAdrenoMemory::huge2mSuccesses();
@@ -1919,6 +1966,7 @@ IOReturn NativeAdrenoVm::releasePaged()
         index_.release();ranges_=nullptr;mappings_=nullptr;capacity_=0;
     }
     if(lock_) {lockFree(lock_);lock_=nullptr;}
+    unique_bytes_=0;
     releaseAliasState();
     for(size_t i=0;i<pg_->chunk_count;++i)releaseChunk(pg_->chunks[i]);
     delete pg_;pg_=nullptr;paged_=false;

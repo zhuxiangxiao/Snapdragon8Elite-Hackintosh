@@ -28,9 +28,9 @@ For the Chinese step-by-step build & install walkthrough with 3-code
 | Rust | `rustc 1.102.0-nightly (5989b83b1 2026-12-03)` + `cargo` |
 | Build system | `meson 1.12.1`, `ninja 1.13.2` |
 | Python | `Python 3.14.10` (3.12+ supported) |
-| Apple SDK | `MacOSX26.1.sdk` (cross target `arm64e-apple-macos14.0`) |
+| Apple SDK | `MacOSX.sdk` (`MacOSX26.x.sdk`, cross target `arm64e-apple-macos14.0`) — zero-Apple-ID extraction via `tooling/linux/extract-macos-sdk.py --fetch-apple-cdn` |
 | Cross wrappers | `metal-v2/bin/darwin-a830-cc`, `darwin-a830-cxx`, `darwin-a830-ld`, `metal-v2/meson-cross-darwin-arm64e.ini.in` (`MACOS_SDK`, `LLVM_BIN`, `DARWIN_LLD` env-parameterized) |
-| Pure-Linux vs legacy macOS paths | **100% Linux-native (no macOS / no Xcode needed)**: k27 XNU kernel (`tooling/linux/bootstrap-k27-linux.sh`), UEFI FD (`tooling/firmware/build-fd.sh`), kext builds (`tooling/k27/build-native-*.sh`, `build-native-kext.py`), KC link (`tooling/kc/build-kc-k27.sh`), Metal V2 + Mesa (`metal-v2/build-bundle-f1-a830-debian.sh`), 4K Mach-O signing (`tooling/k27/sign_macho_4k.py`), APFS Data Seed creation & staging (`tooling/userland/make-k273-data-seed-linux.sh` + `tooling/userland/stage.py`), RAM image packing (`tooling/bootimg/build-ram-images.py` + `tooling/bootimg/mkbootimg.py`).<br>**Legacy optional macOS-only helpers (not required for building or RAM-booting)**: one-time `SystemOS` volume formatting via `tooling/k273/make-systemos.sh` (`hdiutil`/`newfs_apfs`), or legacy macOS CI kernel script (`tooling/ci/k27-kernel.sh`). |
+| Pure-Linux sole build path | **100% glibc Linux only (zero macOS, zero Xcode, zero Apple KDK)**: host setup (`tooling/linux/install-host-deps.sh`), MacOSX SDK zero-Apple-ID fetch + extraction (`tooling/linux/extract-macos-sdk.py --fetch-apple-cdn`), IPSW fetch + `ipsw fw aea` decrypt + `lzfse` KC decode (`tooling/repro/fetch-ipsw.py`, `tooling/k273/decrypt-aea.py`, `tooling/k273/decompress-kernelcache.py`), SystemOS APFS assembly (`tooling/k273/make-systemos-linux.sh`, 10240 MiB default), Data Seed creation & staging (`tooling/userland/make-k273-data-seed-linux.sh`, `tooling/userland/stage.py`), dynamic 256/512/1T GPT planning (`tooling/linux/gpt-layout.py`), standalone TrustCache (`tooling/k273/make-trust.py --standalone`), k27 XNU kernel (`tooling/linux/bootstrap-k27-linux.sh`), UEFI FD (`tooling/firmware/build-fd.sh`), kexts (`tooling/ci/build-kexts.sh`), Metal V2 + Mesa (`metal-v2/build-bundle-f1-a830-debian.sh`), 4K Mach-O signing (`tooling/k27/sign_macho_4k.py`), KC link (`tooling/kc/build-kc-k27.sh`), RAM image packing (`tooling/bootimg/build-ram-images.py`), and end-to-end driver (`tooling/linux/build-all-linux.sh`). All legacy macOS-only host scripts have been removed. |
 
 ## 2. Complete Upstream Pin Matrix
 
@@ -84,20 +84,25 @@ of `FW bad` boots — see
 
 ## 4. End-to-End Build Pipeline (8 steps)
 
-1. **Toolchain & pins** — either run inside the Linux builder container
+1. **Host deps, toolchain & SDK** — either run inside the Linux builder container
    (`container/Containerfile`, published to GHCR by `.github/workflows/build-container.yml`),
-   or install `/opt/unixnu-linux` once on a Linux host:
+   or install all Debian/Ubuntu packages, `apfs-dkms` + `apfsprogs`, `ipsw`, `/opt/unixnu-linux`
+   (`ld64-956.6`), and Rust nightly once on a Linux host, then extract `MacOSX.sdk`:
    ```bash
-   python3 scripts/fetch-pins.py
-   sudo python3 unixnu-research/UniXNU/scripts/linux/setup-toolchain.py /opt/unixnu-linux
+   sudo bash tooling/linux/install-host-deps.sh
+   7z x ~/Downloads/Command_Line_Tools_for_Xcode_*.dmg -o/tmp/clt-extract
+   sudo python3 tooling/linux/extract-macos-sdk.py \
+     "/tmp/clt-extract/Command Line Tools/Command Line Tools.pkg" \
+     --out /opt/unixnu-linux/sdks
    bash tools/doctor.sh --mode build
    ```
 2. **k27 + XNU (Linux, zero Xcode, zero KDK)** — run
    `bash tooling/linux/bootstrap-k27-linux.sh` (fetches `k27-tree` with
    `k27/patches/k27-tree/0001..0003`, builds `libcc_kext.a` + `libfirehose_kernel.a`
    from Apple OSS sources, wires `out/x12377/{ldc,inc-net-piano,inc-gfx,inc-hid,storage-abi}`,
-   and builds `kernel-k27-native.macho` + kext compile recipes). On Linux,
-   `tooling/ci/k27-kernel.sh` delegates to `bootstrap-k27-linux.sh` automatically.
+   and builds `kernel-k27-native.macho` + kext compile recipes; pass `verify` to check
+   upstream Apple OSS commits). For the full orchestrated flow from IPSW to gates, see
+   `tooling/linux/build-all-linux.sh --dry-run`.
 3. **UEFI FD** — `tooling/firmware/build-fd.sh` (Mu-Silicium + piano-uefi
    + DarwinBoot + BootShim).
 4. **Drivers** — `tooling/k27/build-native-kext.py` + `tooling/k27/build-native-*.sh`

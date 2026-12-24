@@ -15,8 +15,8 @@
               piano-keyboard-type.sh with the real defaults(1): the four keys into an absent file, nothing on the second run, the
               owner's other keyboards and an owner's own type for one of ours kept, a non-dictionary refused and left as it was
 4. trust      add_trust: one module first with the missing CDHashes only; none when all are there (byte for byte the input)
-5. cdhash     stage-soft-metal.py's cdhash against codesign's CDHash for a fresh ad hoc (linker-signed) binary
-6. seed       stage.py on a 64 MiB APFS image made here with hdiutil (packed as a DBRDISK1 seed): the staged files, modes and
+5. cdhash     trust_helpers.py's cdhash against a fresh ad hoc signed binary
+6. seed       stage.py on a 64 MiB APFS image (Linux apfs-dkms + losetup, packed as a DBRDISK1 seed): the staged files, modes and
               sha256s on the volume, the boot job's command inserted once after settime.sh and before an endless loop, a stale
               file removed, the Disabled plist, the trust cache and the record; the second run up to date (outputs byte for byte the
               same), --force restages with the command still once, the input seed never changed, --out over the input refused;
@@ -24,7 +24,7 @@
 7. live       stage.py --live on the test manifest (the trust check against an installed trust cache that lacks a CDHash, the
               archive's determinism and its SHA256SUMS) and on configs/userland.toml itself (every real unit builds and checks)
 
-Parts 4-7 read stage-soft-metal.py, which needs the k27 tree (PIANO_K27_TREE): skipped without it.
+Parts 4-7 read trust_helpers.py and packed_ramdisk from PIANO_K27_TREE: skipped without it.
   python3 tooling/userland/test-stage.py [--quick]      (--quick: parts 1-3 only)
 """
 import contextlib
@@ -122,8 +122,9 @@ def manifest_tests(tmp):
                            '/usr/local/share/piano/wallpaper/still.png'] and
           all(not f['trust'] and f['mode'] == '0644' for d, f in wall.items() if d.startswith('/usr/local/share/')),
           'piano-still-wallpaper: the script, its job and its three data files (0644, no CDHash)')
-    check(names['piano-wifi']['planned'] and not any(u['planned'] for n, u in names.items() if n != 'piano-wifi'),
-          'piano-wifi is the one planned unit')
+    planned_units = {n for n, u in names.items() if u['planned']}
+    check(planned_units == {'piano-wifi', 'piano-status'},
+          'piano-wifi and piano-status (until PIANO_STATUS_APP is given) are the planned units')
     # cikl1 (2026-11-22): the legacy CIKL policy is retired (off; its binary stays for piano-coreimage-restore's --remove)
     check(all(u['on'] for u in plan['units'] if u['name'] != 'piano-coreimage-compat') and not names['piano-coreimage-compat']['on']
           and names['piano-coreimage-restore']['on'], 'every unit is on in the installed profile but the retired piano-coreimage-compat')
@@ -1185,7 +1186,7 @@ def main():
         if quick:
             print('(--quick: parts 4-7 skipped)')
         elif k27_tree(required=False) is None:
-            print('SKIP 4-7: PIANO_K27_TREE is not set (stage-soft-metal.py reads packed_ramdisk from the k27 tree)')
+            print('SKIP 4-7: PIANO_K27_TREE is not set (trust_helpers.py reads packed_ramdisk from the k27 tree)')
         else:
             trust_tests(tmp / 't')
             cdhash_tests(tmp / 'c')

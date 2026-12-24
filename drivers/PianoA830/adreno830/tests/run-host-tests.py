@@ -78,7 +78,7 @@ KNOWN = {
         'PASS: Gen8 ring: register-free attach, kernel/raw/framed packets with both SRAM inits, fenced WPTR 10 us x 200 with '
         'poison on failure, Busy vs NoResources, exact publication, A830Fence waiter, ring lock, recovery (16 cases)', 'M4/M10'),
     'test_submit': (SUBMIT, ['smmu', 'pm4'],
-        'PASS: 19 execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache '
+        'PASS: 20 execbuf cases over software SMMU/CP peers: exact framed IB packet and fence with no SMMU access, cache '
         'maintenance or TLBI on submit; 9 pre-reference refusals; 44 job slots with one reserved per range (32) and Busy only with '
         'work in flight; ring-full retry within 200 ms; teardown waits; halt/recover/resume; the hang\'s culprit range by fence '
         '(never a passed or poisoned job); poisoned-commit retention; lock hooks', 'M7/M10'),
@@ -92,7 +92,7 @@ KNOWN = {
         'import, FIFO handle quarantine (4096) and slot encoding, ring-full retry vs Busy, M10 lock use (no Memory lock outside the '
         'pool), dispatch sizes, refusals, teardown, device info, two clients, late scope, retire, contiguous '
         'fallback, poisoned commit, CPU leases, queues, connection bytes by kind, teardown past a refused object', 'M7/M9/M10'),
-    'test_pagedvm': ([], ['smmu'],
+    'test_pagedvm': (CORE + ['NativeAdrenoVm.cpp', 'NativeAdrenoSmmuContext.cpp'], ['smmu'],
         'PASS: paged native4K kit: 5 PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit '
         '(34908 leaves, 7 classes); 16 reserve/commit failure cases; 9 shared-root checks; 11 TLB plan checks; 8 audit findings; '
         '2 churn runs (8000 operations, every table page back); gpu-daily3 peak replay 5328 objects 3068 MiB: 1565 table pages '

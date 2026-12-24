@@ -15,6 +15,12 @@
  * `test_pagedvm --replay` prints the replay tables with times (meaningful only in a build without sanitizers). */
 #include "ArmSmmu4KPaged.h"
 #include "ArmSmmu4KLive.h"
+#include "XnuMemoryFixture.h"
+#include "A830SmmuModel.h"
+#include "NativeAdrenoFenceSeq.h"
+#include "NativeAdrenoVm.h"
+#include "NativeAdrenoSmmuContext.h"
+#include "NativeAdrenoMeter.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -963,6 +969,105 @@ static void printReplay(unsigned cycles)
     }
 }
 
+/* --- Unique physical surface accounting (piano-gpu-mem-unique-surface): the VM-level tests of the shared-physical-page caps,
+ * over the model's io and an injected programmer (the set the other VM tests provide). --- */
+/* Host doubles the driver sources call into (the set the VM tests provide). */
+IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
+{CHECK(out);*out={};return kIOReturnSuccess;}
+IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
+{
+    CHECK(mapping && bytes && !(((uintptr_t)mapping|bytes)&4095));
+    CHECK(op==NativeAdrenoClean || op==NativeAdrenoCleanInvalidate || op==NativeAdrenoInvalidate);
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool)
+{return spans && count?kIOReturnSuccess:kIOReturnBadArgument;}
+IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans,size_t count,uint32_t *reset)
+{return spans && count && reset?kIOReturnSuccess:kIOReturnBadArgument;}
+IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation op)
+{if(!physical || !bytes || ((physical|bytes)&4095) || op>NativeAdrenoInvalidate)std::abort();return kIOReturnSuccess;}
+
+/* The injected programmer: the report carries the bank's context offset, as the board's does. */
+static A830SmmuModel model;
+static uint64_t gOffset=0x20000;
+static IOReturn claim(void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;}
+static IOReturn program(void *,unsigned,const ArmSmmu4KContextImage *image,uint64_t ttbr1,NativeAdrenoSmmuProgramReport *r)
+{CHECK(image && r);*r={};r->want=*image;r->want.ttbr1=ttbr1;r->got=r->want;r->context_offset=gOffset;r->step=14;return kIOReturnSuccess;}
+static IOReturn route(void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;}
+static IOReturn verify(void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;}
+static IOReturn faultStreams(void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;}
+static IOReturn disable(void *,unsigned) {return kIOReturnSuccess;}
+static NativeAdrenoSmmuProgrammer programmer()
+{return {&gOffset,&model.io,0x4C017E18,0x40000015,0x5511,claim,program,route,verify,faultStreams,disable,false};}
+
+/* A paged VM over the model's io, attached the way the GPU context attaches one. */
+struct Paged {NativeAdrenoSmmuContext ctx;NativeAdrenoVm vm;};
+
+/* The unique-accounting VM: a 64 KiB BO against a 96 KiB cap and a 32 KiB reserve (the reserve below the cap), the 1 GiB space
+ * and the 4 GiB physical base above the table chunks. */
+static constexpr uint64_t UniqueAperture=uint64_t(1)<<30,UniqueBase=0x100000000ull,UniqueBytes=64*1024,UniqueReserve=32*1024;
+static IOReturn attachUnique(Paged &p)
+{
+    model.boot(77);
+    NativeAdrenoVmPagedConfig pc;
+    pc.input_bits=36;pc.output_bits=36;pc.aperture=UniqueAperture;
+    pc.cap_bytes=UniqueBytes+UniqueReserve;pc.reserve_bytes=UniqueReserve;
+    uint64_t root=0;
+    IOReturn status=p.vm.preparePaged(pc,&root);
+    if(status)return status;
+    status=p.ctx.preparePaged(root,UniqueAperture,size_t(UniqueAperture/4096),0,1,4000,36,36);
+    if(status)return status;
+    const ArmSmmu4KStream stream{0,0};
+    const NativeAdrenoSmmuProgrammer prog=programmer();
+    status=p.ctx.program(&prog,&stream,1);
+    if(status)return status;
+    status=p.ctx.attach();
+    if(status)return status;
+    return p.vm.attachPaged(p.ctx.binding(),262144);
+}
+/* Two imports of the same physical pages (a cross-process shared IOSurface): the first map counts the pages once, the second
+ * import costs nothing of the cap/reserve, and the counter returns to zero only after the last importer unmaps; off, the
+ * per-mapping counting returns and the second import is refused. */
+static void testUniqueSurface()
+{
+    {
+        fixture.next_physical=UniqueBase;
+        NativeAdrenoMemory first;
+        CHECK(first.importTask(reinterpret_cast<void *>(0x77),0x7f000000,UniqueBytes,36,UniqueBytes)==kIOReturnSuccess);
+        fixture.next_physical=UniqueBase;
+        NativeAdrenoMemory second;
+        CHECK(second.importTask(reinterpret_cast<void *>(0x78),0x7f000000,UniqueBytes,36,UniqueBytes)==kIOReturnSuccess);
+        Paged p;
+        CHECK(attachUnique(p)==kIOReturnSuccess && p.vm.attached() && !p.vm.poisoned());
+        uint64_t ha=0,hb=0;
+        CHECK(p.vm.mapClient(&first,0x100000,R|W,0,2,&ha,1,1)==kIOReturnSuccess && ha);
+        CHECK(p.vm.uniqueMappedBytes()==UniqueBytes);
+        CHECK(p.vm.mapClient(&second,0x200000,R|W,0,2,&hb,1,1)==kIOReturnSuccess && hb);
+        CHECK(p.vm.uniqueMappedBytes()==UniqueBytes);
+        CHECK(p.vm.unmap(hb)==kIOReturnSuccess && p.vm.uniqueMappedBytes()==UniqueBytes);
+        CHECK(p.vm.unmap(ha)==kIOReturnSuccess && p.vm.uniqueMappedBytes()==0);
+        CHECK(p.vm.detach()==kIOReturnSuccess && p.vm.releasePaged()==kIOReturnSuccess);
+        CHECK(first.release()==kIOReturnSuccess && second.release()==kIOReturnSuccess);
+    }
+    {
+        native_adreno_gpu_mem_unique_surface=0;
+        fixture.next_physical=UniqueBase;
+        NativeAdrenoMemory first;
+        CHECK(first.importTask(reinterpret_cast<void *>(0x77),0x7f000000,UniqueBytes,36,UniqueBytes)==kIOReturnSuccess);
+        fixture.next_physical=UniqueBase;
+        NativeAdrenoMemory second;
+        CHECK(second.importTask(reinterpret_cast<void *>(0x78),0x7f000000,UniqueBytes,36,UniqueBytes)==kIOReturnSuccess);
+        Paged p;
+        CHECK(attachUnique(p)==kIOReturnSuccess);
+        uint64_t ha=0,hb=0;
+        CHECK(p.vm.mapClient(&first,0x100000,R|W,0,2,&ha,1,1)==kIOReturnSuccess && ha);
+        CHECK(p.vm.mapClient(&second,0x200000,R|W,0,2,&hb,1,1)==kIOReturnNoResources);
+        CHECK(p.vm.unmap(ha)==kIOReturnSuccess && p.vm.uniqueMappedBytes()==0);
+        CHECK(p.vm.detach()==kIOReturnSuccess && p.vm.releasePaged()==kIOReturnSuccess);
+        CHECK(first.release()==kIOReturnSuccess && second.release()==kIOReturnSuccess);
+        native_adreno_gpu_mem_unique_surface=1;
+    }
+}
 int main(int argc,char **argv)
 {
     if(argc>1 && !std::strcmp(argv[1],"--replay")) {printReplay(argc>2?(unsigned)std::atoi(argv[2]):30);return 0;}
@@ -978,6 +1083,7 @@ int main(int argc,char **argv)
     CHECK(global.tables==pool.tables && global.objects==5328);
     const Churn churn=replayChurn(0,4);
     CHECK(churn.end_tables<=churn.peak_tables);
+    testUniqueSurface();
     std::printf("PASS: paged native4K kit: %u PTE profiles byte-equal to ArmSmmu4KBuild at 32/36/39 bits and accepted by the live audit "
                 "(%zu leaves, 7 classes); %u reserve/commit failure cases; %u shared-root checks; %u TLB plan checks; %u audit findings; "
                 "%u churn runs (%llu operations, every table page back); gpu-daily3 peak replay %llu objects %llu MiB: %llu table pages "

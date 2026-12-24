@@ -2624,9 +2624,10 @@ IOReturn NativeGopDisplay::abort_swap_gated(IOMFBSwapIORequest *swap, IOMFBSwapI
     const IOReturn ret = IOMobileFramebufferLegacy::abort_swap_gated(swap, head, state);
     if (IOLock *const lock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
         const uint32_t familyLast = __atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE);
+        const bool queuesBusy = anySwapQueueActive();
         IOLockLock(lock);
         fSwapTimeline.syncCompleted(familyLast);
-        fSwapTimeline.onAbortSwap(abortedID, anySwapQueueActive() || fSubmittingSwaps != 0);
+        fSwapTimeline.onAbortSwap(abortedID, queuesBusy || fSubmittingSwaps != 0);
         if (abortedID)
             fSwapSync.cancel(abortedID);
         thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
@@ -2791,6 +2792,7 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
         swapBrightness(reinterpret_cast<const uint8_t *>(rec));
     const IOReturn ret = IOMobileFramebufferLegacy::swap_submit(rec, client, out);
     if (waitLock) {
+        const bool queuesBusy = anySwapQueueActive();
         IOLockLock(waitLock);
         --fSubmittingSwaps;
         if (ret != kIOReturnSuccess) {
@@ -2799,23 +2801,22 @@ IOReturn NativeGopDisplay::swap_submit(IOMFBSwapRec *rec, IOUserClient *client, 
                 fSwapSync.cancel(recSwapID);
             }
             fSwapTimeline.syncCompleted(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE));
-            if (fSubmittingSwaps == 0 && !anySwapQueueActive())
+            if (!queuesBusy && fSubmittingSwaps == 0)
                 fSwapTimeline.reconcileIdleQueue();
             thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
         } else {
-            // A synchronous completion may already have removed recSwapID.
-            // Never reinsert the same request after returning from the family.
-            if (out && *out && *out != recSwapID) {
-                fSwapTimeline.forgetPending(recSwapID);
+            if (out && *out) {
                 fSwapTimeline.noteSubmit(*out);
                 /* The family may hand out a different swapID than the record's: keep the snapshot
                  * on the ID the completion will actually carry. */
-                fSwapSync.record(*out, submitHoldWatermark, submitFenced, submitFence);
-                if (recSwapID)
-                    fSwapSync.cancel(recSwapID);
+                if (*out != recSwapID) {
+                    fSwapSync.record(*out, submitHoldWatermark, submitFenced, submitFence);
+                    if (recSwapID)
+                        fSwapSync.cancel(recSwapID);
+                }
             }
             fSwapTimeline.syncCompleted(__atomic_load_n(&at<uint32_t>(this, kLastCompletedSwap), __ATOMIC_ACQUIRE));
-            if (fSubmittingSwaps == 0 && !anySwapQueueActive()) {
+            if (!queuesBusy && fSubmittingSwaps == 0) {
                 fSwapTimeline.reconcileIdleQueue();
                 thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
             }
@@ -3166,26 +3167,12 @@ void NativeGopDisplay::program_hardware_gated()
     }
     gopcompose::LayerChange change;
     Job job = fPipe.swapJob(layers, fenced, fence, fFlipMode, &change);
-    const bool asyncHwCursor =
-        fFlipMode && fHwCursor &&
-        (__atomic_load_n(&gGopAsyncCursor, __ATOMIC_ACQUIRE) != 0u) &&
-        (__atomic_load_n(&fHwCursorRuntimeOff, __ATOMIC_ACQUIRE) == 0u) &&
-        __atomic_load_n(&fHwCursorActive, __ATOMIC_ACQUIRE) &&
-        job.kind == Job::kCursor;
-    if (asyncHwCursor && !change.other && !change.taken[1] && !change.released[1] &&
-        job.overlay && job.base && job.base == __atomic_load_n(&fFlippedSurface, __ATOMIC_ACQUIRE)) {
-        // Moving the live DMA4 glyph needs no GPU work on the next main frame.
-        // Keep producer dependencies for new surfaces and software composition.
-        job.fenced = false;
-        job.fence = 0;
-        job.holdWatermark = 0;
-    } else if (hasHold) {
+    if (hasHold)
         job.holdWatermark = holdWatermark;
-    }
-    erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, job.fenced ? job.fence : 0, uint32_t(job.content));
-    if (job.fenced && job.kind != Job::kNone &&
-        (syncTaken ? !gpuRetired(job.fence) : static_cast<int32_t>(retired - job.fence) < 0))
-        armGpuFenceDeadline(job.fence);
+    erhaiTrace(fTrace, kErhaiTraceSwapProgram, swapID, fenced ? fence : 0, uint32_t(job.content));
+    if (fenced && job.kind != Job::kNone &&
+        (syncTaken ? !gpuRetired(fence) : static_cast<int32_t>(retired - fence) < 0))
+        armGpuFenceDeadline(fence);
     for (const void *taken : change.taken)   // the layers' own references
         if (taken)
             reinterpret_cast<const OSObject *>(taken)->retain();
@@ -3221,6 +3208,12 @@ void NativeGopDisplay::program_hardware_gated()
     const bool coalesceSuperseded =
         (__atomic_load_n(&gGopCoalesce, __ATOMIC_ACQUIRE) != 0u) &&
         job.kind == Job::kFull && change.base && hasReadyReplacingMainSwap_gated();
+    const bool asyncHwCursor =
+        fFlipMode && fHwCursor &&
+        (__atomic_load_n(&gGopAsyncCursor, __ATOMIC_ACQUIRE) != 0u) &&
+        (__atomic_load_n(&fHwCursorRuntimeOff, __ATOMIC_ACQUIRE) == 0u) &&
+        __atomic_load_n(&fHwCursorActive, __ATOMIC_ACQUIRE) &&
+        job.kind == Job::kCursor;
     retainJob(job);
     IOLockLock(fCopyLock);
     const void *const liveFlipped = __atomic_load_n(&fFlippedSurface, __ATOMIC_ACQUIRE);
@@ -3535,7 +3528,7 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
     display->fPipe.swapDone(lastFlipped);
     const uint64_t relbufAbs = display->fExternal ? 0ull : __atomic_load_n(&display->fLastLatchAbs, __ATOMIC_ACQUIRE);
     const bool deferRelbuf = !display->fExternal && __atomic_load_n(&display->fDeferRelbuf, __ATOMIC_ACQUIRE) != 0;
-    const bool latchedScanout = deferRelbuf && isMain && lastFlipped && lastLatched;
+    const bool latchedScanout = deferRelbuf && lastFlipped && lastLatched;
     if (IOLock *const waitLock = __atomic_load_n(&display->fSwapWaitLock, __ATOMIC_ACQUIRE)) {
         IOLockLock(waitLock);
         display->fSwapTimeline.setDeferRelbuf(deferRelbuf);
@@ -4237,12 +4230,8 @@ void NativeGopDisplay::copyLoop()
         IOLockLock(fCopyLock);
         if (!job.refresh) {
             __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
-            // Never let a cursor-only swap overwrite fLastLatched from an unconsumed main-frame flip,
-            // which would otherwise release WindowServer's live scanout buffer prematurely.
-            if (job.kind == Job::kFull || bootBacked) {
-                fLastLatched = latched;
-                fLastBootBack = bootBacked;
-            }
+            fLastLatched = latched;
+            fLastBootBack = bootBacked;
             if (latchAbs)
                 __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
         }

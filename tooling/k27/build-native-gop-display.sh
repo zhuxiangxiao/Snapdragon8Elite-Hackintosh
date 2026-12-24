@@ -41,13 +41,29 @@ if [ ! -f "$CACHE/IOMobileFramebufferABI.h" ] || [ ! -f "$CACHE/abi" ]; then
     python3 "$K/scripts/gen-iomfb-abi.py" "$KC_BASE" "$CACHE/IOMobileFramebufferABI.h.tmp" && mv "$CACHE/IOMobileFramebufferABI.h.tmp" "$CACHE/IOMobileFramebufferABI.h"
     echo 1 > "$CACHE/abi"
   else
-    REF=${IOMFB_ABI_REFERENCE_KC:-$K/out/kc/kc27.bin}
+    # IOMFB_ABI_REFERENCE_KC wins; else the k27 tree's kc27.bin when present; else probe the
+    # vma2 collection fetch-ipsw.py --with-vma2 stages (repo out/ first, then the tree's own
+    # out/); else fall back to the original default (check-family-abi.py reports what is missing).
+    if [ -n "${IOMFB_ABI_REFERENCE_KC:-}" ]; then
+      REF=$IOMFB_ABI_REFERENCE_KC
+    elif [ -f "$K/out/kc/kc27.bin" ]; then
+      REF=$K/out/kc/kc27.bin
+    elif [ -f "$D/out/inputs/k273/kc/kc273-vma2.bin" ]; then
+      REF=$D/out/inputs/k273/kc/kc273-vma2.bin
+    elif [ -f "$K/out/kc/kc273-vma2.bin" ]; then
+      REF=$K/out/kc/kc273-vma2.bin
+    else
+      REF=$K/out/kc/kc27.bin
+    fi
     python3 "$D/tooling/k273/check-family-abi.py" --vtables-only "$REF" "$KC_BASE" IOMobileFramebuffer@com.apple.iokit.IOMobileGraphicsFamily \
       IOMobileFramebufferLegacy@com.apple.iokit.IOMobileGraphicsFamily IOMFBSwapIORequest@com.apple.iokit.IOMobileGraphicsFamily > "$CACHE/abi-check.txt" \
       || { cat "$CACHE/abi-check.txt" >&2; echo "Error: the IOMobileFramebuffer vtables of $KC_BASE are not $REF's" >&2; exit 1; }
     SIZES=$(awk '$1 == "size" {printf "%s:%s:%s ", $2, $3, $4}' "$CACHE/abi-check.txt")
     case " $SIZES " in
       *" IOMobileFramebuffer:144:144 IOMobileFramebufferLegacy:7640:9120 IOMFBSwapIORequest:3400:4056 "*) ABI=2 ;;
+      # the vma2 collection's sizes already are the target's (IOMobileFramebufferLegacy 9120 = 0x23a0):
+      # the sed below is a no-op there and the grep still passes
+      *" IOMobileFramebuffer:144:144 IOMobileFramebufferLegacy:9120:9120 IOMFBSwapIORequest:4056:4056 "*) ABI=2 ;;
       *) echo "Error: no NativeGopDisplay offsets for this IOMobileGraphicsFamily layout ($SIZES)" >&2; exit 1 ;;
     esac
     python3 "$K/scripts/gen-iomfb-abi.py" "$REF" "$CACHE/IOMobileFramebufferABI.h.ref"

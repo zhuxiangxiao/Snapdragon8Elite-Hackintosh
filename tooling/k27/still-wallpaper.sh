@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # The test images' still wallpaper, the power-saving default (docs/drivers/gpu-userspace.md, "Allocation limits and the video wallpaper,
-# 2026-11-12"): staged by tooling/k27/build-desktop-images.sh and tooling/k27/build-gfx-test-images.sh (DESK_WALLPAPER=still, the
+# 2026-11-12"): staged via tooling/userland/stage.py (DESK_WALLPAPER=still, the
 # default) as /private/var/piano/still-wallpaper.sh with its files (tooling/k27/still-wallpaper.py) in /private/var/piano/wallpaper,
 # and run as root by the seed's boot job after settime.sh. SecurityAgent reads the login window's picture about 7 s after settime.sh
 # (run 20261112-104004). Without the picture it plays the default aerial wallpaper, a 4096x2160 video decoded in software.

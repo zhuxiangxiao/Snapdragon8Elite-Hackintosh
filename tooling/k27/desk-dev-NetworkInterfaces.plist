@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- The desk-dev image's /Library/Preferences/SystemConfiguration/NetworkInterfaces.plist (tooling/k27/build-desktop-images.sh
+<!-- The desk-dev image's /Library/Preferences/SystemConfiguration/NetworkInterfaces.plist (staged via tooling/userland/stage.py
      desk-dev; docs/drivers/usb-device-debug.md section 14.8): configd's InterfaceNamer database with the two Ethernet interfaces of
      a native boot, by their fixed MACs: PianoNullEthernet's built-in en0 (02:50:49:41:4e:01) and PianoUsbNet's en1, the USB network
      (02:50:49:41:4e:02). InterfaceNamer names an interface whose prefix and MAC are in its database at once ("Assigned unit N (from

@@ -312,5 +312,12 @@ class UserlandTests(unittest.TestCase):
             self.assertEqual(legacy.read_text(), text)
 
 
+class UserlandStatusTests(unittest.TestCase):
+    def test_piano_status_is_planned(self):
+        values = tomllib.loads((ROOT / 'configs/userland.toml').read_text())
+        unit = next(u for u in values['unit'] if u.get('name') == 'piano-status')
+        self.assertEqual(unit.get('status'), 'planned')
+
+
 if __name__ == '__main__':
     unittest.main()

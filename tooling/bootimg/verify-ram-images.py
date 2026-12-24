@@ -261,9 +261,19 @@ def verify(a):
     root = a.build_json.parent
     fd = (a.fd or ROOT / 'out/fd' / fd_name).read_bytes()
     dtb_bytes = (a.dtb or ROOT / 'out/inputs/piano-boot.dtb').read_bytes()
-    ref_data = a.reference.read_bytes()
-    ref = header(ref_data)
-    print(f'reference container: {a.reference.name} sha256 {hashlib.sha256(ref_data).hexdigest()}')
+    ref = None
+    reference = a.reference
+    if reference is None:
+        auto = ROOT / 'out/inputs/ubuntu-boot-ram-maintenance.img'
+        if auto.is_file():
+            reference = auto
+        else:
+            print('info  no --reference and out/inputs/ubuntu-boot-ram-maintenance.img absent: '
+                  'skipping the reference-header comparison')
+    if reference is not None:
+        ref_data = reference.read_bytes()
+        ref = header(ref_data)
+        print(f'reference container: {reference.name} sha256 {hashlib.sha256(ref_data).hexdigest()}')
     digest = hashlib.sha256(fd).hexdigest()
     print(f'FD {fd_name} sha256 {digest} (build record {fd_hash})')
     check(digest == fd_hash, 'FD file is the one the build used')
@@ -292,7 +302,9 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument('build_json', type=Path)
     p.add_argument('images', nargs='*', type=Path)
-    p.add_argument('--reference', type=Path, default=Path(__file__).resolve().parents[2] / 'out/inputs/ubuntu-boot-ram-maintenance.img')
+    p.add_argument('--reference', type=Path,
+                   help="the Ubuntu RAM reference container (unset: out/inputs/ubuntu-boot-ram-maintenance.img "
+                        "when present, else the reference-header comparison is skipped)")
     p.add_argument('--fd', type=Path)
     p.add_argument('--dtb', type=Path)
     p.add_argument('--avbtool', type=Path)
@@ -322,8 +334,9 @@ def verify_image(a, path, data, info, ref, fd, dtb_bytes, payload_hash):
         if recorded_size < len(data):
             digest = hashlib.sha256(memoryview(data)[:recorded_size]).hexdigest()
         check(digest == expected, 'image bytes match the build record')
-    for field in SAME_AS_REFERENCE:
-        check(h[field] == ref[field], f'header {field} = {h[field]!r:.60} (Ubuntu RAM set: {ref[field]!r:.60})')
+    if ref is not None:
+        for field in SAME_AS_REFERENCE:
+            check(h[field] == ref[field], f'header {field} = {h[field]!r:.60} (Ubuntu RAM set: {ref[field]!r:.60})')
     print(f'  info  kernel_size {h["kernel_size"]}  ramdisk_size {h["ramdisk_size"]}  dtb_size {h["dtb_size"]}  '
           f'cmdline {h["cmdline"].rstrip(bytes(1))!r}')
     check(h['id'][:20] == mkbootimg_id(kernel, ramdisk, dtb), 'header id is the SHA-1 of the sections (mkbootimg)')

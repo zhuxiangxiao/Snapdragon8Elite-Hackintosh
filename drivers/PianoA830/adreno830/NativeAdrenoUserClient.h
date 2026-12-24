@@ -83,6 +83,7 @@ enum NativeAdrenoAllocWhy : uint8_t {
                                         * the render server (0: none kept); no pool room and XNU gave no (contiguous) pages, or the fill */
     NativeAdrenoAllocWhyWriteCombine,  /* a bytes, b status: the pages' write-combined attribute */
     NativeAdrenoAllocWhyImport,        /* a bytes, b status, c the import's stage (native_adreno_import_stage), d the address */
+    NativeAdrenoAllocWhyAllocCap,      /* a bytes, b current wired bytes, c cap bytes, d 0=per-process / 1=global */
 };
 struct NativeAdrenoAllocRefusal {uint8_t why;uint32_t method;uint64_t a,b,c,d,e;NativeAdrenoMemoryFailure failure{};};
 struct NativeAdrenoResidencyUsage {
@@ -97,6 +98,7 @@ class NativeAdrenoUserClient final {
         uint64_t handle=0;
         uint64_t mapped=0;
         uint64_t iova=0;
+        uint64_t wired_reserved_bytes=0;   /* UniXNU-piano: global non-render wired bytes reserved for this BO (0: none; freeBo's release gives it back) */
         uint64_t freed_at=0;          /* allocation count when the slot was last freed (FIFO quarantine) */
         uint32_t generation=0;        /* times the slot was handed out */
         bool used=false;
@@ -125,6 +127,7 @@ class NativeAdrenoUserClient final {
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: the live mappings (relaxed atomics, written under the connection's lock) and the last BoMap refusal. */
     uint64_t mapped_objects_=0,mapped_spans_=0,mapped_bytes_=0;
+    uint64_t owned_mapped_bytes_=0;   /* UniXNU-piano: the own BOs' mapped bytes (the proc cap's unique accounting; imports excluded) */
     uint64_t peak_mapped_bytes_=0,peak_import_bytes_=0,imports_=0,peak_imports_=0;
     /* UniXNU-piano (2026-11-12): the live objects by size class (account() adds and takes away; relaxed atomics, as the bytes above). */
     uint64_t size_count_[NativeAdrenoSizeClasses]={},size_bytes_[NativeAdrenoSizeClasses]={};
@@ -137,6 +140,9 @@ class NativeAdrenoUserClient final {
     IOReturn refuseAlloc(uint8_t why,uint32_t method,IOReturn status,uint64_t a=0,uint64_t b=0,uint64_t c=0,uint64_t d=0,uint64_t e=0)
     {alloc_refusal_={why,method,a,b,c,d,e};return status;}
     IOReturn refuseAllocMemory(uint64_t bytes,IOReturn status);
+    /* UniXNU-piano: the BoAlloc wired soft caps (piano-gpu-mem-alloc-cap-mib / the global), every client but the render server:
+     * this process's wired bytes plus the request, then an atomic global reservation. *reserved takes the reservation on success. */
+    IOReturn reserveWired(uint64_t bytes,uint64_t *reserved);
     /* UniXNU-piano (2026-11-21): the last Submit refusal (NativeAdrenoSubmitRefusal): this object's own checks, or the submit object's
      * with the entry's BO handle put back in (its VM mapping handle in b). count is the request's buffer_count. */
     NativeAdrenoSubmitRefusal submit_refusal_{};

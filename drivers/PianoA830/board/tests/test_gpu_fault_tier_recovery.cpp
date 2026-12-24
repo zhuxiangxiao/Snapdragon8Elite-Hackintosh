@@ -151,7 +151,9 @@ struct Rig {
         vm.setFenceSource(&memptrs[1]);
         CHECK(submit.attach(&vm, &ring) == kIOReturnSuccess);
         CHECK(submit.attachReplayStore(replayWords, std::size(replayWords)) == kIOReturnSuccess);
-        CHECK(fence.start(A830FenceConfig{.memptrs = memptrs}) == kIOReturnSuccess);
+        A830FenceConfig fenceConfig = {};
+        fenceConfig.memptrs = memptrs;
+        CHECK(fence.start(fenceConfig) == kIOReturnSuccess);
         fence.stopWatchdog();
         const NativeAdrenoRingWaiter waiter{&fence, A830Fence::ringWaiter, A830Fence::ringStamp};
         ring.setWaiter(&waiter);

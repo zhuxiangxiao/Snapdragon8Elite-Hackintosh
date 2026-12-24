@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Deploy the Pure UniXNU Multi-OS ESP menu: kernel/ADT/trust/seed payloads, firmware and a clean unixnu.toml.
+
+macOS / HyperOS / Linux / Fastboot switch directly in the UniXNU UEFI menu — our UniXNU UEFI FD with the
+firmware/patches/unixnu/0003-UniXNULib-piano-boot-flag-menu-actions menu actions — so the tablet boots without a
+PC every day. Pure Python, zero third-party dependencies, safe & idempotent:
+
+  1. NEVER deletes or overwrites EFI/Microsoft, EFI/systemd, EFI/ubuntu, EFI/debian or loader/ (every write is
+     under EFI/UniXNU/ and refused elsewhere);
+  2. backs up an existing EFI/UniXNU/unixnu.toml to unixnu.toml.bak-<timestamp> before writing;
+  3. atomic temp-file write + SHA-256 read-back of every copied payload (kernel.macho, kernel.macho.adt,
+     kernel.macho.trustcache, scratch-data.img, firmware files);
+  4. generates a clean unixnu.toml (version 1, [boot] timeout 5 default macos connect_all, [ui] landscape splash,
+     [kits] autoload false) with macos, optional macos-prev (--keep-prev), android (HyperOS), optional linux and
+     fastboot (Reboot to Bootloader) entries;
+  5. NEVER writes 3-codes, MACs, serials or personal LBAs (the store LBA only via --data-store-lba).
+
+    deploy-esp-multiboot.py --esp-mount /boot/efi --kc KC --adt ADT --trust TRUST --seed SEED [--firmware-dir DIR]
+                            [--profile PATH] [--data-store-lba N] [--root-part NAME]
+                            [--linux-kernel K] [--linux-dtb D] [--linux-root PART] [--logo-bmp BMP]
+                            [--keep-prev] [--ram-dir DIR] [--dry-run]
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        from pip._vendor import tomli as tomllib
+
+D = Path(__file__).resolve().parents[2]
+ROOT = 'EFI/UniXNU'
+PAYLOADS = ROOT + '/Payloads'
+PREV = 'Payloads/previous'   # the --keep-prev rollback directory, relative to EFI/UniXNU
+TOML = ROOT + '/unixnu.toml'
+DEFAULT_PROFILE = D / 'configs/profiles/piano-120hz-v2.toml'
+DEFAULT_FIRMWARE = D / 'out/firmware'
+# The payload roles and the file names DarwinBoot loads below EFI/UniXNU (tooling/k273/build-k273-esp.py's layout).
+ROLES = (('kc', 'kernel.macho', 0o755), ('adt', 'kernel.macho.adt', 0o644),
+         ('trust', 'kernel.macho.trustcache', 0o644), ('seed', 'scratch-data.img', 0o644))
+# --ram-dir candidate sources per role, most specific first; verified against build-A-bundled.json's shas.
+RAM_CANDIDATES = {
+    'kc': ('out/k273/kc-k273-native.bin', 'out/k27/kc-k27-native.bin'),
+    'adt': ('out/adt/piano.adt', 'out/adt/piano-k27.adt'),
+    'trust': ('out/userland/full-parity/kernel.macho.trustcache', 'out/userland/stage/kernel.macho.trustcache'),
+    'seed': ('out/userland/full-parity/scratch-data.img', 'out/userland/stage/scratch-data.img'),
+}
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def boot_args(profile_path, root_part, data_store_lba):
+    """The macos entry's boot line: the profile's tokens with the root part and the store binding replaced."""
+    profile = tomllib.loads(Path(profile_path).read_text())
+    args = [a for a in profile.get('args', [])
+            if not a.startswith(('native-ufs-root-part=', 'data-persist=', 'data-store-lba='))]
+    args.append(f'native-ufs-root-part={root_part}')
+    if data_store_lba is not None:
+        args += ['data-persist=2', f'data-store-lba={data_store_lba}']
+    else:
+        args.append('data-persist=0')
+    return ' '.join(args)
+
+
+def entry_text(entry):
+    return '[[entry]]\n' + ''.join(f'{k} = {json.dumps(str(v))}\n' for k, v in entry.items())
+
+
+def toml_text(entries, logo=False):
+    ui = ('[ui]\ntitle = "Xiaomi Pad 8 Pro"\nlayout = "landscape"\nboot_splash = true\nsplash_hold_ms = 0\n'
+          + ('logo_bmp = "logo.bmp"\n' if logo else ''))
+    head = ('# Pure UniXNU Multi-OS menu for Xiaomi Pad 8 Pro (tooling/linux/deploy-esp-multiboot.py).\n'
+            '# macOS (this deploy), HyperOS (android), Linux (when present) and ABL fastboot switch in the UniXNU UEFI menu.\n'
+            'version = 1\n[boot]\ntimeout = 5\ndefault = "macos"\nconnect_all = true\n' + ui + '[kits]\nautoload = false\n')
+    return head + ''.join(entry_text(e) for e in entries)
+
+
+def macos_entry(args_line, path='kernel.macho', initrd='scratch-data.img', title='macOS', ident='macos'):
+    return {'id': ident, 'title': title, 'type': 'xnu', 'path': path, 'initrd': initrd, 'args': args_line}
+
+
+def android_entry():
+    return {'id': 'android', 'title': 'HyperOS', 'type': 'action', 'action': 'android'}
+
+
+def fastboot_entry():
+    return {'id': 'fastboot', 'title': 'Reboot to Bootloader', 'type': 'action', 'action': 'fastboot'}
+
+
+def linux_entry(kernel, dtb, root_part):
+    return {'id': 'linux', 'title': 'Linux', 'type': 'linux', 'path': kernel, 'dtb': dtb, 'root': root_part}
+
+
+def esp_path(path, esp, root_dir):
+    """PATH as an entry path UniXNULib resolves below EFI/UniXNU, or None when it is not on the ESP."""
+    resolved = Path(path).resolve()
+    if resolved.is_relative_to(esp):
+        return os.path.relpath(resolved, root_dir)
+    return None
+
+
+def detect_linux(esp, root_dir):
+    """(kernel, dtb) entry paths when a Linux-yz vmlinuz + .dtb exists under EFI/UniXNU/ or the ESP root."""
+    for base in (root_dir, esp):
+        kernel = base / 'Linux-yz/vmlinuz'
+        if not kernel.is_file():
+            continue
+        dtb = kernel.with_name(kernel.stem + '.dtb')
+        if not dtb.is_file():
+            candidates = sorted(base.glob('Linux-yz/*.dtb'))
+            dtb = candidates[0] if candidates else None
+        if dtb is None or not dtb.is_file():
+            continue
+        return (os.path.relpath(kernel, root_dir), os.path.relpath(dtb, root_dir))
+    return None
+
+
+def ram_dir_sources(ram_dir):
+    """role -> path discovered from a RAM build's directory: build-A-bundled.json's shas verified against candidates."""
+    ram_dir = Path(ram_dir).resolve()
+    record = ram_dir / 'build-A-bundled.json'
+    if not record.is_file():
+        raise SystemExit(f'--ram-dir {ram_dir}: no build-A-bundled.json (tooling/bootimg/build-ram-images.py writes it)')
+    report = json.loads(record.read_text())
+    images = report.get('images') or {}
+    macos = next((info for name, info in images.items() if name.startswith('boot-piano-macos-ram-')), None)
+    if macos is None:
+        raise SystemExit(f'{record}: no macOS RAM image record (boot-piano-macos-ram-*): build it first')
+    found, tried = {}, []
+    for role, _name, _mode in ROLES:
+        want = macos.get(f'{role}_sha256')
+        for rel in RAM_CANDIDATES[role]:
+            cand = D / rel
+            tried.append(str(cand))
+            if not cand.is_file():
+                continue
+            if want and sha256(cand) != want:
+                continue
+            found[role] = cand
+            break
+    missing = [role for role, _n, _m in ROLES if role not in found]
+    if missing:
+        raise SystemExit(f'--ram-dir {ram_dir}: no candidate matches the record for {", ".join(missing)} '
+                         f'(tried: {"; ".join(tried)}); pass --kc/--adt/--trust/--seed explicitly')
+    return found
+
+
+def atomic_write(dest, data, mode):
+    """Temp-file write in dest's directory + os.replace: readers never see a half-written file."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=str(dest.parent), prefix=f'.{dest.name}.')
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+        os.replace(temporary, dest)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def copy_verified(src, dest, mode, guard):
+    """Atomic copy + SHA-256 read-back; every destination must be under the guarded directory."""
+    src = Path(src)
+    if not src.is_file():
+        raise SystemExit(f'{src}: no such file')
+    if not Path(dest).resolve().is_relative_to(guard):
+        raise SystemExit(f'{dest}: refused — only {guard} is ever written')
+    data = src.read_bytes()
+    atomic_write(dest, data, mode)
+    if sha256(dest) != hashlib.sha256(data).hexdigest():
+        raise SystemExit(f'{dest}: SHA-256 read-back differs after the copy')
+    return hashlib.sha256(data).hexdigest()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--esp-mount', type=Path, help='the mounted FAT32 ESP (e.g. /boot/efi); required unless --dry-run')
+    p.add_argument('--kc', type=Path, help='the kernel collection (a 27.3 build)')
+    p.add_argument('--adt', type=Path, help='its ADT (the same build)')
+    p.add_argument('--trust', type=Path, help='its trust cache (the full-parity staged one covers every Mach-O)')
+    p.add_argument('--seed', type=Path, help='its Data seed (the full-parity staged one)')
+    p.add_argument('--ram-dir', type=Path, help='a RAM build directory: discovers the payloads from build-A-bundled.json')
+    p.add_argument('--firmware-dir', type=Path, help=f'firmware to carry (default: {DEFAULT_FIRMWARE})')
+    p.add_argument('--profile', type=Path, default=DEFAULT_PROFILE, help='the boot-args profile (default: piano-120hz-v2.toml)')
+    p.add_argument('--data-store-lba', type=int, metavar='N',
+                   help='bind the Data store to LBA N (data-persist=2); unset keeps data-persist=0 volatile-safe')
+    p.add_argument('--root-part', default='macos', metavar='NAME', help='the root image partition (default: macos)')
+    p.add_argument('--linux-kernel', type=Path, help='a Linux kernel on the ESP to add as an entry')
+    p.add_argument('--linux-dtb', type=Path, help='its device tree blob')
+    p.add_argument('--linux-root', default='linux_data', metavar='PARTLABEL', help='the Linux entry root partition')
+    p.add_argument('--logo-bmp', type=Path, help='a boot logo BMP (copied to EFI/UniXNU/logo.bmp)')
+    p.add_argument('--keep-prev', action='store_true', help='back the current payloads up to Payloads/previous/ + a macos-prev entry')
+    p.add_argument('--dry-run', action='store_true', help='print the full plan and the generated unixnu.toml; write nothing')
+    a = p.parse_args()
+
+    if not a.profile.is_file():
+        raise SystemExit(f'--profile {a.profile}: not a file')
+    args_line = boot_args(a.profile, a.root_part, a.data_store_lba)
+
+    sources = {}
+    for role, flag in (('kc', a.kc), ('adt', a.adt), ('trust', a.trust), ('seed', a.seed)):
+        if flag:
+            sources[role] = Path(flag).resolve()
+    if a.ram_dir:
+        for role, path in ram_dir_sources(a.ram_dir).items():
+            sources.setdefault(role, path)
+
+    esp = a.esp_mount.resolve() if a.esp_mount else None
+    root_dir = (esp / ROOT) if esp else None
+    linux = None
+    if a.linux_kernel:
+        if not a.linux_kernel.is_file():
+            raise SystemExit(f'--linux-kernel {a.linux_kernel}: not a file')
+        dtb = a.linux_dtb
+        if dtb is None or not dtb.is_file():
+            raise SystemExit('--linux-kernel needs a --linux-dtb that exists')
+        if esp is None:
+            linux = (str(a.linux_kernel), str(dtb))   # dry-run without an ESP: print as given
+        else:
+            kernel = esp_path(a.linux_kernel, esp, root_dir)
+            blob = esp_path(dtb, esp, root_dir)
+            if kernel is None or blob is None:
+                raise SystemExit('--linux-kernel/--linux-dtb must live on the ESP (the menu resolves them below EFI/UniXNU)')
+            linux = (kernel, blob)
+    elif esp is not None and root_dir.is_dir():
+        linux = detect_linux(esp, root_dir)
+
+    def entries_with(prev):
+        rows = [macos_entry(args_line)]
+        if prev:
+            rows.append(macos_entry(args_line, path=f'{PREV}/kernel.macho',
+                                    initrd=f'{PREV}/scratch-data.img',
+                                    title='macOS (previous)', ident='macos-prev'))
+        rows.append(android_entry())
+        if linux:
+            rows.append(linux_entry(linux[0], linux[1], a.linux_root))
+        rows.append(fastboot_entry())
+        return rows
+
+    if a.dry_run:
+        prev = bool(a.keep_prev and esp is not None and (root_dir / 'kernel.macho').is_file())
+        missing = [role for role, _n, _m in ROLES if role not in sources]
+        print('== dry run: nothing is written ==')
+        for role, name, _mode in ROLES:
+            src = sources.get(role)
+            print(f'  {ROOT}/{name} <- {src}' if src else f'  {ROOT}/{name} <- (no source: {", ".join(missing) or "?"})')
+        if a.logo_bmp:
+            print(f'  {ROOT}/logo.bmp <- {a.logo_bmp}')
+        if a.firmware_dir and a.firmware_dir.is_dir():
+            print(f'  {PAYLOADS}/PianoAudio/fs19xx.fsm + {PAYLOADS}/PianoVideo/* <- {a.firmware_dir}')
+        if a.keep_prev:
+            print(f'  {PAYLOADS}/previous/ <- the current payloads (rollback via macos-prev)'
+                  if prev else '  (note: --keep-prev found no current payloads to back up)')
+        if esp is not None and (root_dir / 'unixnu.toml').is_file():
+            print(f'  {ROOT}/unixnu.toml.bak-<timestamp> <- the current unixnu.toml')
+        print('--- unixnu.toml ---')
+        print(toml_text(entries_with(prev), logo=bool(a.logo_bmp)), end='')
+        return 0
+
+    if esp is None:
+        raise SystemExit('--esp-mount is required (or --dry-run)')
+    if not esp.is_dir():
+        raise SystemExit(f'--esp-mount {esp}: not a directory')
+    if not (esp / 'EFI').is_dir():
+        raise SystemExit(f'{esp}: no EFI/ — is this the mounted ESP?')
+    missing = [role for role, _n, _m in ROLES if role not in sources]
+    if missing:
+        raise SystemExit(f'no source for {", ".join(missing)}: pass --kc/--adt/--trust/--seed or --ram-dir')
+    root_dir.mkdir(parents=True, exist_ok=True)
+    guard = root_dir.resolve()
+
+    # --keep-prev first: what is backed up is what the ESP holds NOW, before this run's payloads land.
+    backed_prev = False
+    if a.keep_prev:
+        for role, name, mode in ROLES:
+            current = root_dir / name
+            if current.is_file():
+                copy_verified(current, root_dir / PREV / name, mode, guard)
+                backed_prev = True
+        if not backed_prev:
+            print('note: --keep-prev found no current payloads to back up (fresh ESP)')
+
+    for role, name, mode in ROLES:
+        digest = copy_verified(sources[role], root_dir / name, mode, guard)
+        print(f'{ROOT}/{name}: {digest[:16]} <- {sources[role]}')
+
+    if a.firmware_dir:
+        firmware = Path(a.firmware_dir)
+        if firmware.is_dir():
+            amp = firmware / 'PianoAudio/fs19xx.fsm'
+            if amp.is_file():
+                copy_verified(amp, root_dir / 'Payloads/PianoAudio/fs19xx.fsm', 0o644, guard)
+                print(f'{PAYLOADS}/PianoAudio/fs19xx.fsm: carried')
+            video = firmware / 'PianoVideo'
+            if video.is_dir():
+                for path in sorted(video.rglob('*')):
+                    if path.is_file():
+                        rel = path.relative_to(video).as_posix()
+                        copy_verified(path, root_dir / 'Payloads/PianoVideo' / rel, 0o644, guard)
+                print(f'{PAYLOADS}/PianoVideo/: carried')
+        elif a.firmware_dir != DEFAULT_FIRMWARE:
+            raise SystemExit(f'--firmware-dir {firmware}: not a directory')
+
+    if a.logo_bmp:
+        if not a.logo_bmp.is_file():
+            raise SystemExit(f'--logo-bmp {a.logo_bmp}: not a file')
+        copy_verified(a.logo_bmp, root_dir / 'logo.bmp', 0o644, guard)
+        print(f'{ROOT}/logo.bmp: carried')
+
+    toml_path = root_dir / 'unixnu.toml'
+    if toml_path.is_file():
+        stamp = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
+        backup = root_dir / f'unixnu.toml.bak-{stamp}'
+        shutil.copyfile(toml_path, backup)
+        print(f'{ROOT}/{backup.name}: the previous unixnu.toml kept')
+    text = toml_text(entries_with(backed_prev), logo=bool(a.logo_bmp))
+    atomic_write(toml_path, text.encode(), 0o644)
+    if toml_path.read_text() != text:
+        raise SystemExit(f'{ROOT}/unixnu.toml: read-back differs after the write')
+    print(f'{ROOT}/unixnu.toml: written (macos{" + macos-prev" if backed_prev else ""}'
+          f'{", linux" if linux else ""} + android + fastboot; the UniXNU UEFI menu switches between them)')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except OSError as error:
+        raise SystemExit(str(error)) from None

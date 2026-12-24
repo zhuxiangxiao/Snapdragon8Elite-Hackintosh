@@ -117,6 +117,20 @@ void hostWrite(unsigned reg, uint32_t value);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "../../NativeUfs/RootCommands.h"
+// RootCommands.h's async engine hooks (declared static above, after UfsSlot): the driver defines the real
+// ones after the header (NativeUfs.cpp), the host harness defines empty ones -- NativeUfs tests/UfsModel.h
+// does the same. hostInterruptMode is false throughout, so the poll path stays the only path and these are
+// never reached; they exist so the header's declarations resolve. hostAsyncStoreSubmit's physPages default
+// lives on the declaration only.
+static bool hostAsyncSubmitDirect (const UfsSlot &, uint64_t) { return false; }
+static bool hostAsyncWaitDirect (const UfsSlot &, uint64_t, uint32_t *, IOReturn *, bool *) { return false; }
+static void hostCpuQosBegin () {}
+static void hostCpuQosEnd () {}
+static bool hostAsyncStoreSubmit (const UfsSlot &, uint8_t, bool, uint64_t, uint32_t, unsigned, const void *,
+                                  void (*) (void *, int, bool), void *, bool) { return false; }
+static bool hostRecoverOwner () { return false; }
+static bool hostAsyncOwned () { return false; }
+static void hostAsyncDisarmTimeout () {}
 #pragma clang diagnostic pop
 
 enum class Fault { None, Timeout, Fatal };

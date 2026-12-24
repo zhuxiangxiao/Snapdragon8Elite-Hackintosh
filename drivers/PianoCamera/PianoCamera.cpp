@@ -1530,30 +1530,39 @@ void PianoCamera::serveLive(uint32_t sensor)
   mem->release();
 }
 
+// The raw frame buffer is allocated lazily on the first capture request (outside the lock) and published
+// under gServeLock, so the 16 MiB wired pages are not held before the first capture; a sleep drops it
+// again (setPowerState kOff). A failed allocation is answered per request, never fatal to the thread.
+static IOReturn ensureRawBuffer()
+{
+  if (gRawMem) return kIOReturnSuccess;
+  IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+      IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared), kRawCap, 1);
+  uint8_t *bytes = mem ? static_cast<uint8_t *>(mem->getBytesNoCopy()) : nullptr;
+  if (!bytes) {
+    if (mem) mem->release();
+    return kIOReturnNoMemory;
+  }
+  IOLockLock(gServeLock);
+  gRawMem = mem;
+  gRawBytes = bytes;
+  IOLockUnlock(gServeLock);
+  return kIOReturnSuccess;
+}
+
 // Level 5: the camera thread waits for a user client's capture (gRequest), runs it as a level-3 sequence with the request's sensor,
 // pattern and exposure loop (one frame after the loop), keeps the frame in memory type 0 and its description in gInfo, and is idle
 // (everything powered down) between captures.
 void PianoCamera::serve()
 {
-  gRawMem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared),
-                                                     kRawCap, 1);
-  gRawBytes = gRawMem ? static_cast<uint8_t *>(gRawMem->getBytesNoCopy()) : nullptr;
   memset(&gInfo, 0, sizeof gInfo);
   gInfo.version = kPianoCameraABIVersion;
   gInfo.status = 1;
   gInfo.level = 5;
-  if (!gRawBytes) {
-    note("level 5: failed step=%s bytes=%llu result=%#x", gRawMem ? "raw-cpu-view" : "raw-alloc",
-         (unsigned long long)kRawCap, kIOReturnNoMemory);
-    if (gRawMem) gRawMem->release();
-    gRawMem = nullptr;
-    stage(-7, "level 5: no memory for the frame (16 MiB); no user client");
-    return;
-  }
   IOLockLock(gServeLock);
   gServing = true;
   IOLockUnlock(gServeLock);
-  stage(7, "level 5: ready for captures (PianoCameraUserClient)");
+  stage(7, "level 5: ready for captures (PianoCameraUserClient, lazy raw buffer)");
   for (;;) {
     IOLockLock(gServeLock);
     while ((!gRequestPending || gRequestDone) && !gLiveActive) IOLockSleep(gServeLock, &gRequestPending, THREAD_UNINT);
@@ -1565,6 +1574,15 @@ void PianoCamera::serve()
     }
     const PianoCameraCaptureArgs q = gRequest;
     IOLockUnlock(gServeLock);
+    if (ensureRawBuffer() != kIOReturnSuccess) {
+      IOLockLock(gServeLock);
+      gRequestResult = kIOReturnNoMemory;
+      gRequestDone = true;
+      if (gRequestAbandoned) gRequestPending = false;
+      IOLockWakeup(gServeLock, &gRequestDone, false);
+      IOLockUnlock(gServeLock);
+      continue;
+    }
     note("level 5: capture %u: the %s, %s, exposure loop %s (target %u)", gCaptures + 1, q.sensor == kPianoCameraFront ? "front" : "rear",
          q.pattern ? "colour bars" : "the scene", q.ae ? "on" : "off", q.aeTarget ? q.aeTarget : gArgs.aeTarget);
     const Args saved = gArgs;
@@ -1899,6 +1917,17 @@ IOReturn PianoCamera::setPowerState(unsigned long state, IOService *)
   if (off && gSequenceLock) {
     IOLockLock(gSequenceLock);
     IOLockUnlock(gSequenceLock);
+  }
+  if (off && gServeLock) {
+    IOBufferMemoryDescriptor *drop = nullptr;
+    IOLockLock(gServeLock);
+    if (!gRequestPending && !gKeepFrame && gRawMem) {
+      drop = gRawMem;
+      gRawMem = nullptr;
+      gRawBytes = nullptr;
+    }
+    IOLockUnlock(gServeLock);
+    if (drop) drop->release();   // existing client mappings hold their own retain() references
   }
   return pianopower::kAckNow;
 }

@@ -577,11 +577,12 @@ static void level_tests(void)
     CHECK(Sm8750GpuLevelsSelect(bins, n, 0xbe, 0, 0, &t) == Sm8750SocInfoOk && t.bin == 0 && t.levels[10].bus_min == 7,
           "default be");
 
-    /* Fused (pagani-gpu-speedbin=1, ARCHITECTURE 4.1.4): the common table with the matched bin's faster levels
-     * appended, a repeated level once; the common levels, their bus votes and the initial level do not move. */
+    /* Fused (pagani-gpu-speedbin=1, ARCHITECTURE 4.1.4): the matched bin's complete table (its first eleven
+     * levels are the common ones; a repeated level once); the common levels and their bus votes do not move,
+     * and the initial follows the bin's own initial level (342000, index 2). */
     CHECK(Sm8750GpuLevelsSelect(bins, n, 0xdd, 0, 1, &t) == Sm8750SocInfoOk && t.fused && t.bin == 1 && t.count == 13 &&
-              t.levels[12].khz == 1050000 && t.levels[11].khz == 967000 && t.initial == 1 &&
-              t.levels[t.initial].khz == 222000,
+              t.levels[12].khz == 1050000 && t.levels[11].khz == 967000 && t.initial == 2 &&
+              t.levels[t.initial].khz == 342000,
           "fused dd: %u levels, initial %u", t.count, t.initial);
     for (unsigned i = 0; i < 11; i++)
         CHECK(same_level(&t.levels[i], &Sm8750DtGpuCommonLevels[i]), "fused dd keeps common level %u", i);

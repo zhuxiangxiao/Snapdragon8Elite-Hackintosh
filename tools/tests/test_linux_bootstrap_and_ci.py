@@ -28,7 +28,7 @@ class TestLinuxK27BootstrapAndPatch0003(unittest.TestCase):
         for anchor in ("UNIXNU_TOOLCHAIN", "K27_HEADERS_ONLY", "libcc_kext.a", "KDK_ARG"):
             self.assertIn(anchor, ptxt, anchor)
         lock = (REPO / "configs/unixnu.lock").read_text()
-        self.assertIn('tree = "e78c27ace351cd5d103c9b70e8a7fb9f92e09568"', lock)
+        self.assertIn('tree = "5b65418d8360b5f56ff19c146a83b95fd567f096"', lock)
 
     def test_bootstrap_script_syntax_and_dry_run(self):
         self.assertTrue(self.BOOTSTRAP.is_file())
@@ -44,7 +44,9 @@ class TestLinuxK27BootstrapAndPatch0003(unittest.TestCase):
                        REPO / "metal-v2/bin/darwin-a830-ld",
                        REPO / "metal-v2/bin/darwin-a830-cc",
                        REPO / "metal-v2/bin/darwin-a830-cxx",
-                       REPO / "tooling/ci/k27-kernel.sh",
+                       REPO / "tooling/linux/install-host-deps.sh",
+                       REPO / "tooling/linux/build-all-linux.sh",
+                       REPO / "tooling/k273/make-systemos-linux.sh",
                        REPO / "tooling/ci/build-kexts.sh",
                        REPO / "tools/doctor.sh"):
             proc = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
@@ -64,7 +66,6 @@ class TestLinuxK27BootstrapAndPatch0003(unittest.TestCase):
         per_file: dict[str, dict[str, str]] = {}
         for rel in (
             "tooling/linux/bootstrap-k27-linux.sh",
-            "tooling/ci/k27-kernel.sh",
             "container/Containerfile",
         ):
             commits: dict[str, str] = {}
@@ -81,11 +82,7 @@ class TestLinuxK27BootstrapAndPatch0003(unittest.TestCase):
             per_file[rel] = commits
 
         for key in ("XNU_COMMIT", "DISPATCH_COMMIT", "PLATFORM_COMMIT", "AVAIL_COMMIT"):
-            self.assertEqual(
-                per_file["tooling/linux/bootstrap-k27-linux.sh"][key],
-                per_file["tooling/ci/k27-kernel.sh"][key],
-                f"{key} mismatch between bootstrap-k27-linux.sh and tooling/ci/k27-kernel.sh",
-            )
+            self.assertIn(key, per_file["tooling/linux/bootstrap-k27-linux.sh"])
 
     def test_portable_sha256_matches_hashlib(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,9 +104,10 @@ class TestLinuxK27BootstrapAndPatch0003(unittest.TestCase):
         self.assertIn("piano_find_darwin_lld", ld_script)
         self.assertNotIn("${DARWIN_LLD:-ld64.lld-24}", ld_script)
 
-    def test_k27_kernel_sh_delegates_to_linux_bootstrap(self):
-        text = (REPO / "tooling/ci/k27-kernel.sh").read_text()
-        self.assertIn("tooling/linux/bootstrap-k27-linux.sh", text)
+    def test_bootstrap_includes_upstream_pin_verify_stage(self):
+        text = self.BOOTSTRAP.read_text()
+        self.assertIn("stage_verify()", text)
+        self.assertFalse((REPO / "tooling/ci/k27-kernel.sh").exists())
 
     def test_build_kexts_supports_ci_no_firmware_mode(self):
         text = (REPO / "tooling/ci/build-kexts.sh").read_text()
@@ -230,6 +228,40 @@ class TestContainerAndArtifactWorkflows(unittest.TestCase):
         ci = self.CI.read_text()
         self.assertIn("tooling/k27/fetch-k27-tree.sh", ci)
         self.assertIn("tooling/linux/bootstrap-k27-linux.sh --dry-run", ci)
+
+
+class TestK27TreePatch0004KcKeep(unittest.TestCase):
+    """0004 de-spaces 0001's driverkit.serial line and appends the seven root piano
+    input/security kexts to configs/kc-keep.txt; the lock's tree pin must be the tree
+    base abcbc18 + 0001-0004 gives, and the fetch script must keep globbing numbered
+    patches (never a hardcoded list)."""
+
+    PATCH = REPO / "k27/patches/k27-tree/0004-kc-keep-topcase-bt-hid-acm-fairplay.patch"
+    FETCH = REPO / "tooling/k27/fetch-k27-tree.sh"
+    LOCK = REPO / "configs/unixnu.lock"
+
+    def test_patch_de_spaces_and_adds_the_seven_root_kexts(self):
+        self.assertTrue(self.PATCH.is_file())
+        text = self.PATCH.read_text()
+        self.assertIn("diff --git a/configs/kc-keep.txt b/configs/kc-keep.txt", text)
+        self.assertRegex(text, r"(?m)^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+        added = [ln for ln in text.splitlines() if ln.startswith("+com.apple.driver.")]
+        self.assertEqual(len(added), 8, added)
+        for kext in ("AppleCredentialManager", "AppleTopCaseDriverV2",
+                     "AppleTopCaseHIDEventDriver", "AppleActuatorDriver",
+                     "AppleBluetoothMultitouch", "IOBluetoothHIDDriver",
+                     "FairPlayIOKit"):
+            self.assertIn(f"com.apple.driver.{kext}", text)
+        self.assertNotIn("+com.apple.driver.AppleUSBTopCaseDriver", text)
+        self.assertNotIn("+com.apple.driver.AppleHIDKeyboard", text)
+
+    def test_fetch_script_globs_numbered_patches(self):
+        script = self.FETCH.read_text()
+        self.assertIn('patches=("$D/$PATCH_DIR"/0*.patch)', script)
+
+    def test_lock_pins_the_tree_with_0004(self):
+        lock = self.LOCK.read_text()
+        self.assertIn('tree = "5b65418d8360b5f56ff19c146a83b95fd567f096"', lock)
 
 
 if __name__ == "__main__":

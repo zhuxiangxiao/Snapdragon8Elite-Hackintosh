@@ -82,6 +82,35 @@ class VerifyRamImages(unittest.TestCase):
                             '--fd', str(self.root / 'fd'), '--dtb', str(self.root / 'dtb'), *map(str, args)])
         return code, output.getvalue()
 
+    def verify_noref(self, *args):
+        self.record.write_text(json.dumps(self.build))
+        files = {name: (len(data), digest(data), data.decode() if name.endswith('.toml') else None)
+                 for name, data in self.files.items()}
+        output = io.StringIO()
+        # ROOT doubles as the tooling root (persist_common and friends load from it); link the
+        # real one through so the patched ROOT resolves both the tooling and the auto reference.
+        (self.root / 'tooling').symlink_to(vr.ROOT / 'tooling', target_is_directory=True)
+        with contextlib.redirect_stdout(output), patch.object(vr, 'WARM_SEEDS', self.registry), \
+                patch.object(vr, 'ROOT', self.root), \
+                patch.object(vr, 'fat_files', return_value=(True, files)), \
+                patch.object(vr, 'fat_file', side_effect=lambda _, name: self.files[name]):
+            code = vr.main([str(self.record),
+                            '--fd', str(self.root / 'fd'), '--dtb', str(self.root / 'dtb'), *map(str, args)])
+        return code, output.getvalue()
+
+    def test_reference_unset_uses_auto_when_present(self):
+        (self.root / 'out' / 'inputs').mkdir(parents=True)
+        (self.root / 'out/inputs/ubuntu-boot-ram-maintenance.img').write_bytes(self.data)
+        code, output = self.verify_noref()
+        self.assertEqual(code, 0, output)
+        self.assertIn('reference container: ubuntu-boot-ram-maintenance.img', output)
+
+    def test_reference_unset_skips_when_auto_absent(self):
+        code, output = self.verify_noref()
+        self.assertEqual(code, 0, output)
+        self.assertIn('skipping the reference-header comparison', output)
+        self.assertNotIn('reference container:', output)
+
     def check_result(self, status, item, *args, **kwargs):
         code, output = self.verify(*args, **kwargs)
         self.assertEqual(code, status, output)
@@ -265,6 +294,19 @@ class VerifyRamImages(unittest.TestCase):
         self.check_result(1, 'replacement or flattening requires the recorded guarded mode')
         self.info['data_store']['replace'] = '1'
         self.check_result(0, 'PASS: 0 failure(s)')
+
+
+class MkbootimgLazyGkiImport(unittest.TestCase):
+    """mkbootimg.py must not import the gki package at module level (v2 boot.img packing is
+    the common path); the import is lazy inside add_boot_image_signature."""
+
+    def test_no_top_level_gki_import_and_lazy_import_present(self):
+        source = Path(__file__).with_name('mkbootimg.py').read_text()
+        self.assertEqual([ln for ln in source.splitlines()
+                          if ln.startswith('from gki') or ln.startswith('import gki')], [])
+        self.assertIn('from gki.generate_gki_certificate import generate_gki_certificate', source)
+        mod = load('mkbootimg')
+        self.assertTrue(callable(getattr(mod, 'add_boot_image_signature', None)))
 
 
 if __name__ == '__main__':

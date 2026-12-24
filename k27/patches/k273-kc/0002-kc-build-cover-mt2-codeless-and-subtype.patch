@@ -1,0 +1,81 @@
+diff --git a/scripts/kc-build.py b/scripts/kc-build.py
+--- a/scripts/kc-build.py
++++ b/scripts/kc-build.py
+@@ -381,7 +443,9 @@ def build(args):
+             entries.append(entry)
+         elif entry.get('OSKernelResource'):
+             entries.append(entry)        # the kernel's pseudo-extensions (com.apple.kpi.*), which kexts list as libraries
+-        elif '_PrelinkExecutableLoadAddr' not in entry and set(entry.get('OSBundleLibraries', {})) <= (keep | resources):
++        elif ('_PrelinkExecutableLoadAddr' not in entry or (name in set(args.keep) and entry.get('_PrelinkExecutableLoadAddr') == (1 << 63) - 1)) and set(entry.get('OSBundleLibraries', {})) <= (keep | resources):
++            entry.pop('_PrelinkExecutableLoadAddr', None)
++            entry.pop('_PrelinkExecutableSourceAddr', None)
+             entries.append(entry)        # personality-only bundles whose libraries survive
+     entries.extend(native_entries)
+     entries.extend({'CFBundleIdentifier': spec['bundle'], 'CFBundleName': spec['name'], 'CFBundleVersion': spec.get('version', '1.0.0'),
+@@ -389,6 +453,7 @@ def build(args):
+                     'CFBundleInfoDictionaryVersion': '6.0', 'OSBundleRequired': 'Root', 'OSBundleLibraries': spec['libraries'],
+                     'IOKitPersonalities': spec['personalities'], '_PrelinkBundlePath': f'/System/Library/Extensions/{spec["name"]}.kext'}
+                    for spec in codeless)
++    cover_personality(entries)
+     plist['_PrelinkInfoDictionary'] = entries
+     blob = plistlib.dumps(plist, fmt=plistlib.FMT_XML) + b'\0'
+     info_size = up(len(blob))
+@@ -465,7 +530,7 @@ def build(args):
+ 
+     # 6. Load commands: collection header, kernel entry, kept kexts.
+     kernel_text_flat = new_off(kernel.segment('__TEXT')['va'])
+-    header = build_kernel_header(kernel, placed, shared_start, linkedit_end, new_symoff, nsyms, new_stroff, strsize)
++    header = build_kernel_header(kernel, placed, shared_start, linkedit_end, new_symoff, nsyms, new_stroff, strsize, kc.subtype)
+     if len(header) > kernel.segment('__TEXT')['sections'][0]['fileoff']:
+         raise SystemExit('kernel header outgrew the space before its first section')
+     image[kernel_text_flat:kernel_text_flat + len(header)] = header
+@@ -524,6 +601,30 @@ def build(args):
+     print(f'wrote {args.output}: {len(image):#x} bytes, base {NEW_BASE:#x}, {len(sites)} chained pointers')
+ 
+ 
++
++def cover_personality(entries):
++    topcase = 'com.apple.driver.AppleTopCaseDriverV2'
++    mt_rule = 'Magic Trackpad USB macOS Event Driver - TopCase - 613'
++    cover_rule = 'Piano cover multitouch'
++    entry = next((e for e in entries if e.get('CFBundleIdentifier') == topcase), None)
++    if entry is None:
++        raise SystemExit(f'missing codeless bundle {topcase} for Piano cover multitouch')
++    rules = entry.get('IOKitPersonalities', {})
++    if mt_rule not in rules:
++        raise SystemExit(f'{topcase} missing personality {mt_rule!r}')
++    stock = rules[mt_rule]
++    rules[cover_rule] = dict(
++        stock,
++        IOParentMatch={'IOProviderClass': 'PianoKeyboardHID'},
++        IOProbeScore=stock.get('IOProbeScore', 0) + 1,
++        DefaultMultitouchProperties=dict(stock['DefaultMultitouchProperties'],
++                                         **{'Built-In': True, 'MT Built-In': True,
++                                            'HIDPointerAccelerationMultiplier': 65536,
++                                            'ForceSupported': False, 'ActuationSupported': False}),
++    )
++    print(f'{topcase}: added {cover_rule} (IOProviderClass=PianoKeyboardHID, Built-In=True, MT Built-In=True, HIDPointerAccelerationMultiplier=65536, ForceSupported=False, ActuationSupported=False)')
++
++
+ def stand_in(kc, image, keep, stand_ins, kext_sites, kext_targets, shift, old_off):
+     """Rebind what the kept kexts reference in the stood-in kexts (chained pointers, b/bl) to the stand-in's symbols of the same names."""
+     if not stand_ins:
+@@ -691,7 +792,7 @@ def fileset_entry(name, vmaddr, fileoff):
+     return struct.pack('<II', LC_FILESET_ENTRY, length) + body + bytes(length - 8 - len(body))
+ 
+ 
+-def build_kernel_header(kernel, placed, shared_start, linkedit_end, symoff, nsyms, stroff, strsize):
++def build_kernel_header(kernel, placed, shared_start, linkedit_end, symoff, nsyms, stroff, strsize, collection_subtype=None):
+     commands = []
+     placed_by_name = {s['name']: s for s in placed}
+     for cmd, raw in kernel.commands:
+@@ -729,7 +830,8 @@ def build_kernel_header(kernel, placed, shared_start, linkedit_end, symoff, nsym
+         else:
+             commands.append(raw)
+     body = b''.join(commands)
+-    return struct.pack('<8I', 0xfeedfacf, 0x100000c, kernel.subtype, 2, len(commands), len(body), kernel.flags | MH_DYLIB_IN_CACHE, 0) + body
++    subtype = collection_subtype if (collection_subtype is not None and (kernel.subtype & 0x00ffffff) == (collection_subtype & 0x00ffffff)) else kernel.subtype
++    return struct.pack('<8I', 0xfeedfacf, 0x100000c, subtype, 2, len(commands), len(body), kernel.flags | MH_DYLIB_IN_CACHE, 0) + body
+ 
+ 
+ def shift_entry(kc, image, name, old_off, shift, shared_start, linkedit_end):

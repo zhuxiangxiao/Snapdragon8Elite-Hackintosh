@@ -219,7 +219,7 @@ def main():
         return SimpleNamespace(out=tmp / 'persistent', replace_data=kw.get('replace'), flatten_data=kw.get('flatten', False),
                                installed_trust=kw.get('trust'))
 
-    def trust(path, *modules):                      # stage-soft-metal.py trust_bundle's layout
+    def trust(path, *modules):                      # trust_helpers.py trust_bundle's layout
         blobs = [struct.pack('<I16sI', 2, bytes(16), len(m)) + b''.join(h + bytes(4) for h in m) for m in modules]
         offsets, cursor = [], 4 + 4 * len(blobs)
         for b in blobs:

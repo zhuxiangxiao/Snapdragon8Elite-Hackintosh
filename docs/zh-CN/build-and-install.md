@@ -1,388 +1,821 @@
-# 小米平板 8 Pro（SM8750）纯 Linux 构建与安装指南（含构建时注入三码）
+# 小米平板 8 Pro（`piano` / SM8750）零基础三系统实战教程：保留 Android + 安装 Ubuntu 26.04 + 100% 纯 Linux 编译并启动 macOS 27.3
 
-本指南面向希望从源码在 **纯 Linux（零 Xcode、零 Apple KDK）** 环境下完整构建并安装 macOS 27.3（`26C5035r`）的开发者与进阶用户，覆盖：
-
-1. 纯 Linux 构建环境准备（容器 / 原生 Debian・Ubuntu）
-2. **构建阶段注入本机三码（Serial / MLB / ROM + NVV3 NVRAM 注入）**
-3. 内核、UEFI FD、驱动、Metal V2、Data Seed、KC 与 120 Hz RAM 镜像全流程构建
-4. 6 项二进制硬门禁校验与零写入 `fastboot boot` 安装启动
-5. 首次开机三码 / iCloud / Wi-Fi `en0` / AirDrop / 原生 Metal V2 验证
-
-> [!WARNING]
-> - **测试阶段只允许 `fastboot boot`（内存启动），严禁 `fastboot flash` 任何分区**（特别是 `boot_a`/`boot_b`、`vendor_boot`、`init_boot`）。
-> - **严禁写入** Android 分区（`userdata`/`super`/`metadata`）及任何预留的 `windows` 分区。
-> - **严禁提交或泄露个人三码与专有文件**：`config/machine.env`（权限 `0600`）、`private/`、`out/`、`local/` 均已在 `.gitignore` 中排除，切勿强制 `git add -f`。
-> - 本仓库仅包含开源代码与构建脚本，不分发 Apple IPSW / SDK / KDK 及高通 / 小米固件。
+> **适用机型**：小米平板 8 Pro（代号 `piano`，骁龙 8 至尊版 / SM8750，支持 8 GB / 12 GB / 16 GB / 24 GB 内存、256 GB / 512 GB / 1 TB 存储）  
+> **目标形态**：**免 Root** 保留原厂 Android + A 槽冷启动 Ubuntu 26.04 主线 Linux + 在平板 Ubuntu 内 **100% 纯 Linux（零 Mac 编译机、零 Xcode、零 Apple ID）** 从零编译、签名、打包并启动 **120 Hz 原生硬件加速（Native Metal V2）+ 大容量持久化 Data 卷** 的 macOS 27.3 (`26C5035r`)  
+> **适用读者**：普通上手用户（照命令复制执行）与 AI Agent（每章均附前置条件、破坏性操作确认闸口与验收断言）
 
 ---
 
-## 一、支持范围与用户自备输入
+## 目录
 
-### 1.1 支持范围
-
-| 项目 | 说明 |
-| --- | --- |
-| 设备 | 小米平板 8 Pro（`piano`，SM8750 / 骁龙 8 至尊版 / Adreno 830） |
-| 原厂 ROM | OS3.0.303.0 或 OS4.0.5（需已解锁 Bootloader） |
-| 内存档位 | 24 GB（已实机验证，21 GiB 窗口）/ 16 GB（13 GiB 窗口）/ 12 GB（8 GiB 窗口） |
-| 显示刷新率 | 仅支持 **120 Hz**（`piano-dpu-modes=120`） |
-| 构建宿主机 | **纯 glibc Linux**（`x86_64` 或 `aarch64`），支持 Docker / Podman 容器或原生 Debian / Ubuntu，**无需 macOS 与 Xcode** |
-
-### 1.2 需要自行准备的专有输入（不随仓分发）
-
-| 输入 | 获取渠道 | 用途 |
-| --- | --- | --- |
-| macOS 27.3（`26C5035r`）UniversalMac IPSW | Apple 官方下载 | 提取基础 KernelCache（`kc273-mac17j.bin`）与系统 DMG 模板（构建 Data Seed） |
-| `MacOSX.sdk`（推荐 `MacOSX26.1.sdk` 或 Xcode 16+ SDK） | **无需拥有 Mac**：可在纯 Linux 上直接从 Apple 官方 Command Line Tools `.pkg` 解包提取，或直接下载本仓 GitHub Actions `Build Artifacts` 产物跳过本地编译 | 编译原生 kext 与 `NativeAdrenoMetalV2.bundle`（仅需头文件与 `.tbd` stub） |
-| 平板原厂固件（`vendor_a` / `odm_a`） | 从自己平板备份或官方同版本 OTA 提取 | 提取 Adreno 830 GPU 固件（`gen80000_sqe.fw` 等）与 Wi-Fi/BT/传感器固件 |
+- [第 0 章：架构总览、安全红线与前置准备](#第-0-章架构总览安全红线与前置准备)
+- [第 1 章：免 Root 纯内存备份、本机标定提取与 HyperOS 4 适配](#第-1-章免-root-纯内存备份本机标定提取与-hyperos-4-适配)
+- [第 2 章：三系统 GPT 分区规划与安装 Ubuntu 26.04（A 槽冷启动）](#第-2-章三系统-gpt-分区规划与安装-ubuntu-2604a-槽冷启动)
+- [第 3 章：平板 Ubuntu 纯 Linux 构建环境配置（含国内加速源）](#第-3-章平板-ubuntu-纯-linux-构建环境配置含国内加速源)
+- [第 4 章：100% 纯 Linux 构建并写入 macOS 27.3 系统卷 (`root.img`)](#第-4-章100-纯-linux-构建并写入-macos-273-系统卷-rootimg)
+- [第 5 章：100% 纯 Linux 编译内核、UEFI FD、原生驱动与 Native Metal V2](#第-5-章100-纯-linux-编译内核uefi-fd原生驱动与-native-metal-v2)
+- [第 6 章：三码 ADT、持久化大容量 Data 卷、6/6 硬门禁与 RAM 镜像打包](#第-6-章三码-adt持久化大容量-data-卷66-硬门禁与-ram-镜像打包)
+- [第 7 章：主机拉回镜像、`fastboot boot` 进桌面与三系统切换/回滚](#第-7-章主机拉回镜像fastboot-boot-进桌面与三系统切换回滚)
+- [第 8 章：接入纯 UniXNU ESP 多系统菜单（`tooling/linux/deploy-esp-multiboot.py`，免电脑直启，与 HyperOS / Linux 共存）](#第-8-章接入纯-unixnu-esp-多系统菜单toolinglinuxdeploy-esp-multibootpy免电脑直启与-hyperos--linux-共存)
+- [附录：AI Agent 执行检查点与隐私保护规范](#附录ai-agent-执行检查点与隐私保护规范)
 
 ---
 
-## 二、准备纯 Linux 构建环境（二选一）
+## 第 0 章：架构总览、安全红线与前置准备
 
-### 方式 A（推荐）：直接使用官方 GHCR Linux 构建容器
+### 0.1 核心思路与职责分工
 
-仓库已由 GitHub Actions 自动构建并发布开箱即用的 Linux 构建镜像（内置 `/opt/unixnu-linux` 交叉工具链、LLVM/LLD、Rust nightly + `rust-src`、Meson/Ninja 等）：
+整个流程无需 Android Root（不需要 Magisk / KernelSU），无需另一台 Mac 参与编译，也无需登录 Apple ID：
+
+| 设备 | 职责 |
+|---|---|
+| **宿主电脑**（Windows / macOS / Linux 均可） | 仅用于：① 运行 `fastboot` / `telnet` / `ssh` / `scp`；② 保存原厂 UFS 全量备份；③ 从平板拉回编译好的 macOS RAM 引导镜像并执行 `fastboot boot` |
+| **小米平板 8 Pro（Ubuntu 26.04 模式）** | 承担 **100% 编译、交叉链接、4K AMFI 签名、Trustcache、APFS 镜像封装、KC 链接、ADT 注入与 `macos` 分区写入** |
+
+### 0.2 四条不可逾越的安全红线
+
+| 编号 | 红线 | 原因 |
+|---|---|---|
+| **R1** | **绝对禁止对 macOS 镜像执行 `fastboot flash boot_a` / `boot_b`** | macOS 始终通过 **`fastboot boot <ram-image.img>`** 内存引导；写入引导槽位极易导致无法开机 |
+| **R2** | **改写 GPT 分区表前，必须完成 6 个 UFS LUN + 关键原厂分区冷备份** | 任何时候都可 100% 无损恢复原厂 Android |
+| **R3** | **若平板已有预留系统分区（如 `windows`），严禁触碰或覆盖其边界** | 任何分区规划仅重切原 `userdata` 末尾空间 |
+| **R4** | **持久化 Data 卷（`PIANO_DATA_PERSIST=2`）启用并锁定基础种子后，严禁重新覆盖 `scratch-data.img` 或更改 `data-store-lba`** | 防止清空 macOS 个人数据卷 |
+
+### 0.3 前置依赖与参考仓库
+
+1. **平板前提**：
+   - 小米平板 8 Pro 已解锁 Bootloader（**不需要 Root**）；
+   - 已充满电（建议电量 `>= 70%`），准备一根稳定的 USB 数据线。
+2. **宿主电脑软件**：
+   - `fastboot`、`adb`（Android Platform Tools）
+   - `git`、`python3`、`curl`、`ssh`、`scp`、`telnet`（或 `nc`）
+   - 若涉及自定义 GPT 分区：`sgdisk`（`gdisk`）或直接在维护模式/Ubuntu 中操作
+3. **克隆两个上游开源仓库到宿主电脑工作目录 `<WORK_DIR>`**（例如 `~/piano-work`）：
 
 ```bash
+export WORK_DIR=~/piano-work
+mkdir -p "$WORK_DIR" && cd "$WORK_DIR"
+
+git clone https://github.com/yzddmr6/xiaomipad-8pro-mainline.git
 git clone https://github.com/mccding/Snapdragon8Elite-Hackintosh.git
-cd Snapdragon8Elite-Hackintosh
-
-# 拉取官方构建容器镜像（支持 linux/amd64 与 linux/arm64）
-docker pull ghcr.io/mccding/snapdragon8elite-hackintosh-builder:latest
-
-# 挂载当前仓库与本地输入目录进入容器
-docker run --rm -it \
-  -v "$PWD":/work \
-  -w /work \
-  ghcr.io/mccding/snapdragon8elite-hackintosh-builder:latest bash
 ```
 
-> 如需本地自行构建容器镜像：`docker build -f container/Containerfile -t piano-builder container`
+### 0.4 存储容量规划参考（256 GB / 512 GB / 1 TB）
 
-### 方式 B：原生 Debian / Ubuntu Linux 宿主机
+> **硬约束**：
+> - `xiaomipad-8pro-mainline` 预构建的 `root.sparse.img` 为固定 **60 GiB**，因此 **`linux_rootfs` 必须 `>= 60 GiB`**；
+> - 若要在平板 Ubuntu 内 100% 本地完成 macOS 27.3 编译、IPSW 解密与镜像组装，**`linux_data`（挂载为 `/home`）建议 `>= 80 GiB`**（峰值占用约 65–75 GiB；将 `root.img` 刷入 `macos` 分区并清理中间镜像后可释放约 34 GiB）。
+
+| 机型存储 | `userdata` (Android) | `linux_rootfs` (`/`) | `linux_data` (`/home`) | `macos` 分区（含 `root.img` + 持久化 Data 卷） |
+|---|---|---|---|---|
+| **1 TB**（推荐示例） | `80 GiB` | `60 GiB` | `80 GiB` | 剩余全部（约 `717.5 GiB` → `25.2 GiB` 系统卷 + **`680 GiB`** 持久化 Data 卷 + `1 GiB` 保留区） |
+| **512 GB** | `64 GiB` | `60 GiB` | `80 GiB` | 剩余全部（约 `265 GiB` → `25.2 GiB` 系统卷 + **`230 GiB`** 持久化 Data 卷 + `1 GiB` 保留区） |
+| **256 GB** | `48 GiB` | `60 GiB` | `72 GiB` | 剩余全部（约 `50 GiB` → `25.2 GiB` 系统卷 + **`20 GiB`** 持久化 Data 卷 + `1 GiB` 保留区） |
+
+### 0.5 内存规格适配总表（8 GB / 12 GB / 16 GB / 24 GB）
+
+不同内存规格之间，**UEFI FD、XNU 内核、27 个原生驱动、Native Metal V2、`root.img` 全部 100% 通用，不需要按内存重新编译**。唯一需要按内存规格区分的，是 **ADT 中的 XNU 连续主内存窗口（`/chosen:darwinboot-memory-size` / `PIANO_RAM_WINDOW`）**，以及 8 GB / 12 GB 机型在平板本地编译时的 Swap 配置。
+
+**硬件原理**：SM8750 低段约 **3 GiB**（`0x80000000` 附近 + `0x880000000..0x8c0000000`）包含高通固件、Gunyah Hypervisor 与开机显存空洞，无法直接交给 XNU 当单段主内存；从 **`0x8c0000000` 往上** 才是无空洞连续内存区（因此 XNU 可得主内存约等于 `总内存 - 3 GiB`，扣除 2 MiB 块对齐余量）。低段剩余零散空闲内存则由 `--extra-ram` 统一回收为 GPU Tier 专用池。
+
+| 内存规格 | `0x8c0000000` 以上连续区 | 推荐窗口值 (`PIANO_RAM_WINDOW`) | `~/.config/piano/env` 关键变量 | 本地编译 Swap 建议 | 实测支持状态 |
+|---|---|---|---|---|---|
+| **24 GB** | **21 GiB** (`0x8c0000000..0xe00000000`) | `0x53fe00000`（21 GiB - 2 MiB） | `PIANO_RAM_GB=24`<br>`PIANO_EXTRA_RAM=1` | 无需额外 Swap（`JOBS=$(nproc)`） | 完整实机验证（含 ~802 MiB GPU 池） |
+| **16 GB** | **13 GiB** (`0x8c0000000..0xc00000000`) | `0x33fe00000`（13 GiB - 2 MiB，仓库默认） | `PIANO_RAM_GB=16`<br>`PIANO_EXTRA_RAM=1` | 无需额外 Swap（`JOBS=$(nproc)`） | 完整实机验证，开箱即用 |
+| **12 GB** | **9 GiB** (`0x8c0000000..0xb00000000`) | `0x23fe00000`（9 GiB - 2 MiB）或保守 `0x200000000`（8 GiB） | `PIANO_RAM_GB=12`<br>`PIANO_EXTRA_RAM=1` | 建议开 **8 GiB** Swapfile（`JOBS=6`） | 开箱支持（DarwinBoot > 8 GiB 自动收缩保底 8 GiB） |
+| **8 GB** | **约 4–5 GiB**（低于 8 GiB） | **不可用默认/12G/16G 档**；按实机 `/proc/iomem` 显式设 `0x100000000`（4 GiB）或 `0x13fe00000`（5 GiB - 2 MiB） | `PIANO_RAM_WINDOW=0x100000000`（或实测 `0x13fe00000`）<br>`PIANO_EXTRA_RAM=1` | **必须**开 **12–16 GiB** Swapfile（`JOBS=4`）防 LLVM/XNU 编译 OOM | 实验档位（详见第 6.3 节 8 GB 专项步骤） |
+
+> **为什么 8 GB 机型不能直接拿 12G/16G/24G 镜像启动？**  
+> DarwinBoot 的自动缩容下限（`DARWIN_WINDOW_FLOOR`）固定为 **`8 GiB` (`0x200000000`)**：只要 ADT 请求超过 8 GiB，而本机连续区不足 8 GiB，DarwinBoot 会直接拒启。相反，只要在 ADT 中**直接请求 `<= 本机实际连续块`**（`256 MiB` 至 `21 GiB` 间任意 `2 MiB` 对齐值，如 `0x100000000` = 4 GiB），同一份 UEFI FD 会精确按该值分配，无需改动 UEFI 固件。
+
+---
+
+## 第 1 章：免 Root 纯内存备份、本机标定提取与 HyperOS 4 适配
+
+### 1.1 下载 `xiaomipad-8pro-mainline` Release 资产
+
+前往 `https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases` 下载最新 Release（本文以 `v1.6.7` 为例）到 `$WORK_DIR/release/`，至少包含：
+
+- `boot-ram-maintenance.img`（免 Root 纯内存维护环境）
+- `boot-ram-check.img`（纯内存 Ubuntu 试启动镜像，不改写槽位）
+- `root.sparse.img.zst`（Ubuntu 26.04 根文件系统稀疏镜像）
+- `boot.img`、`vendor_boot.img`、`init_boot.img`、`dtbo.img`（Ubuntu 引导四件套）
+- `SHA256SUMS`（校验文件）
+
+下载后务必校验完整性并解压 `root.sparse.img.zst`：
 
 ```bash
+cd "$WORK_DIR/release"
+sha256sum -c SHA256SUMS   # macOS 主机使用 shasum -a 256 -c SHA256SUMS
+zstd -d root.sparse.img.zst -o root.sparse.img
+```
+
+### 1.2 启动免 Root 维护镜像并建立 USB 网络
+
+1. 平板关机后按住 **音量下 + 电源键** 进入 **Fastboot** 模式，连接 USB 线到宿主电脑。
+2. 确认设备已识别，并用 **纯内存引导** 启动维护环境（不刷写任何分区）：
+
+```bash
+fastboot devices
+fastboot boot "$WORK_DIR/release/boot-ram-maintenance.img"
+```
+
+3. 等待约 10–15 秒，宿主电脑会出现一块 USB 网卡（RNDIS / CDC Ethernet）。将宿主端该网卡配置为静态地址（维护镜像默认子网：宿主网关位 `.1`、平板维护地址位 `.2`，子网段见 `xiaomipad-8pro-mainline` docs/INSTALL.md；若未自动获取），然后测试连通性（下文 `<MAINT_IP>` 即平板维护地址）：
+
+```bash
+ping -c 2 <MAINT_IP>
+telnet <MAINT_IP> 2323
+```
+
+> **提示**：维护镜像内的可写内存盘在 **`/run/`**（tmpfs），请把临时打包文件放在 `/run/` 下而不要放在 `/tmp/`。
+
+### 1.3 全量只读备份 6 个 UFS LUN GPT 与原厂分区
+
+在维护模式 shell（`telnet <MAINT_IP> 2323`，即第 1.2 节的平板维护地址）中执行只读备份检查，并将备份拉回宿主电脑 `$WORK_DIR/backup/`（**严禁把个人备份目录提交到任何 Git 仓库**）：
+
+1. 在维护模式中检查分区表与当前活跃槽位：
+
+```sh
+mkdir -p /run/backup
+for d in sda sdb sdc sdd sde sdf; do
+  dd if=/dev/$d of=/run/backup/gpt-${d}-primary.bin bs=4096 count=34
+  sgdisk -p /dev/$d > /run/backup/sgdisk-${d}.txt
+done
+cat /proc/cmdline > /run/backup/cmdline.txt
+```
+
+2. 按 `xiaomipad-8pro-mainline/docs/INSTALL.md` 与 `docs/RESTORE-STOCK.md` 中的只读备份步骤，把当前槽位原厂 `boot`、`init_boot`、`vendor_boot`、`dtbo`、`vbmeta`、`vbmeta_system` 以及 `persist`、`modemst1/2`、`fsg`、`nvdata` 等关键分区全部导出并传回宿主电脑 `$WORK_DIR/backup/`，校验非零大小与 SHA-256。
+
+### 1.4 提取本机 7 项私有硬件标定与无线地址
+
+仍在维护模式中，遵循 `xiaomipad-8pro-mainline/docs/INSTALL.md` 提取本机专属文件并保存到宿主电脑 `$WORK_DIR/device-private/`：
+
+| 文件名 | 用途 |
+|---|---|
+| `thp-calibration.json` | 屏幕触控 IC（Goodix / BOE 等）出厂标定参数 |
+| `wlan-address` | 本机固定 Wi-Fi MAC 地址 |
+| `bluetooth-address` | 本机固定蓝牙 MAC 地址（**后续 macOS 蓝牙/隔空投送必须传入**） |
+| `sensor-registry.tar` | 本机传感器注册表 |
+| `boot-profile.json` | 本机原厂 AVB 引导头参数与回滚索引 |
+| `boot-signing.pem` | 本机 AVB 重签密钥 |
+| `boot-partitions.json` | 本机引导分区布局元数据 |
+
+### 1.5 BOE 屏幕关键检查：必须设置 `"invert_y": true`
+
+在维护模式（或首次进入 Ubuntu 后）检查当前平板面板厂商：
+
+```sh
+dmesg | grep -iE 'panel|boe|csot|thp'
+cat /run/private/thp-calibration.json
+```
+
+> **BOE 屏铁律**：如果屏幕为 **BOE 面板**（例如 `thp-calibration.json` 中 `project_vendor_id` 为 `26`，或内核日志明确显示 `BOE` 面板），**必须在 `thp-calibration.json` 顶层显式加入 `"invert_y": true`**，否则进入 Ubuntu 后触摸上下颠倒！
+
+```json
+{
+  "invert_y": true,
+  "project_vendor_id": 26
+}
+```
+
+### 1.6 HyperOS 4 回滚索引适配（仅原厂系统较新时需要）
+
+如果原厂 Android（例如 HyperOS 4）的 `boot-profile.json` 中 AVB `rollback_index` 高于 Release 预编译包（例如 `1785542400` 高于 `1769904000`），**无需降级 Android**——直接使用 `xiaomipad-8pro-mainline` 提供的工具，以本机提取的 `boot-profile.json` + `boot-signing.pem` 对 Release 的 Ubuntu 引导镜像重打包并重签，再使用 `avbtool.py verify_image` 校验通过即可。
+
+**✅ 第 1 章验收断言**：
+- 宿主 `$WORK_DIR/backup/` 包含 6 个 LUN GPT 备份 + 原厂引导分区备份；
+- 宿主 `$WORK_DIR/device-private/` 完整包含上述 7 项文件，且 BOE 屏已确认 `"invert_y": true`。
+
+---
+
+## 第 2 章：三系统 GPT 分区规划与安装 Ubuntu 26.04（A 槽冷启动）
+
+### 2.1 离线生成并校验三系统 GPT 分区表
+
+> **⚠️ AI Agent 检查点 1**：在任何写盘操作前，必须向用户展示新旧分区起止 LBA 与容量对照表，确认 **未修改除 `userdata` 末尾以外的任何原厂分区**，获得明确确认后再写入。
+
+以 **1 TB 机型（Android 80 GiB + `linux_rootfs` 60 GiB + `linux_data` 80 GiB + `macos` 剩余 ~717.5 GiB）** 为例（所有逻辑扇区大小为 `4096` 字节，分区 1 MiB 对齐）：
+
+1. 在宿主电脑或维护模式中，基于 `gpt-sda-primary.bin` 仅收缩原 `userdata` 到目标容量（如 `80 GiB`），并在其后的未分配空间按顺序新建三个 GPT 分区：
+   - `linux_rootfs`：`60 GiB`（Linux filesystem GUID `0FC63DAF-8483-4772-8E79-3D69D8477DE4`）
+   - `linux_data`：`80 GiB`（Linux filesystem GUID `0FC63DAF-8483-4772-8E79-3D69D8477DE4`）
+   - `macos`：剩余全部空间（Apple APFS GUID `7C3457EF-0000-11AA-AA11-00306543ECAC` 或基础数据分区，标签名严格为 `macos`）
+2. 执行 `sgdisk --verify` 确认零重叠、CRC32 全部通过，并核对原厂分区 `1..N-1` 的起止 LBA 100% 不变。
+3. 在维护模式中，**先写备份 GPT，再写主 GPT**，最后用 `partprobe /dev/sda` 与 `sgdisk -v /dev/sda` 读回校验。
+
+> **保留原厂 Android 的说明**：缩小 `userdata` 后，若原厂 Android 需要重新格式化缩小后的 `userdata`，请在首次回切 Android 时按原厂 Recovery 提示格式化 Data（仅影响 Android 数据，不影响 `linux_*` 与 `macos` 分区）。
+
+### 2.2 写入 Ubuntu 26.04 根文件系统并预置本机标定
+
+> **⚠️ AI Agent 检查点 2**：向用户确认 `linux_rootfs`、`linux_data` 与 `macos` 分区号无误后再执行写入。
+
+1. 平板重启回 Fastboot（或直接在维护模式写入），刷入 `root.sparse.img` 到 `linux_rootfs` 并格式化 `linux_data`：
+
+```bash
+# 方式 A：在 Fastboot 下由宿主电脑直接刷入 linux_rootfs
+fastboot flash linux_rootfs "$WORK_DIR/release/root.sparse.img"
+```
+
+2. 再次纯内存引导 `boot-ram-maintenance.img`，在维护模式中初始化 `linux_data` 并注入本机 7 项标定文件：
+
+```sh
+# 格式化 linux_data（仅首次执行！）
+mkfs.ext4 -L linux_data /dev/disk/by-partlabel/linux_data
+
+# 挂载 linux_rootfs 并写入本机标定
+mkdir -p /run/mnt/root
+mount /dev/disk/by-partlabel/linux_rootfs /run/mnt/root
+mkdir -p /run/mnt/root/etc/piano
+
+# 将第 1 章提取的 7 项文件（含 BOE 的 invert_y: true）放入 /run/mnt/root/etc/piano/
+cp /run/private/thp-calibration.json /run/mnt/root/etc/piano/
+cp /run/private/wlan-address         /run/mnt/root/etc/piano/
+cp /run/private/bluetooth-address    /run/mnt/root/etc/piano/
+cp /run/private/sensor-registry.tar  /run/mnt/root/etc/piano/
+cp /run/private/boot-profile.json    /run/mnt/root/etc/piano/
+cp /run/private/boot-signing.pem     /run/mnt/root/etc/piano/
+cp /run/private/boot-partitions.json /run/mnt/root/etc/piano/
+
+# 在 /etc/fstab 中挂载 linux_data 到 /home（按实际 UUID 或 PARTLABEL）
+grep -q 'PARTLABEL=linux_data' /run/mnt/root/etc/fstab || \
+  echo 'PARTLABEL=linux_data /home ext4 defaults,noatime 0 2' >> /run/mnt/root/etc/fstab
+
+sync && umount /run/mnt/root
+```
+
+### 2.3 纯内存试启动 Ubuntu 并提交到 A 槽冷启动
+
+1. 重启进入 Fastboot，先用纯内存校验镜像试启动（此时不修改 A 槽）：
+
+```bash
+fastboot boot "$WORK_DIR/release/boot-ram-check.img"
+```
+
+2. 平板进入 Ubuntu 26.04 桌面后，完成首次用户设置（下文以 `<LINUX_USER>` 表示你创建的用户名），确认：
+   - 触控方向正确（BOE 屏上下不颠倒）；
+   - Wi-Fi / 蓝牙 MAC 与本机 `wlan-address` / `bluetooth-address` 一致；
+   - 连接 Wi-Fi，打开终端启用 SSH 并记录平板局域网 IP（`<TABLET_IP>`）：
+
+```bash
+sudo apt-get update && sudo apt-get install -y openssh-server
+sudo systemctl enable --now ssh
+ip -4 addr show wlan0
+```
+
+3. **提交 Ubuntu 到 A 槽（保留 Android 一键回切）**：
+
+> **⚠️ AI Agent 检查点 3**：写入 A 槽前必须得到用户明确确认。
+
+```bash
+# 导入原厂 Android 引导备份供日后互切
+sudo piano-boot-switch import-android
+
+# 为当前运行的 Ubuntu 内核生成并签名引导集（不立刻改写 A 槽）
+sudo piano-boot-update "$(uname -r)"
+
+# 正式切换 A 槽为 Ubuntu 并冷重启验证
+sudo piano-boot-switch to-ubuntu --reboot
+```
+
+**✅ 第 2 章验收断言**：
+- 拔掉 USB 线，平板能直接冷启动进入 Ubuntu 26.04 桌面（约 14 秒）；
+- `df -h / /home` 显示 `/` 约 `60G`、`/home` 约 `80G`；
+- `lsblk -o NAME,PARTLABEL,SIZE /dev/sda` 显示 `macos` 分区存在且大小符合预期；
+- 宿主电脑可以通过 `ssh <LINUX_USER>@<TABLET_IP>` 稳定登录平板 Ubuntu。
+
+---
+
+## 第 3 章：平板 Ubuntu 纯 Linux 构建环境配置（含国内加速源）
+
+> 以下 **第 3 章至第 6 章** 的全部命令均在 **平板 Ubuntu 26.04 终端（或通过 SSH 登录平板）** 中执行，**不在宿主电脑上编译任何代码**。
+
+### 3.1（可选）配置国内加速源（中国大陆强烈建议）
+
+Ubuntu 26.04 ARM64 使用 DEB822 格式源配置，执行以下命令切换至清华大学镜像源（APT、pip、Rust、LLVM）：
+
+```bash
+# 1. Ubuntu 26.04 ARM64 (ubuntu-ports) APT 源
+sudo cp /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/ubuntu.sources.bak
+sudo sed -i 's|http://ports.ubuntu.com/ubuntu-ports|https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports|g' \
+  /etc/apt/sources.list.d/ubuntu.sources
+
+# 2. pip 镜像
+mkdir -p ~/.config/pip
+cat > ~/.config/pip/pip.conf <<'EOF'
+[global]
+index-url = https://pypi.tuna.tsinghua.edu.cn/simple
+trusted-host = pypi.tuna.tsinghua.edu.cn
+EOF
+
+# 3. Rustup / Cargo 国内镜像（rsproxy.cn）
+cat >> ~/.bashrc <<'EOF'
+export RUSTUP_DIST_SERVER="https://rsproxy.cn"
+export RUSTUP_UPDATE_ROOT="https://rsproxy.cn/rustup"
+EOF
+source ~/.bashrc
+mkdir -p ~/.cargo
+cat > ~/.cargo/config.toml <<'EOF'
+[source.crates-io]
+replace-with = 'rsproxy-sparse'
+[source.rsproxy-sparse]
+registry = "sparse+https://rsproxy.cn/index/"
+[net]
+git-fetch-with-cli = true
+EOF
+```
+
+### 3.2 安装完整 Linux 构建依赖包与 `lld-24`
+
+1. 克隆公开仓到平板 `/home/<LINUX_USER>/work/Snapdragon8Elite-Hackintosh`：
+
+```bash
+mkdir -p ~/work && cd ~/work
 git clone https://github.com/mccding/Snapdragon8Elite-Hackintosh.git
 cd Snapdragon8Elite-Hackintosh
+```
 
-# 1. 拉取上游固定版本源码树（configs/unixnu.lock）
-python3 scripts/fetch-pins.py
+2. 安装完整基础依赖（覆盖 XNU 交叉编译、UEFI EDK2、APFS 制作、Metal V2、Python 门禁与镜像打包）：
 
-# 2. 一键安装 /opt/unixnu-linux 交叉工具链（无需 Xcode、无需 KDK）
-sudo python3 unixnu-research/UniXNU/scripts/linux/setup-toolchain.py /opt/unixnu-linux
+```bash
+sudo apt-get update
+sudo apt-get install -y \
+  build-essential clang lld llvm llvm-dev \
+  gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+  nasm acpica-tools cmake ninja-build meson pkg-config \
+  bison flex gperf libssl-dev libffi-dev libzstd-dev zlib1g-dev \
+  liblzma-dev libxml2-dev libncurses-dev libfuse3-dev \
+  dosfstools mtools parted gdisk 7zip zstd fuse3 \
+  dkms apfsprogs pahole dwarves \
+  git curl wget rsync unzip cpio xz-utils \
+  python3 python3-pip python3-venv python3-dev \
+  python3-pefile python3-yaml python3-requests python3-cryptography \
+  python3-mako python3-packaging python3-toml \
+  uuid-dev libelf-dev bc kmod
+```
 
-# 3. 宿主机构建环境自检（纯构建模式，不要求接平板 adb/fastboot）
+3. **安装 `lld-24`（Native Metal V2 `arm64e` `-fixup_chains` + PAC 链接必需）**：
+
+```bash
+# 添加 apt.llvm.org / 清华镜像 llvm-apt 源并安装 lld-24
+curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | \
+  sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://mirrors.tuna.tsinghua.edu.cn/llvm-apt/resolute/ llvm-toolchain-resolute-24 main" | \
+  sudo tee /etc/apt/sources.list.d/llvm-24.list
+# 海外网络可将上方 URL 替换为 https://apt.llvm.org/resolute/
+sudo apt-get update
+sudo apt-get install -y lld-24 clang-24 llvm-24
+```
+
+4. **安装 Rust nightly（含 `rust-src` 组件）**：
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly
+source "$HOME/.cargo/env"
+rustup component add rust-src
+```
+
+### 3.3 为当前主线 Linux 内核编译并加载 `apfs.ko`
+
+平板 Ubuntu 运行的是主线 7.4 内核（开启了 `CONFIG_DEBUG_INFO_BTF_MODULES`），需要确保已安装 `pahole`（上面已安装），然后从上游 `linux-apfs/linux-apfs-rw` 编译与当前运行内核 ABI 完全一致的 `apfs.ko`：
+
+```bash
+# 确认当前内核头文件存在
+ls -d /lib/modules/$(uname -r)/build
+
+mkdir -p ~/work/deps && cd ~/work/deps
+git clone https://github.com/linux-apfs/linux-apfs-rw.git
+cd linux-apfs-rw
+make -j"$(nproc)" KERNELRELEASE="$(uname -r)"
+sudo mkdir -p /lib/modules/$(uname -r)/extra
+sudo cp apfs.ko /lib/modules/$(uname -r)/extra/
+sudo depmod -a
+sudo modprobe apfs
+
+# 验收：必须看到 apfs 已加载，且存在 /sbin/mkapfs
+lsmod | grep ^apfs
+which mkapfs
+```
+
+### 3.4 免 Apple ID 提取 `MacOSX.sdk`（直连 Apple 公共软件更新 CDN）
+
+无需登录 Apple 开发者账号、无需手动下载 `.dmg`，直接从 Apple 官方公开 CDN 拉取独立 SDK `.pkg`（仅 ~62 MB）并解压到 `/opt/unixnu-linux/sdks/`：
+
+```bash
+cd ~/work/Snapdragon8Elite-Hackintosh
+sudo mkdir -p /opt/unixnu-linux/sdks
+sudo chown -R "$USER:$USER" /opt/unixnu-linux
+
+# 自动从 Apple 公共 CDN 拉取并解压 MacOSX.sdk
+python3 tooling/linux/extract-macos-sdk.py \
+  --fetch-apple-cdn \
+  --out /opt/unixnu-linux/sdks
+
+# 验证 SDK 软链与版本
+ls -la /opt/unixnu-linux/sdks/MacOSX.sdk
+```
+
+### 3.5 构建 `/opt/unixnu-linux` 交叉工具链并配置持久环境变量
+
+1. 运行仓库一键工具链安装脚本（在平板 8 核 ARM64 上约需 14–18 分钟，内置 `ipsw`、`lzfse`、`mig`、`iig`、Darwin `clang`/`ld` wrappers）：
+
+```bash
+cd ~/work/Snapdragon8Elite-Hackintosh
+bash tooling/linux/install-host-deps.sh --toolchain
+```
+
+2. **（仅 8 GB / 12 GB 机型强烈建议）提前创建编译用 Swapfile 防止 LLVM / XNU 链接 OOM**：
+
+```bash
+# 8 GB 机型建议 16G；12 GB 机型建议 8G；16 GB / 24 GB 机型可跳过此步
+SWAP_FILE="$HOME/swapfile"
+sudo fallocate -l 16G "$SWAP_FILE"
+sudo chmod 600 "$SWAP_FILE"
+sudo mkswap "$SWAP_FILE"
+sudo swapon "$SWAP_FILE"
+free -h
+```
+
+3. 将环境配置写入 `~/.config/piano/env`（**请按本机实际内存规格与屏幕面板修改对应行**，并在 `~/.bashrc` 中自动加载）：
+
+```bash
+mkdir -p ~/.config/piano
+cat > ~/.config/piano/env <<'EOF'
+export UNIXNU_TOOLCHAIN=/opt/unixnu-linux
+export MACOS_SDK=/opt/unixnu-linux/sdks/MacOSX.sdk
+
+# ── 按本机内存规格四选一（24G / 16G / 12G / 8G）──
+# 24 GB 机型：PIANO_RAM_GB=24，JOBS=8（默认）
+# 16 GB 机型：PIANO_RAM_GB=16，JOBS=8
+# 12 GB 机型：PIANO_RAM_GB=12，JOBS=6
+#  8 GB 机型：取消下面 PIANO_RAM_WINDOW 注释并设为本机实测值（如 0x100000000），JOBS=4
+export PIANO_RAM_GB=24
+export PIANO_EXTRA_RAM=1
+# export PIANO_RAM_WINDOW=0x100000000   # 仅 8 GB 机型启用（详见第 6.3 节实测方法）
+# export JOBS=4                         # 8 GB 机型设为 4；12 GB 设为 6；16G/24G 可不设
+
+export PIANO_TOUCH_INVERT_Y=1           # BOE 屏填 1；非 BOE 屏填 0
+export PIANO_TOUCH_CALIBRATION=/etc/piano/thp-calibration.json   # 第 1.4 节提取的本机触控标定（彻底根治 BOE 拖拽抖动）
+export PATH="$HOME/.cargo/bin:/opt/unixnu-linux/bin:$PATH"
+EOF
+
+grep -q '.config/piano/env' ~/.bashrc || echo 'source "$HOME/.config/piano/env"' >> ~/.bashrc
+source ~/.config/piano/env
+```
+
+4. 运行宿主机构建环境自检（必须全绿）：
+
+```bash
+cd ~/work/Snapdragon8Elite-Hackintosh
+bash tooling/linux/install-host-deps.sh --check
 bash tools/doctor.sh --mode build
 ```
 
----
-
-## 三、构建前填写三码（核心步骤）
-
-本仓库在构建 ADT（Apple Device Tree）时原生支持直接注入每机独立的 **三码（Serial / MLB / ROM）** 以及配套的 **64 KiB `'NVV3'` NVRAM 银行（带 CRC32 校验）**，这是登录 Apple ID / iCloud、启用 AirDrop 与接力的前提。
-
-### 3.1 三码字段格式与自动注入位置
-
-| 环境变量 / 字段 | 格式要求 | 构建时自动注入位置（`tooling/adt/make-piano-adt.py`） |
-| --- | --- | --- |
-| `PIANO_SERIAL`（序列号） | **10～12 位**大写字母或数字（如 Apple 2021+ 10 位随机码或经典 12 位码） | ADT 根 `serial-number` |
-| `PIANO_MLB`（主板序列号） | **17 位**大写字母或数字（Crockford Base32 / Apple MLB） | ADT 根 `mlb-serial-number` + `NVV3` (`4D1EDE05-...:MLB`) |
-| `PIANO_ROM`（网卡 ROM / Wi-Fi MAC） | **6 字节单播非零 MAC**（12 位小写 hex；工具支持带 `:`/`-` 输入并自动标准化） | `/chosen/mac-address-wifi0` + `NVV3` (`4D1EDE05-...:ROM`)，配对 `/chosen/nvram-raw = 0` |
-| `PIANO_MAC_PREFIX` | 自动取 `PIANO_ROM` 前 4 字节（`xx:xx:xx:xx`） | 与 `PIANO_ROM` 做一致性校验 |
-| `PIANO_PLATFORM_UUID` | 大写 RFC 4122 UUIDv4 | 平台唯一 UUID（写入 `config/machine.env`） |
-
-> [!TIP]
-> `tools/gen-identity.py` 会把三码写入 git 忽略的 `config/machine.env`（自动设置权限 `0600`）。后续运行 `make-piano-adt.py` 时会自动读取该文件，**无需手动改任何仓库内 `.toml`**。
-
-### 3.2 四种填写三码的方式（任选其一）
-
-#### 方式 1：命令行直接填入自己的三码（推荐给已有三码的用户）
-
-```bash
-python3 tools/gen-identity.py --force \
-  --serial "<你的10~12位序列号>" \
-  --mlb "<你的17位MLB主板码>" \
-  --rom "<你的6字节单播MAC，支持 xx:xx:xx:xx:xx:xx 或 12位hex>"
-```
-
-- 可选追加 `--uuid "<你的RFC4122-UUID>"`；不传则自动生成新的 UUIDv4。
-- `--rom` 自动去除冒号/横线并转为 12 位小写 hex，同时自动推导 `PIANO_MAC_PREFIX`，并校验非多播/非全 0/非全 FF。
-
-#### 方式 2：交互式逐项输入三码（留空回车即自动随机生成）
-
-```bash
-python3 tools/gen-identity.py --interactive --force
-```
-
-#### 方式 3：一键随机生成全新合规三码
-
-```bash
-python3 tools/gen-identity.py
-```
-
-#### 方式 4：单次构建环境变量直传（不写磁盘，优先级高于 `config/machine.env`）
-
-```bash
-export PIANO_SERIAL="<你的序列号>"
-export PIANO_MLB="<你的17位MLB>"
-export PIANO_ROM="<12位小写hex>"
-export PIANO_MAC_PREFIX="<前4字节 xx:xx:xx:xx>"
-```
-
-### 3.3 可选本机私有参数
-
-- **蓝牙固定 MAC**：将单播蓝牙 MAC 写入未入库的 `private/bluetooth-address`（单行 `xx:xx:xx:xx:xx:xx`），`make-piano-adt.py` 会自动注入 `/arm-io/piano-bt:bt-address`。
-- **芯片唯一 ID（`UNIQUE_CHIP_ID`）**：生成 ADT 时通过 `--unique-chip-id <HEX>` 传入（16 进制 64 位整数），用于确定性派生 `/chosen/unique-device-id`（也可在 `config/machine.env` 中通过 `PIANO_UNIQUE_DEVICE_ID` 指定 32 位 hex）。
-- **自定义 Root Volume UUID**：如持久化场景需覆盖默认根卷 UUID，可在 `config/machine.env` 设置 `PIANO_ROOT_VOLUME_UUID`。
+**✅ 第 3 章验收断言**：
+- `lsmod | grep ^apfs` 有输出且 `which mkapfs` 返回有效路径；
+- `lld-24 --version`、`ipsw version`、`lzfse -h`、`ls /opt/unixnu-linux/sdks/MacOSX.sdk/SDKSettings.json` 全部正常；
+- `tooling/linux/install-host-deps.sh --check` 与 `tools/doctor.sh --mode build` 均退出码 `0`。
 
 ---
 
-## 四、纯 Linux 完整构建流水线（8 步出包）
+## 第 4 章：100% 纯 Linux 构建并写入 macOS 27.3 系统卷 (`root.img`)
 
-假设当前位于仓库根目录，且已设置：
+### 4.1 准备本机唯一三码与无线/硬件输入
 
 ```bash
-export UNIXNU_RESEARCH="${UNIXNU_RESEARCH:-$PWD/unixnu-research}"
-export MACOS_SDK="${MACOS_SDK:-/opt/unixnu-linux/sdks/MacOSX26.1.sdk}"
-export JOBS="${JOBS:-$(nproc)}"
+cd ~/work/Snapdragon8Elite-Hackintosh
+
+# 1. 为本机生成全新的唯一 Apple 硬件三码（MLB / 序列号 / ROM / UUID），保存在本地 config/machine.env（已 gitignore）
+python3 tools/gen-identity.py --out config/machine.env
+
+# 2. 复制本机蓝牙 MAC（供第 6 章写入 ADT /chosen:mac-address-bluetooth0，启用蓝牙与隔空投送）
+mkdir -p private
+cp /etc/piano/bluetooth-address private/bluetooth-address
+
+# 3. 提取平板当前 Linux 运行的 DTB 与摄像头传感器表、暂存本机 GPU/触控/键盘/音频/视频固件
+python3 tooling/repro/boot-dtb.py <boot-ram-maintenance.img> out/inputs/piano-boot.dtb
+python3 tooling/k27/stage-piano-gpu-firmware.py --source <本机固件目录> --auto-pins
 ```
 
-### 第 1 步：拉取上游锁版本并暂存本机 GPU 固件
+### 4.2 一键拉取并解密 macOS 27.3 (`26C5035r`) IPSW、构建 `systemos.img` 与 `root.img`
+
+仓库纯 Linux 编排器 `tooling/linux/build-all-linux.sh` 按阶段驱动所有步骤。先执行 `inputs`、`systemos`、`seed`、`root` 四步（首次下载解密约需 15–25 分钟，取决于网速）：
 
 ```bash
-python3 scripts/fetch-pins.py
+cd ~/work/Snapdragon8Elite-Hackintosh
+source ~/.config/piano/env
 
-# 从用户自备的平板 vendor/odm 固件目录暂存并自动生成与当前 ROM 匹配的固件钉
-# （OS3.0.303 / OS4.0.5 均支持，避免旧钉引发 FW bad）
-python3 tooling/k27/stage-piano-gpu-firmware.py \
-  --source /path/to/your/tablet-gpu-firmware \
-  --auto-pins --profile custom --pins-file out/firmware/gpu-pins.json
-export PIANO_GPU_FW_PROFILE=custom
-export PIANO_GPU_PINS_FILE="$PWD/out/firmware/gpu-pins.json"
+# 1. 拉取并解密 macOS 27.3 (26C5035r) IPSW 与 KernelCache
+bash tooling/linux/build-all-linux.sh inputs
+
+# 2. 纯 Linux 制作 SystemOS APFS 镜像（10 GiB）
+bash tooling/linux/build-all-linux.sh systemos
+
+# 3. 制作初始基础 Data 种子并组装完整 root.img（约 25.2 GB）及独立 Trustcache
+GPT_DEVICE=/dev/sda K273_ROOT_PART=macos \
+  bash tooling/linux/build-all-linux.sh seed root
 ```
 
-### 第 2 步：纯 Linux 编译原生 `k27` XNU 内核（零 Xcode / 零 KDK）
+### 4.3 将 `root.img` 写入 `macos` 分区并执行全量 SHA-256 读回校验
+
+> **⚠️ AI Agent 检查点 4**：写入 `/dev/disk/by-partlabel/macos` 前，必须先打印 `lsblk -o NAME,PARTLABEL,SIZE /dev/disk/by-partlabel/macos` 并获得用户明确确认。
 
 ```bash
-OUT="$PWD/out/k27-linux" \
-WORK="$PWD/out/linux-k27-work" \
-bash tooling/linux/bootstrap-k27-linux.sh
+ROOT_IMG=out/inputs/k273/root/root.img
+TARGET_DEV=/dev/disk/by-partlabel/macos
+
+# 1. 确认目标分区无误且未被挂载
+lsblk -o NAME,PARTLABEL,SIZE,MOUNTPOINT "$TARGET_DEV"
+
+# 2. 计算源镜像大小与 SHA-256
+ROOT_BYTES=$(stat -c %s "$ROOT_IMG")
+SRC_SHA=$(sha256sum "$ROOT_IMG" | awk '{print $1}')
+echo "Source root.img: ${ROOT_BYTES} bytes, SHA256=${SRC_SHA}"
+
+# 3. 写入 macos 分区起始位置（4 MiB 块顺序写入）
+sudo dd if="$ROOT_IMG" of="$TARGET_DEV" bs=4M conv=fsync status=progress
+
+# 4. 从分区读回精确等长字节做 SHA-256 逐比特校验
+DST_SHA=$(sudo head -c "$ROOT_BYTES" "$TARGET_DEV" | sha256sum | awk '{print $1}')
+echo "Verify readback: SHA256=${DST_SHA}"
+test "$SRC_SHA" = "$DST_SHA" && echo "PASS: root.img bit-exact match!"
 ```
 
-完成后会在 `out/k27-linux/` 生成 `kernel-k27-native.macho` 与驱动编译配方（`k27-tree/out/x12377`）。
+> **空间回收提示**：确认 `PASS: root.img bit-exact match!` 后，如 `/home` 空间紧张，可安全删除体积最大的 `out/inputs/k273/root/root.img` 和已解密中间 DMG（保留 `kc273-mac17j.bin`、`kc273-vma2.bin` 与 `trustcache`），立刻释放约 `34 GiB` 空间。
 
-> [!TIP]
-> 也可以直接从本仓库 GitHub Actions（`Build Artifacts` 的 `kernel-k27-linux-*` 产物）下载纯 Linux 编好的 `kernel-k27-native.macho` 与 `piano-recipes.tar.gz`，省去本步编译时间。
+**✅ 第 4 章验收断言**：
+- `SRC_SHA == DST_SHA` 逐比特一致；
+- `out/inputs/k273/26C5035r/` 下存在完整 `kc273-mac17j.bin` 与 `kc273-vma2.bin`；
+- `config/machine.env` 与 `private/bluetooth-address` 就绪。
 
-### 第 3 步：编译 UEFI FD（Mu-Silicium + pianoPkg + DarwinBoot + BootShim）
+---
+
+## 第 5 章：100% 纯 Linux 编译内核、UEFI FD、原生驱动与 Native Metal V2
+
+全部在平板 Ubuntu 内通过 `build-all-linux.sh` 依次编译四个核心子系统：
 
 ```bash
-JOBS="$JOBS" bash tooling/firmware/build-fd.sh
-# 产物：out/fd/piano-uefi-A-bundled.fd（内置 21 GiB 窗口上限，向下兼容 13/8 GiB）
+cd ~/work/Snapdragon8Elite-Hackintosh
+source ~/.config/piano/env
+
+# 1. 编译原生 XNU 27.3 内核（约 8–12 分钟）
+bash tooling/linux/build-all-linux.sh kernel
+
+# 2. 编译 UEFI DarwinBoot FD（匹配 24G/16G/12G 内存窗口，约 2–3 分钟）
+bash tooling/linux/build-all-linux.sh fd
+
+# 3. 编译全部 27 个原生内核驱动（含 GPU/DPU/触控+BOE标定/键盘/音频/视频/Wi-Fi/蓝牙/电源/传感器）
+bash tooling/linux/build-all-linux.sh kexts
+
+# 4. 编译并 4K AMFI 签名 NativeAdrenoMetalV2.bundle（原生硬件 Metal GPU 加速）
+bash tooling/linux/build-all-linux.sh metal
 ```
 
-### 第 4 步：重链接 27.3 内核并编译全部原生 kext 驱动
+**✅ 第 5 章验收断言**：
+- XNU 27.3 内核、UEFI FD、全部 27 个原生 `.kext`（含 BOE 触摸校准参数）及 `NativeAdrenoMetalV2.bundle` 均零错误编译完成；
+- `NativeAdrenoMetalV2.bundle` 完成 4K Mach-O 签名并输出有效 `CDHash`。
 
-将从 Apple 27.3 IPSW 提取的基础内核缓存路径导出为 `K273_KC`（或 `K273_INPUTS`），并固定 `WORK`/`OUT` 供第 7 步复用：
+---
+
+## 第 6 章：三码 ADT、持久化大容量 Data 卷、6/6 硬门禁与 RAM 镜像打包
+
+### 6.1 两种 Data 卷模式说明
+
+| 模式 | `PIANO_DATA_PERSIST` | 适用场景 |
+|---|---|---|
+| **易失首次验证** | `0` | 首次点亮排障，重启后不落盘，100% 零风险 |
+| **持久化大容量 Data 卷（推荐日常使用）** | `2` | 完整写入 `macos` 分区尾部 `PersistOverlay` 窗口（如 1 TB 机型划 **680 GiB**），重启保留所有应用、账号与文件 |
+
+### 6.2 规划大容量持久化 Data 卷并锁定只读基础种子
+
+`--auto-data` 按本机 `macos` 分区实际容量动态算出最大安全整数 GiB（默认按 `--root-bytes`——未传时按 26 GiB——预留系统卷，再加 2 GiB 尾部保留区；可用不足 12 GiB 时 fail-closed 报错退出；256 GB / 512 GB / 1 TB 与含 Windows 的任意分区布局通用，也可 `--data-gib <N>` 手动覆盖）：
 
 ```bash
-export K273_KC=/path/to/kc273-mac17j.bin
-export K27_DIR="$UNIXNU_RESEARCH/k27-tree"
-export WORK="$PWD/out/ci"
-export OUT="$WORK/out"
+cd ~/work/Snapdragon8Elite-Hackintosh
+source ~/.config/piano/env
 
-# 按 configs/k27-native-kexts.txt 顺序准备 27.3 树并编译原生 kext
-bash tooling/ci/build-kexts.sh
+# 1. 只读解析当前平板 GPT，自适应计算最大安全 Data 卷与零重叠 data-store-lba（绝不硬编码容量或 LBA）
+python3 tooling/linux/gpt-layout.py --device /dev/sda --partition macos --auto-data --shell-env > out/gpt-plan.env && source out/gpt-plan.env
+
+# 2. 生成指定容量的稀疏 APFS Data 种子（稀疏封装，仅占几十 MiB 引导镜像空间）
+sudo bash tooling/userland/make-k273-data-seed-linux.sh out/inputs/k273/26C5035r/141-22233-021.dmg out/inputs/k273/root/scratch-data.img "$PIANO_DATA_SIZE_MIB"
+
+# 3. 锁定不可变基础种子（pin）——日后升级内核/驱动均复用同一基础种子，绝不覆盖用户数据
+PIANO_DATA_STORE_RELAYOUT=1 python3 tooling/persist/base-seed.py pin --seed out/inputs/k273/root/scratch-data.img --trust out/inputs/k273/root/kernel.macho.trustcache
+
+# 4. 将持久化参数写入 ~/.config/piano/env，确保后续更新镜像自动继承
+cat >> ~/.config/piano/env <<EOF
+export PIANO_DATA_PERSIST=2
+export PIANO_DATA_STORE_LBA=${PIANO_DATA_STORE_LBA}
+export PIANO_MACOS_PART_LAST=${PIANO_MACOS_PART_LAST}
+export PIANO_FW_ADDON=1
+EOF
+source ~/.config/piano/env
 ```
 
-> 如仅做无固件结构编译验证，可加 `PIANO_CI_NO_FIRMWARE=1`；真机启动必须使用第 1 步暂存的本机固件钉。
+### 6.3 组装用户态 + 链接 KC + 注入三码/蓝牙/内存窗口 ADT + 打包 120 Hz RAM 镜像
 
-### 第 5 步：纯 Linux 编译并 4K 签名 `NativeAdrenoMetalV2.bundle`
+> 关键原生特性参数（由打包流程自动联动）：
+> - `--profile configs/profiles/piano-120hz-v2.toml`（120 Hz 高刷原生零拷贝显示）
+> - `PIANO_EXTRA_RAM=1` / `--extra-ram`（将低段零散空闲 RAM 回收为 GPU Tier 专用池，所有内存规格均建议开启；24 GB 机型可获约 802 MiB GPU 池）
+> - `--bt-address-file private/bluetooth-address`（注入 `/chosen:mac-address-bluetooth0`，启用蓝牙与隔空投送）
+> - `PIANO_FW_ADDON=1`（打包完整外设与音频/视频固件附加层）
+> - `build-all-linux.sh image` 经 `parity` 步（`tooling/linux/stage-full-parity-linux.sh`）自动内置 `PianoStatus.app`、蓝牙 Path 1 运行时、灵动岛覆盖层与前置+后置摄像头（`PianoCamera.app` + `camera-sysextd` 覆盖层，零 Apple 开发者证书）；平板 macOS 侧 `install.sh` 自动对 `/Library/GPUBundles` 执行 `chown -R root:wheel` + `chflags -R restricted`，开机自动生效（XNU 0078 GPU bundle 沙盒放行前提）
 
-```bash
-ALLOW_HIGH_JOBS=1 JOBS="$JOBS" AUTO_FETCH_MESA=1 \
-  bash metal-v2/build-bundle-f1-a830-debian.sh
-```
+#### 情况 A：24 GB / 16 GB / 12 GB 机型（标准一键打包）
 
-脚本会自动拉取固定版本的 Mesa（`85fda3b36405bcaea8bffc64aa4f2651dc90770d`）、打上 Gen8/A830 补丁、编译 Rust FFI + AIR→NIR→IR3→PM4 管线，并完成 4 KiB AMFI 签名，输出：
-
-- `metal-v2/build-bundle/f1-stageA-nmv2.tar.gz`
-- `metal-v2/build-bundle/NativeAdrenoMetalV2.cdhash`（记下 40 位 hex 作为 `BUNDLE_CDHASH`）
-- `metal-v2/build-bundle/f1-stageA-nmv2.manifest.txt`
-
-> [!TIP]
-> 也可以直接从本仓库 GitHub Actions（`Build Artifacts`）下载已 4K 签名的 `NativeAdrenoMetalV2.bundle` 与 `CDHash` 跳过本步。注意：`.github/workflows/build-artifacts.yml` 的 `metal-v2-bundle` 任务选用 `macos-15` 仅是为了在公共 CI 上借用 runner 预装的 `MacOSX.sdk`，**并非需要 macOS 才能构建**——本地纯 Linux 执行上方 `build-bundle-f1-a830-debian.sh` 已 100% 跑通。
-
-### 第 6 步：制作 Data Seed 与 Trustcache
-
-> [!NOTE]
-> 本步全程在 **纯 Linux** 完成（无需 macOS）：`make-k273-data-seed-linux.sh` 仅依赖内核模块 `apfs-dkms` 与 `losetup` 挂载 APFS 镜像，请在**加载了 `apfs-dkms` 的 Linux 宿主机**（或带 `--privileged` 且宿主机已加载 `apfs-dkms` 的容器内）以 `sudo` 执行。
+根据本机内存设置 `PIANO_RAM_GB`（`24` / `16` / `12`）直接打包即可：
 
 ```bash
-# 1. 在 Linux 宿主机用 mkapfs + apfs-dkms 从 27.3 系统 DMG 生成独立 Data Seed
-sudo bash tooling/userland/make-k273-data-seed-linux.sh \
-  /path/to/26C5035r-os.dmg \
-  out/inputs/k273/root/scratch-data.img \
-  12288
+cd ~/work/Snapdragon8Elite-Hackintosh
+source ~/.config/piano/env
 
-# 2. 将 NativeAdrenoMetalV2.bundle 与用户态组件写入 seed，并基于基础 trustcache
-#    生成包含 BUNDLE_CDHASH 的 out/userland/stage/kernel.macho.trustcache
-export BUNDLE_CDHASH="$(cat metal-v2/build-bundle/NativeAdrenoMetalV2.cdhash)"
-python3 tooling/userland/stage.py \
-  --seed out/inputs/k273/root/scratch-data.img \
-  --trust out/inputs/kernel.macho.trustcache \
-  --gpu-bundle metal-v2/build-bundle/NativeAdrenoMetalV2.bundle \
-  --out out/userland/stage
-# 产物：out/userland/stage/scratch-data.img 与 out/userland/stage/kernel.macho.trustcache
-```
-
-> [!CAUTION]
-> 如果平板已经装过持久化 macOS（`PIANO_DATA_PERSIST=2`），**切勿重建 `scratch-data.img`**，否则 seed 身份变化会导致原有持久化 Data 卷被拒绝挂载。
-
-### 第 7 步：链接 27.3 Kernel Collection（KC）
-
-严格按 `configs/k27-native-kexts.txt` 的依赖顺序渲染 `tooling/k27/kext/<Name>.json` 模板（`NativeUfs` 必须在 `NativeRamBlock` 之前）并链接 KC：
-
-```bash
-mkdir -p out/k27/kext out/k273
-OUT_JSON="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1])[1:-1])' "$PWD/out")"
-OUT_SED="$(printf '%s' "$OUT_JSON" | sed 's/[\\&#]/\\&/g')"
-DESCRIPTORS=()
-for k in $(awk 'NF && $1 !~ /^#/ {print $1}' configs/k27-native-kexts.txt); do
-  sed "s#@OUT@#$OUT_SED#g" "tooling/k27/kext/$k.json" > "out/k27/kext/$k.json"
-  DESCRIPTORS+=("$PWD/out/k27/kext/$k.json")
-done
-
-PIANO_K27_TREE="$WORK/k273-tree" \
-KC_BASE="$K273_KC" \
-KC_BUILDER=k27/kc-build273-piano.py \
-bash tooling/kc/build-kc-k27.sh \
-  "$OUT/kernel-k273-native.macho" \
-  out/k273/kc-k273-native.bin \
-  "${DESCRIPTORS[@]}"
-```
-
-### 第 8 步：注入三码生成 ADT、打包 120 Hz RAM 镜像并过 6 项硬门禁
-
-1. **生成注入三码的 27.3 ADT**（加上 `--require-identity`，若三码缺失会直接报错拦截，杜绝空码出包）：
-
-```bash
-# 按设备内存选择窗口：24 GB -> 0x540000000；16 GB -> 0x340000000；12 GB -> 0x200000000
-export UNIQUE_CHIP_ID="0x0000000000000001"  # 替换为本机 ECID / 唯一 64-bit hex
-export RAM_WINDOW="0x540000000"             # 24 GB=0x540000000 / 16 GB=0x340000000 / 12 GB=0x200000000
-
-python3 tooling/adt/make-piano-adt.py out/adt/piano.adt \
-  --dtb-out out/adt/piano.dtb \
-  --unique-chip-id "$UNIQUE_CHIP_ID" \
-  --ram-window "$RAM_WINDOW" \
-  --identity configs/k273-adt.toml \
-  --machine-env config/machine.env \
-  --require-identity \
-  --data --trust
-```
-
-2. **打包 120 Hz RAM 启动镜像**（首次测试一律 `PIANO_DATA_PERSIST=0` 零写入；**必须设置 `PIANO_FW_ADDON=1`** 以打入音频 `fs19xx.fsm` 与视频 VPU 固件，缺省会导致进桌面无声音/无硬解）：
-
-```bash
+# 1. 注入用户态守护进程 + Native Metal V2 + 链接 KC + 生成对应内存窗口的三码 ADT + 打包 120 Hz RAM 镜像
+PIANO_RAM_GB="${PIANO_RAM_GB}" \
+PIANO_EXTRA_RAM=1 \
+PIANO_DATA_PERSIST=2 \
+PIANO_DATA_STORE_LBA="$PIANO_DATA_STORE_LBA" \
 PIANO_FW_ADDON=1 \
-PIANO_DATA_PERSIST=0 \
-python3 tooling/bootimg/build-ram-images.py \
-  --fd out/fd/piano-uefi-A-bundled.fd \
-  --dtb out/adt/piano.dtb \
-  --fd-name A-bundled \
+  bash tooling/linux/build-all-linux.sh image
+
+# 2. 运行 6/6 二进制硬门禁（含 Gate 3 SQE 固件校验与 Gate 6A/6B ADT 完整性校验）
+bash tooling/linux/build-all-linux.sh gates
+```
+
+> **各档对应 ADT 窗口说明**：
+> - `PIANO_RAM_GB=24` → 自动扩大 DTB `/memory` 到 `0x540000000` 并设置 `0x53fe00000`（21 GiB - 2 MiB）；
+> - `PIANO_RAM_GB=16` → 使用默认 `0x33fe00000`（13 GiB - 2 MiB）；
+> - `PIANO_RAM_GB=12` → 设置 `0x23fe00000`（9 GiB - 2 MiB）或保守 `0x200000000`（8 GiB）。
+
+#### 情况 B：8 GB 机型（显式测量连续区并手动指定 `--ram-window`）
+
+8 GB 机型由于 `0x8c0000000` 以上连续物理内存小于 8 GiB，不能走 12G/16G/24G 的默认窗口，按以下三步精确配置：
+
+```bash
+cd ~/work/Snapdragon8Elite-Hackintosh
+source ~/.config/piano/env
+
+# 1. 实测本机 0x8c0000000 往上的实际连续 System RAM 区间
+sudo grep -i 'System RAM' /proc/iomem
+# 示例：若看到 880000000-9ffffffff（总计 6 GiB，其中 0x8c0000000..0xa00000000 = 5 GiB），
+#       则最大安全窗口为 0x13fe00000（5 GiB - 2 MiB）；
+#       若连续区在 4~5 GiB 之间或想最稳妥首次点亮，直接取 0x100000000（4 GiB）。
+
+# 2. 直接通过 PIANO_RAM_WINDOW（必须为 2 MiB 对齐）+ PIANO_EXTRA_RAM=1 打包 120 Hz RAM 镜像
+PIANO_RAM_WINDOW=0x100000000 \
+PIANO_EXTRA_RAM=1 \
+PIANO_DATA_PERSIST=2 \
+PIANO_DATA_STORE_LBA="$PIANO_DATA_STORE_LBA" \
+PIANO_FW_ADDON=1 \
+PIANO_PROFILE=configs/profiles/piano-120hz-v2.toml \
+PIANO_METAL_V2_BUNDLE="$PWD/metal-v2/build-bundle/NativeAdrenoMetalV2.bundle" \
+  bash tooling/k273/build-k273-image.sh
+
+# 3. 同样运行 6/6 二进制硬门禁
+bash tooling/linux/build-all-linux.sh gates
+```
+
+> **提示（8 GB 机型调优）**：如果 `0x100000000`（4 GiB）成功进桌面且你的 `/proc/iomem` 显示 `0x8c0000000` 往上确有整整 5 GiB 连续区，后续只需把 `PIANO_RAM_WINDOW` 改成 `0x13fe00000`（5 GiB - 2 MiB）重跑上面第 2–3 步（约 1 分钟，无需重编内核与驱动）即可多拿 ~1 GiB 可用内存。
+
+**✅ 第 6 章验收断言**：
+- `tools/check-kc-gates.py` 报告 **6/6 PASS**；
+- `out/ram/` 下生成了 120 Hz 引导镜像 `boot-piano-macos-ram-A-bundled.img` 及对应 `SHA256SUMS`，记录其 SHA-256 哈希值：
+
+```bash
+sha256sum out/ram/boot-piano-macos-ram-A-bundled.img
+```
+
+---
+
+## 第 7 章：主机拉回镜像、`fastboot boot` 进桌面与三系统切换/回滚
+
+### 7.1 宿主电脑拉回 RAM 引导镜像并核对 SHA-256
+
+在 **宿主电脑** 终端执行（全程唯一需要宿主电脑参与 macOS 的步骤）：
+
+```bash
+mkdir -p "$WORK_DIR/out-ram"
+scp <LINUX_USER>@<TABLET_IP>:~/work/Snapdragon8Elite-Hackintosh/out/ram/boot-piano-macos-ram-A-bundled.img \
+  "$WORK_DIR/out-ram/"
+
+# 校验与平板端 SHA-256 100% 一致
+shasum -a 256 "$WORK_DIR/out-ram/boot-piano-macos-ram-A-bundled.img"
+```
+
+### 7.2 纯内存启动 macOS 27.3（绝对禁止 `fastboot flash`）
+
+1. 让平板进入 Fastboot 模式（在平板 Ubuntu 执行 `sudo reboot bootloader`，或关机后按 **音量下 + 电源键**）。
+2. 在宿主电脑执行纯内存引导：
+
+```bash
+fastboot devices
+fastboot boot "$WORK_DIR/out-ram/boot-piano-macos-ram-A-bundled.img"
+```
+
+3. 等待屏幕依次出现 UniXNU 引导界面 → Apple 进度条 → macOS 27.3 登录界面（首次引导初始化持久化 Data 卷约需 60–90 秒；后续重启约 25–35 秒）。
+4. 使用默认公开种子账号登录桌面：
+   - 用户名：`piano`
+   - 密码：`piano123456`（登录后请立即在系统设置中修改密码）
+
+### 7.3 进桌面后的完整功能验收清单
+
+进入 macOS 27.3 桌面后，打开“终端”逐项核对：
+
+```bash
+# 1. 验证系统版本与 680 GiB（或你设定的容量）持久化数据卷已挂载
+sw_vers
+df -h /System/Volumes/Data
+
+# 2. 验证持久化叠加层状态（期望 persist=2, state=3, errors=0）
+sysctl machdep.piano_persist 2>/dev/null || ioreg -l | grep -i piano_data
+
+# 3. 验证 24 GB / 16 GB GPU Tier 内存池已就绪（24 GB 机型应显示 state=ready 且约 802 MiB）
+sysctl machdep.piano_gpu_tier
+
+# 4. 验证原生 120 Hz 零拷贝显示帧率与拷贝计数（copies=0）
+sysctl machdep.piano_dpu 2>/dev/null || system_profiler SPDisplaysDataType
+
+# 5. 验证本机蓝牙 MAC 已注入且蓝牙就绪
+ioreg -p IODeviceTree -n chosen -l | grep mac-address-bluetooth0
+sysctl machdep.piano_bt_lerdy
+# 6. 验证 GPU bundle restricted 旗标（XNU 0078 沙盒 mmap 放行前提，须显示 restricted）
+ls -ldO /Library/GPUBundles/NativeAdrenoMetalV2.bundle
+```
+
+| 验收项 | 预期结果 |
+|---|---|
+| 持久化 Data 卷 | `/System/Volumes/Data` 容量与设定值一致（如 `680 GiB`），新建文件重启后仍保留 |
+| 显示与触控 | 120 Hz 流畅渲染、零掉帧、零花图标，触控方向正确（BOE 屏上下不反），外接键盘/触控板正常 |
+| GPU 硬件加速 | `machdep.piano_gpu_tier` 为 `state=ready`，Native Metal V2 正常工作 |
+| 无线与生态 | Wi-Fi、蓝牙、隔空投送（AirDrop）均正常识别 |
+| PianoStatus 菜单栏电量面板 | `PianoStatus.app` 已随全量一致暂存打入 Data 种子，菜单栏电量面板显示与读数正常 |
+| 灵动岛 | 灵动岛覆盖层正常显示，空闲自动隐藏 |
+| 磁吸键盘触摸板（MT2） | MT2 磁吸键盘触摸板多点触控与手势正常 |
+| 原生应用图标 | 原生应用图标显示正常（无白块、无破损） |
+| GPU bundle restricted 旗标 | `ls -ldO /Library/GPUBundles/NativeAdrenoMetalV2.bundle` 显示 `restricted` |
+| 前置摄像头（Photo Booth / QuickTime） | `PianoCamera.app` 与 `camera-sysextd` 覆盖层已默认打入 Data 种子（零 Apple 开发者证书）；Photo Booth 与 QuickTime 均可选择并使用前置摄像头 |
+| 后置摄像头（Photo Booth / QuickTime） | Photo Booth 与 QuickTime 均可切换并使用后置摄像头，重启后选择保持（`piano-camera-default` 自动维持前置默认） |
+
+### 7.4 三系统日常切换与一键恢复原厂 Android
+
+| 目标操作 | 方法 |
+|---|---|
+| **日常冷启动进入 Ubuntu 26.04** | 直接按电源键开机（A 槽默认即 Ubuntu） |
+| **启动 macOS 27.3** | 平板进 Fastboot（Ubuntu 下执行 `sudo reboot bootloader`）→ 宿主电脑执行 `fastboot boot boot-piano-macos-ram-A-bundled.img` |
+| **Ubuntu 切回原厂 Android** | 在 Ubuntu 终端执行 `sudo piano-boot-switch to-android --reboot` |
+| **日后升级 macOS 内核 / 驱动** | 回到平板 Ubuntu 拉取新代码，直接重跑第 5–6 章（**保持 `~/.config/piano/env` 中已锁定的 `PIANO_DATA_PERSIST=2` 与基础种子不变**），新镜像 `fastboot boot` 即可无损保留全部 macOS 个人数据 |
+| **彻底卸载恢复原厂单系统** | 启动 `boot-ram-maintenance.img`，按第 1 章备份恢复原厂 `boot`/`vendor_boot`/`init_boot`/`dtbo`/`vbmeta` 与原始 6 个 LUN GPT 即可 100% 还原 |
+
+---
+
+## 第 8 章：接入纯 UniXNU ESP 多系统菜单（`tooling/linux/deploy-esp-multiboot.py`，免电脑直启，与 HyperOS / Linux 共存）
+
+> 不必每次 `fastboot boot`：把 27.3 载荷部署到平板 ESP 的 `EFI/UniXNU/`，由我们打过补丁的 UniXNU UEFI FD
+> （`firmware/patches/unixnu/0003-UniXNULib-piano-boot-flag-menu-actions.patch`）原生菜单在
+> **macOS / HyperOS / Linux / Fastboot** 之间直启切换，与原厂 HyperOS 和 Linux 共存。
+
+### 8.1 一键部署（纯 Python、零第三方依赖、安全幂等）
+
+```bash
+# 前提：第 4–6 章已构建 KC/ADT，且全量一致用户态暂存已完成
+#（bash tooling/linux/stage-full-parity-linux.sh -> out/userland/full-parity/）
+python3 tooling/linux/deploy-esp-multiboot.py \
+  --esp-mount /boot/efi \
   --kc out/k273/kc-k273-native.bin \
-  --trust out/userland/stage/kernel.macho.trustcache \
-  --seed out/userland/stage/scratch-data.img \
   --adt out/adt/piano.adt \
-  --utc "$(date +%s)" \
-  --profile configs/profiles/piano-120hz-v2.toml \
-  --out out/ram
-```
-
-3. **上机前强制执行 6 项二进制硬门禁（必须 6/6 PASS）**：
-
-```bash
-RAM_IMAGE="out/ram/boot-piano-macos-ram-A-bundled.img"
-
-python3 tools/check-kc-gates.py \
-  --ram-img "$RAM_IMAGE" \
+  --trust out/userland/full-parity/kernel.macho.trustcache \
+  --seed out/userland/full-parity/scratch-data.img \
   --firmware-dir out/firmware \
-  --expect-bundle-cdhash "$BUNDLE_CDHASH" \
-  --kc-log out/k273/kc-k273-native.bin.log \
-  --check-git-clean "$PWD"
+  --root-part macos \
+  --data-store-lba "$PIANO_DATA_STORE_LBA"   # 来自第 6.2 节 source 的 out/gpt-plan.env（省略则 data-persist=0 易失安全）
+# 可选：--keep-prev（上一版载荷备份到 Payloads/previous/ 并加 macos-prev 回滚项）、--logo-bmp <bmp>、
+#       --linux-kernel/--linux-dtb（或自动探测 ESP 内 Linux-yz/vmlinuz + .dtb）、--dry-run 预览
 ```
 
-Gate 6A 会硬校验三码注入生成的 64 KiB CRC32 `'NVV3'` `/chosen/nvram-proxy-data`、`/chosen/nvram-raw = 0` 及 27.3 全部必需启动属性；若有上一版实机验证过的镜像，可追加 `--baseline-img <last-booted.img>` 启用 Gate 6B 零漂移比对。
+### 8.2 部署器保证
+
+- 绝不触碰 `EFI/Microsoft`、`EFI/systemd`、`EFI/ubuntu`、`EFI/debian`、`loader/`（所有写入限定在 `EFI/UniXNU/` 下）；
+- 写 `unixnu.toml` 前自动备份为 `unixnu.toml.bak-<时间戳>`；
+- 每个载荷（`kernel.macho`/`.adt`/`.trustcache`/`scratch-data.img`/固件）都原子临时文件写入 + SHA-256 回读校验；
+- 生成的 `EFI/UniXNU/unixnu.toml`：`[boot] timeout = 5`、`default = "macos"`、`connect_all = true`；`[ui]` 横屏启动图（`title = "Xiaomi Pad 8 Pro"`）；`[kits] autoload = false`；条目 `macos`（默认）、可选 `macos-prev` 回滚、`android`（HyperOS）、可选 `linux`、`fastboot`（Reboot to Bootloader）；
+- 零硬编码三码或 LBA：存储 LBA 只能经 `--data-store-lba` 显式给出（本机值来自第 6.2 节自适应规划）。
+
+### 8.3 菜单动作与引导标志
+
+`android` 条目经 FD 的 PianoBootFlag 菜单动作写 SID 0 SDAM 0x7100 偏移 0x49 引导标志（一次性进 HyperOS，重启后回落
+macOS 默认）；组合 boot_a 的选择器在 UEFI 之前消费该标志。音量下键直通 ABL fastboot（FD 内建，无需菜单条目）。
 
 ---
 
-## 五、安装与启动
+## 附录：AI Agent 执行检查点与隐私保护规范
 
-### 5.1 路径 A（强烈推荐）：零写入临时 RAM 启动
+如果由 AI Agent 协助用户执行本教程，必须严格遵守以下五条规则：
 
-不修改平板任何 UFS 分区，断电重启即回到原厂 Android：
-
-```bash
-# 1. 如已打包成 24g/16g/12g 单包目录，可用统一入口自动检测内存并校验 SHA-256
-python3 tools/install-volatile.py
-
-# 2. 平板关机后按 音量下 + 电源键 进入 fastboot，用 RAM 启动（严禁使用 flash！）
-fastboot boot out/ram/boot-piano-macos-ram-A-bundled.img
-```
-
-内存档位对应关系（不可超配窗口，否则启动阶段内存越界）：
-
-| 平板物理内存 | XNU 内存窗口（`--ram-window`） | 临时 Data 盘（`data-volatile-mib`） | 实机验证状态 |
-| --- | --- | --- | --- |
-| 24 GB | 21 GiB（`0x540000000`） | 3 GiB | ✅ 已验证（OS4.0.5） |
-| 16 GB | 13 GiB（`0x340000000`） | 3 GiB | ⏳ 待实机验证 |
-| 12 GB | 8 GiB（`0x200000000`） | 2 GiB | ⏳ 待实机验证 |
-
-### 5.2 路径 B（进阶）：UFS 持久化安装与三系统切换
-
-仅在路径 A 已稳定进入桌面、且你明确了解 UFS GPT 分区风险后再考虑持久化：
-
-1. **禁止照抄他人 `data-store-lba`**：`data-store-lba` 必须按本机 GPT 中 `macos` 分区的**真实结束 LBA**动态计算（`store_first(macos_end_lba, store_blocks)` 并经 `check_store_size` 校验）。
-2. **禁止触碰预留分区**：任何分区/安装操作都必须显式避开 Android 分区（`userdata`/`super`/`metadata`/`boot_*`/固件分区）以及预留的 `windows` 分区。
-3. **已有持久化系统升级**：保留原有 `scratch-data.img`（`PIANO_DATA_PERSIST=2`）；首次进入新系统后可执行 `/usr/local/bin/piano-sync-runtime --apply --fix-wifi-en0` 保持内置 Wi-Fi 绑定 `en0`。
-
-更多安装细节见 [`docs/zh-CN/install.md`](install.md)。
-
----
-
-## 六、首次开机验收清单（含三码与生态核对）
-
-进入 macOS 桌面后打开 Terminal，运行以下命令确认三码、NVRAM、Wi-Fi `en0` 与原生 Metal V2 均已生效（注意：平板端不要直接运行未装 CLT 的 `/usr/bin/python3` / `clang` stub，使用系统自带 `ioreg`、`nvram`、`sysctl`、`ifconfig`）：
-
-```bash
-# 1. 核对三码注入（Serial / MLB / PlatformUUID）
-ioreg -rd1 -c IOPlatformExpertDevice | grep -E 'IOPlatformSerialNumber|mlb-serial-number|IOPlatformUUID|model'
-
-# 2. 核对 64 KiB NVV3 NVRAM 银行里的 MLB 与 ROM
-nvram 4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB 4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM
-
-# 3. 核对虚拟化标志关闭与 SoftAKS / FairPlay 状态
-sysctl kern.hv_vmm_present machdep.piano_aks_auth machdep.piano_fairplay_diag
-
-# 4. 核对 Wi-Fi 落在 en0 且 AWDL 正常（AirDrop / 接力依赖）
-ifconfig en0 | head -n 6
-ifconfig awdl0 | head -n 4
-
-# 5. 核对蓝牙（piano-bt=5）与原生 Metal V2
-ioreg -l | grep -E 'NativeAdrenoMetalV2|PianoBluetooth' | head -n 10
-```
-
-预期全部通过后再到「系统设置」登录 Apple ID / iCloud、测试蓝牙配对与 AirDrop 双向传输。
-
----
-
-## 七、常见问题速查
-
-| 现象 | 常见原因 | 处理方式 |
-| --- | --- | --- |
-| 构建 ADT 报错 `PIANO_ROM: must be 12 lowercase hex characters` | 手动编辑 `config/machine.env` 时带了冒号或大写 | 改用 `python3 tools/gen-identity.py --force --serial ... --mlb ... --rom ...` 自动标准化并校验 |
-| `check-kc-gates.py` Gate 3 失败 | GPU 固件钉缺失或与当前 ROM 不匹配 | 用 `--auto-pins` 重新运行 `stage-piano-gpu-firmware.py`，避免混用 OS3/OS4 固件钉 |
-| `check-kc-gates.py` Gate 6A 失败 | 未注入三码导致缺少 `NVV3` NVRAM 或 27.3 必需属性 | 用 `make-piano-adt.py --identity configs/k273-adt.toml --machine-env config/machine.env --require-identity` 重新生成 ADT |
-| `fastboot boot` 卡在 fastboot 不进 UEFI | 镜像体积超过 250 MB 限制或误用不支持的内存窗口 | 检查镜像大小 `< 250000000` 字节，并先用 `12g`（8 GiB 窗口）安全档位验证 |
-| 更多启动 / 驱动排查 | — | 见 [`docs/zh-CN/troubleshooting.md`](troubleshooting.md) 与 [`docs/BUILD-GUIDE.md`](../BUILD-GUIDE.md) |
+1. **四个强制人工确认闸口**：在执行以下四类不可逆或写入类操作前，必须暂停并向用户展示目标设备/分区/哈希信息，等待用户显式确认后再执行：
+   - 闸口 1：写入新 GPT 分区表（第 2.1 节）
+   - 闸口 2：刷入 `linux_rootfs` 与格式化 `linux_data`（第 2.2 节）
+   - 闸口 3：提交 Ubuntu 到 A 槽 `piano-boot-switch to-ubuntu --reboot`（第 2.3 节）
+   - 闸口 4：向 `/dev/disk/by-partlabel/macos` 写入 `root.img`（第 4.3 节）
+2. **绝不 `fastboot flash` macOS 镜像**：对任何 macOS 引导镜像永远只允许执行 `fastboot boot`。
+3. **编译零越界**：所有 XNU / UEFI / Kext / Metal V2 / APFS / KC / ADT 构建步骤只在平板 Ubuntu（或 Linux 构建机）上执行，绝不在 macOS 宿主电脑上编译或挂载 APFS 种子镜像。
+4. **门禁不过不放行**：任何新打包的 macOS RAM 引导镜像必须先在 Linux 端通过 `tools/check-kc-gates.py` **6/6 PASS** 且与宿主拉回后的 SHA-256 一致，才可交给 `fastboot boot`。
+5. **零隐私泄露**：严禁将 `$WORK_DIR/backup/`、`$WORK_DIR/device-private/`、`config/machine.env`、`private/bluetooth-address`、真实设备序列号、真实 MAC 地址或个人账号密码提交到任何公开仓库、工单或日志中。

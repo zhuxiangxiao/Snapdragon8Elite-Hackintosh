@@ -30,7 +30,7 @@
 ["adt"."chosen"."string"]
 "osenvironment" = "main"
 "crypto-hash-method" = "sha2-384"
-# The SystemOS volume k27 union-mounts over / (tooling/k273/make-systemos.sh writes its UUID beside the image;
+# The SystemOS volume k27 union-mounts over / (tooling/k273/make-systemos-linux.sh writes its UUID beside the image;
 # make-piano-adt.py --systemos-uuid gives it).
 "owner-systemos-uuid" = "00000000-0000-0000-0000-000000000000"
 

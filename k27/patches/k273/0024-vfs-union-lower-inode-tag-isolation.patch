@@ -1,0 +1,450 @@
+diff --git a/bsd/vfs/vfs_attrlist.c b/bsd/vfs/vfs_attrlist.c
+--- a/bsd/vfs/vfs_attrlist.c
++++ b/bsd/vfs/vfs_attrlist.c
+@@ -238,6 +238,8 @@
+ }
+ 
+ extern mount_t virt_union_top(mount_t mp);
++extern int virt_union_is_lower(mount_t mp);
++extern uint64_t virt_union_tag_ino(uint64_t ino);
+ 
+ /*
+  * Attempt to pack a string. This is a special case of a variable width attribute.
+@@ -1756,6 +1758,9 @@
+ {
+ 	uint32_t        perms = 0;
+ 	int             error = 0;
++	mount_t         src_mp = mp ? mp : (vp ? vp->v_mount : NULL);
++	mount_t         union_top = src_mp ? virt_union_top(src_mp) : NULL;
++	int             union_lower = (union_top != NULL && union_top != src_mp);
+ 
+ 	if ((alp->commonattr & ATTR_CMN_ERROR) &&
+ 	    (!return_valid || pack_invalid)) {
+@@ -1767,13 +1772,13 @@
+ 		abp->actual.commonattr |= ATTR_CMN_NAME;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_DEVID) {
+-		if (mp) { /* caller needs real devid */
++		if (union_lower) {
++			ATTR_PACK4((*abp), union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.commonattr |= ATTR_CMN_DEVID;
++		} else if (mp) { /* caller needs real devid */
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+-		} else if (vp && virt_union_top(vp->v_mount) != vp->v_mount) {
+-			ATTR_PACK4((*abp), virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid.val[0]);
+-			abp->actual.commonattr |= ATTR_CMN_DEVID;
+ 		} else if (VATTR_IS_ACTIVE(vap, va_fsid) && VATTR_IS_SUPPORTED(vap, va_fsid)) {
+ 			ATTR_PACK4((*abp), vap->va_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_DEVID;
+@@ -1789,13 +1794,13 @@
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FSID) {
+-		if (mp) { /* caller needs real fsid */
++		if (union_lower) {
++			ATTR_PACK8((*abp), union_top->mnt_vfsstat.f_fsid);
++			abp->actual.commonattr |= ATTR_CMN_FSID;
++		} else if (mp) { /* caller needs real fsid */
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+-		} else if (vp && virt_union_top(vp->v_mount) != vp->v_mount) {
+-			ATTR_PACK8((*abp), virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid);
+-			abp->actual.commonattr |= ATTR_CMN_FSID;
+ 		} else if (VATTR_IS_SUPPORTED(vap, va_fsid64)) {
+ 			ATTR_PACK8((*abp), vap->va_fsid64);
+ 			abp->actual.commonattr |= ATTR_CMN_FSID;
+@@ -1837,19 +1842,16 @@
+ 		 * source ID as well, and if it gives us one, we use
+ 		 * it instead.
+ 		 */
++		uint64_t objid = VATTR_IS_SUPPORTED(vap, va_linkid) ?
++		    vap->va_linkid : vap->va_fileid;
++		if (union_lower) {
++			objid = virt_union_tag_ino(objid);
++		}
+ 		if (vap->va_vaflags & VA_64BITOBJIDS) {
+-			if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
+-				ATTR_PACK8((*abp), vap->va_linkid);
+-			} else {
+-				ATTR_PACK8((*abp), vap->va_fileid);
+-			}
++			ATTR_PACK8((*abp), objid);
+ 		} else {
+ 			fsobj_id_t f;
+-			if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
+-				f.fid_objno = (uint32_t)vap->va_linkid;
+-			} else {
+-				f.fid_objno = (uint32_t)vap->va_fileid;
+-			}
++			f.fid_objno = (uint32_t)objid;
+ 			f.fid_generation = 0;
+ 			ATTR_PACK8((*abp), f);
+ 		}
+@@ -1862,30 +1864,29 @@
+ 		 * source ID as well, and if it gives us one, we use
+ 		 * it instead.
+ 		 */
++		uint64_t objid = VATTR_IS_SUPPORTED(vap, va_linkid) ?
++		    vap->va_linkid : vap->va_fileid;
++		if (union_lower) {
++			objid = virt_union_tag_ino(objid);
++		}
+ 		if (vap->va_vaflags & VA_64BITOBJIDS) {
+-			if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
+-				ATTR_PACK8((*abp), vap->va_linkid);
+-			} else {
+-				ATTR_PACK8((*abp), vap->va_fileid);
+-			}
++			ATTR_PACK8((*abp), objid);
+ 		} else {
+ 			fsobj_id_t f;
+-			if (VATTR_IS_SUPPORTED(vap, va_linkid)) {
+-				f.fid_objno = (uint32_t)vap->va_linkid;
+-			} else {
+-				f.fid_objno = (uint32_t)vap->va_fileid;
+-			}
++			f.fid_objno = (uint32_t)objid;
+ 			f.fid_generation = 0;
+ 			ATTR_PACK8((*abp), f);
+ 		}
+ 		abp->actual.commonattr |= ATTR_CMN_OBJPERMANENTID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_PAROBJID) {
++		uint64_t parid = union_lower ?
++		    virt_union_tag_ino(vap->va_parentid) : vap->va_parentid;
+ 		if (vap->va_vaflags & VA_64BITOBJIDS) {
+-			ATTR_PACK8((*abp), vap->va_parentid);
++			ATTR_PACK8((*abp), parid);
+ 		} else {
+ 			fsobj_id_t f;
+-			f.fid_objno = (uint32_t)vap->va_parentid;
++			f.fid_objno = (uint32_t)parid;
+ 			f.fid_generation = 0;
+ 			ATTR_PACK8((*abp), f);
+ 		}
+@@ -2121,11 +2122,15 @@
+ 		}
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_FILEID) {
+-		ATTR_PACK8((*abp), vap->va_fileid);
++		uint64_t fid = union_lower ?
++		    virt_union_tag_ino(vap->va_fileid) : vap->va_fileid;
++		ATTR_PACK8((*abp), fid);
+ 		abp->actual.commonattr |= ATTR_CMN_FILEID;
+ 	}
+ 	if (alp->commonattr & ATTR_CMN_PARENTID) {
+-		ATTR_PACK8((*abp), vap->va_parentid);
++		uint64_t pid = union_lower ?
++		    virt_union_tag_ino(vap->va_parentid) : vap->va_parentid;
++		ATTR_PACK8((*abp), pid);
+ 		abp->actual.commonattr |= ATTR_CMN_PARENTID;
+ 	}
+ 
+@@ -2468,6 +2473,9 @@
+     const char *REALpathptr, ssize_t REALpathlen,
+     struct vnode_attr *vap, int return_valid, int pack_invalid)
+ {
++	mount_t src_mp = mp ? mp : (vp ? vp->v_mount : NULL);
++	mount_t union_top = src_mp ? virt_union_top(src_mp) : NULL;
++	int union_lower = (union_top != NULL && union_top != src_mp);
+ 	if (vp && (alp->forkattr & ATTR_CMNEXT_RELPATH)) {
+ 		attrlist_pack_string(abp, relpathptr, relpathlen);
+ 		abp->actual.forkattr |= ATTR_CMNEXT_RELPATH;
+@@ -2491,6 +2499,9 @@
+ 		} else {
+ 			linkid = vap->va_fileid;
+ 		}
++		if (union_lower) {
++			linkid = virt_union_tag_ino(linkid);
++		}
+ 
+ 		ATTR_PACK8((*abp), linkid);
+ 		abp->actual.forkattr |= ATTR_CMNEXT_LINKID;
+@@ -2502,7 +2513,11 @@
+ 	}
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALDEVID) {
+-		if (mp) {
++		if (union_lower) {
++			ATTR_PACK4((*abp),
++			    union_top->mnt_vfsstat.f_fsid.val[0]);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
++		} else if (mp) {
+ 			ATTR_PACK4((*abp),
+ 			    mp->mnt_vfsstat.f_fsid.val[0]);
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALDEVID;
+@@ -2519,7 +2534,11 @@
+ 	}
+ 
+ 	if (alp->forkattr & ATTR_CMNEXT_REALFSID) {
+-		if (mp) {
++		if (union_lower) {
++			ATTR_PACK8((*abp),
++			    union_top->mnt_vfsstat.f_fsid);
++			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
++		} else if (mp) {
+ 			ATTR_PACK8((*abp),
+ 			    mp->mnt_vfsstat.f_fsid);
+ 			abp->actual.forkattr |= ATTR_CMNEXT_REALFSID;
+@@ -4413,7 +4432,8 @@
+ 	 */
+ 	if ((al.commonattr &
+ 	    (ATTR_CMN_UUID | ATTR_CMN_GRPUUID | ATTR_CMN_EXTENDED_SECURITY)) ||
+-	    !(al.commonattr & ATTR_CMN_OBJTYPE)) {
++	    !(al.commonattr & ATTR_CMN_OBJTYPE) ||
++	    virt_union_is_lower(dvp->v_mount)) {
+ 		error = ENOTSUP;
+ 	} else {
+ 		struct vnode_attr *va;
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -2513,6 +2513,8 @@
+ }
+ #endif /* (KDEBUG_LEVEL >= KDEBUG_LEVEL_IST) */
+ 
++extern mount_t virt_union_lower_mount(mount_t mp, uint64_t *inop);
++
+ int
+ vfs_getbyid(fsid_t *fsid, ino64_t ino, vnode_t *vpp, vfs_context_t ctx)
+ {
+@@ -2524,6 +2526,21 @@
+ 		return EINVAL;
+ 	}
+ 
++#if CONFIG_UNION_MOUNTS
++	{
++		uint64_t lower_ino = (uint64_t)ino;
++		mount_t lower_mp = virt_union_lower_mount(mp, &lower_ino);
++		if (lower_mp != NULL) {
++			vfs_unbusy(mp);
++			mp = lower_mp;
++			ino = (ino64_t)lower_ino;
++			if (vfs_busy(mp, LK_NOWAIT) != 0) {
++				return ENOENT;
++			}
++		}
++	}
++#endif
++
+ 	/* Get the target vnode. */
+ 	if (ino == 2) {
+ 		error = VFS_ROOT(mp, vpp, ctx);
+@@ -2594,6 +2611,22 @@
+ 	}
+ 
+ #if CONFIG_UNION_MOUNTS
++	{
++		uint64_t lower_ino = (uint64_t)ino;
++		mount_t lower_mp = virt_union_lower_mount(mp, &lower_ino);
++		if (lower_mp != NULL) {
++			vfs_unbusy(mp);
++			mp = lower_mp;
++			ino = (ino64_t)lower_ino;
++			if (vfs_busy(mp, LK_NOWAIT) != 0) {
++				error = ENOENT;
++				goto out;
++			}
++		}
++	}
++#endif
++
++#if CONFIG_UNION_MOUNTS
+ unionget:
+ #endif /* CONFIG_UNION_MOUNTS */
+ 	/* Get the target vnode. */
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -13574,3 +13574,38 @@
+ 	}
+ 	return flags;
+ }
++
++#define VIRT_UNION_LOWER_INO_BIT (1ULL << 56)
++
++int
++virt_union_is_lower(mount_t mp)
++{
++	return mp != NULL && virt_union_top(mp) != mp;
++}
++
++uint64_t
++virt_union_tag_ino(uint64_t ino)
++{
++	if (ino > 2 && !(ino & VIRT_UNION_LOWER_INO_BIT)) {
++		return ino | VIRT_UNION_LOWER_INO_BIT;
++	}
++	return ino;
++}
++
++mount_t
++virt_union_lower_mount(mount_t mp, uint64_t *inop)
++{
++	uint32_t enabled = 0;
++
++	if (mp == NULL || inop == NULL || !(*inop & VIRT_UNION_LOWER_INO_BIT)) {
++		return NULL;
++	}
++	if (!(mp->mnt_flag & MNT_UNION) || mp->mnt_vnodecovered == NULLVP) {
++		return NULL;
++	}
++	if (!PE_parse_boot_argn("union-hide-lower", &enabled, sizeof(enabled)) || !enabled) {
++		return NULL;
++	}
++	*inop &= ~VIRT_UNION_LOWER_INO_BIT;
++	return vnode_mount(mp->mnt_vnodecovered);
++}
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -3720,6 +3720,9 @@
+ #endif /* QUOTA */
+ 
+ extern mount_t virt_union_top(mount_t mp);
++extern int virt_union_is_lower(mount_t mp);
++extern uint64_t virt_union_tag_ino(uint64_t ino);
++extern mount_t virt_union_lower_mount(mount_t mp, uint64_t *inop);
+ extern uint32_t virt_union_visflags(mount_t mp);
+ 
+ /*
+@@ -4348,6 +4351,18 @@
+ 	}
+ 
+ #if CONFIG_UNION_MOUNTS
++	{
++		uint64_t lower_objid = objid;
++		mount_t lower_mp = virt_union_lower_mount(mp, &lower_objid);
++		if (lower_mp != NULL) {
++			vfs_unbusy(mp);
++			mp = lower_mp;
++			objid = lower_objid;
++			if (vfs_busy(mp, LK_NOWAIT) != 0) {
++				return ENOENT;
++			}
++		}
++	}
+ unionget:
+ #endif /* CONFIG_UNION_MOUNTS */
+ 	if (objid == 2) {
+@@ -11248,6 +11263,7 @@
+ 	int spacetype = proc_is64bit(vfs_context_proc(&context)) ? UIO_USERSPACE64 : UIO_USERSPACE32;
+ 	off_t loff;
+ 	int error, numdirent;
++	ssize_t nread = 0;
+ 	UIO_STACKBUF(uio_buf, 1);
+ 
+ get_from_fd:
+@@ -11303,15 +11319,50 @@
+ #endif /* MAC */
+ 
+ 	loff = fp->fp_glob->fg_offset;
+-	auio = uio_createwithbuffer(1, loff, spacetype, UIO_READ, &uio_buf[0], sizeof(uio_buf));
+-	uio_addiov(auio, bufp, bufsize);
+-
+-	if (flags & VNODE_READDIR_EXTENDED) {
++	nread = 0;
++	if ((flags & VNODE_READDIR_EXTENDED) && bufsize > 0 && virt_union_is_lower(vp->v_mount)) {
++		size_t kbufsize = MIN((size_t)bufsize, (size_t)(64 * 1024U));
++		char *kbuf = kalloc_data(kbufsize, Z_WAITOK);
++		if (kbuf == NULL) {
++			(void)vnode_put(vp);
++			error = ENOMEM;
++			goto out;
++		}
++		auio = uio_createwithbuffer(1, loff, UIO_SYSSPACE, UIO_READ, &uio_buf[0], sizeof(uio_buf));
++		uio_addiov(auio, CAST_USER_ADDR_T(kbuf), kbufsize);
+ 		error = vnode_readdir64(vp, auio, flags, eofflag, &numdirent, &context);
+ 		fp->fp_glob->fg_offset = uio_offset(auio);
++		if (!error) {
++			nread = (ssize_t)(kbufsize - (size_t)uio_resid(auio));
++			size_t off = 0;
++			while (off + offsetof(struct direntry, d_name) <= (size_t)nread) {
++				struct direntry *dp = (struct direntry *)(kbuf + off);
++				if (dp->d_reclen < offsetof(struct direntry, d_name) ||
++				    off + dp->d_reclen > (size_t)nread) {
++					break;
++				}
++				dp->d_ino = virt_union_tag_ino(dp->d_ino);
++				off += dp->d_reclen;
++			}
++			if (nread > 0) {
++				error = copyout(kbuf, bufp, (size_t)nread);
++			}
++		}
++		kfree_data(kbuf, kbufsize);
+ 	} else {
+-		error = VNOP_READDIR(vp, auio, 0, eofflag, &numdirent, &context);
+-		fp->fp_glob->fg_offset = uio_offset(auio);
++		auio = uio_createwithbuffer(1, loff, spacetype, UIO_READ, &uio_buf[0], sizeof(uio_buf));
++		uio_addiov(auio, bufp, bufsize);
++
++		if (flags & VNODE_READDIR_EXTENDED) {
++			error = vnode_readdir64(vp, auio, flags, eofflag, &numdirent, &context);
++			fp->fp_glob->fg_offset = uio_offset(auio);
++		} else {
++			error = VNOP_READDIR(vp, auio, 0, eofflag, &numdirent, &context);
++			fp->fp_glob->fg_offset = uio_offset(auio);
++		}
++		if (!error) {
++			nread = (ssize_t)(bufsize - (user_size_t)uio_resid(auio));
++		}
+ 	}
+ 	if (error) {
+ 		(void)vnode_put(vp);
+@@ -11319,7 +11370,7 @@
+ 	}
+ 
+ #if CONFIG_UNION_MOUNTS
+-	if ((user_ssize_t)bufsize == uio_resid(auio) &&
++	if (nread == 0 &&
+ 	    (vp->v_mount->mnt_flag & MNT_UNION)) {
+ 		vnode_t uvp;
+ 
+@@ -11359,7 +11410,7 @@
+ 		*offset = loff;
+ 	}
+ 
+-	*bytesread = bufsize - uio_resid(auio);
++	*bytesread = nread;
+ out:
+ 	vn_offset_unlock(fp->fp_glob);
+ 	file_drop(fd);
+diff --git a/bsd/vfs/vfs_vnops.c b/bsd/vfs/vfs_vnops.c
+--- a/bsd/vfs/vfs_vnops.c
++++ b/bsd/vfs/vfs_vnops.c
+@@ -1513,6 +1513,7 @@
+ }
+ 
+ extern mount_t virt_union_top(mount_t mp);
++extern uint64_t virt_union_tag_ino(uint64_t ino);
+ 
+ /*
+  * File table vnode stat routine.
+@@ -1587,12 +1588,17 @@
+ 	/*
+ 	 * Copy from vattr table
+ 	 */
+-	if (isstat64 != 0) {
+-		sb64->st_dev = virt_union_top(vp->v_mount) == vp->v_mount ? va.va_fsid : virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
+-		sb64->st_ino = (ino64_t)va.va_fileid;
+-	} else {
+-		sb->st_dev = virt_union_top(vp->v_mount) == vp->v_mount ? va.va_fsid : virt_union_top(vp->v_mount)->mnt_vfsstat.f_fsid.val[0];
+-		sb->st_ino = (ino_t)va.va_fileid;
++	{
++		mount_t union_top = virt_union_top(vp->v_mount);
++		int union_lower = (union_top != vp->v_mount);
++		uint64_t union_ino = union_lower ? virt_union_tag_ino(va.va_fileid) : va.va_fileid;
++		if (isstat64 != 0) {
++			sb64->st_dev = union_lower ? union_top->mnt_vfsstat.f_fsid.val[0] : va.va_fsid;
++			sb64->st_ino = (ino64_t)union_ino;
++		} else {
++			sb->st_dev = union_lower ? union_top->mnt_vfsstat.f_fsid.val[0] : va.va_fsid;
++			sb->st_ino = (ino_t)union_ino;
++		}
+ 	}
+ 	mode = va.va_mode;
+ 	switch (vp->v_type) {

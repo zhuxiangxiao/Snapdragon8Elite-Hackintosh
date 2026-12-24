@@ -1121,7 +1121,7 @@ IOReturn AGXDeviceUserClient::locked(uint32_t method,const void *input,size_t in
         const NativeAdrenoAllocRefusal r=lock_ && live_?box_->core.lastAllocRefusal():NativeAdrenoAllocRefusal{};
         const char *stage=r.failure.status?r.failure.stage:
             !lock_?"connection-lock":!live_?"not-open":r.why==NativeAdrenoAllocWhyObjects?"object-slots":
-            r.why==NativeAdrenoAllocWhyLimit?"object-limit":"request-dispatch";
+            r.why==NativeAdrenoAllocWhyLimit?"object-limit":r.why==NativeAdrenoAllocWhyAllocCap?"alloc-cap":"request-dispatch";
         const uint64_t bytes=input && input_size==sizeof(NativeAdrenoAbiBoAlloc)?
             static_cast<const NativeAdrenoAbiBoAlloc *>(input)->bytes:0;
         const NativeAdrenoBackingTotals t=NativeAdrenoMemory::backingTotals();

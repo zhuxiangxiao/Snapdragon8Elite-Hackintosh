@@ -9,7 +9,7 @@
 # Usage:
 #   tooling/linux/bootstrap-k27-linux.sh [--dry-run] [--check] [STAGE...]
 #
-# Stages (default: toolchain tree xnu ldc fakeroot headers platform kernel):
+# Stages (default: toolchain tree xnu ldc fakeroot headers platform kernel; optional: verify):
 #   toolchain   Verify UNIXNU_TOOLCHAIN (patched clang, cctools ld64, mig, iig, xcrun shim)
 #   tree        Fetch k27-tree (with patches/k27-tree 0001..0003) and pinned UniXNU/ArmDTPlatform/ArmCpu
 #   xnu         Fetch xnu-12377.121.6, apply patches/xnu-12377 + k27/patches/k27 0055..K27_TREE_TOP,
@@ -21,6 +21,7 @@
 #               (SDK links require MACOS_SDK; kernel-only builds skip missing SDK links cleanly)
 #   platform    Bootstrap pass-1 XNU recipes + compile libArmDTPlatform.a and libArmCpu.a
 #   kernel      Build pass-2 K27_VARIANT=native kernel -> $OUT/kernel-k27-native.macho
+#   verify      Check that pinned Apple OSS commits still exist upstream (monthly dependency check)
 #
 # Environment:
 #   UNIXNU_TOOLCHAIN  Linux cross-toolchain prefix (default: /opt/unixnu-linux)
@@ -60,7 +61,7 @@ X=$M/out/x12377
 TOP=${K27_TREE_TOP:-0066}
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 
-# Pinned Apple OSS & LLVM sources (matching tooling/ci/k27-kernel.sh & UniXNU scripts/linux/prepare-xnu.py)
+# Pinned Apple OSS & LLVM sources (matching UniXNU scripts/linux/prepare-xnu.py)
 XNU_URL=https://github.com/apple-oss-distributions/xnu.git
 XNU_COMMIT=ac9718fb1af618d5ce8678d0dc6e8a58f252216f            # xnu-12377.121.6
 XNU_DRIVERKIT_COMMIT=2c2f96dc2b9a4408a43d3150ae9c105355ca3daa  # xnu-10063.121.3^{} (omitted iokit/DriverKit/*.h)
@@ -436,10 +437,30 @@ stage_headers() {
   fi
 
   if [ -n "$sdk" ] && [ -d "$sdk/System/Library/Frameworks/Kernel.framework/Headers/IOKit" ]; then
-    local kio=$sdk/System/Library/Frameworks/Kernel.framework/Headers/IOKit
+    local kfh=$sdk/System/Library/Frameworks/Kernel.framework/Headers
+    local kio=$kfh/IOKit
     [ -d "$kio/graphics" ] && ln -sfn "$kio/graphics" "$X/inc-gfx/IOKit/graphics"
-    for d in hid hidevent hidsystem; do
+    for d in hidevent hidsystem; do
       [ -d "$kio/$d" ] && ln -sfn "$kio/$d" "$X/inc-hid/IOKit/$d"
+    done
+    # IOKit/hid: a real directory of per-file links (not a directory symlink) so the
+    # IOHIDPrivateKeys.h placeholder below lands beside the SDK's own headers and
+    # $sdk itself is never written.
+    if [ -d "$kio/hid" ]; then
+      mkdir -p "$X/inc-hid/IOKit/hid"
+      local f
+      for f in "$kio/hid"/*; do
+        [ -e "$f" ] || continue
+        ln -sfn "$f" "$X/inc-hid/IOKit/hid/$(basename "$f")"
+      done
+      if [ ! -e "$X/inc-hid/IOKit/hid/IOHIDPrivateKeys.h" ]; then
+        printf '#pragma once\n' > "$X/inc-hid/IOKit/hid/IOHIDPrivateKeys.h"
+        echo "  note: IOHIDPrivateKeys.h is absent from the SDK; wrote a placeholder under $X/inc-hid/IOKit/hid"
+      fi
+    fi
+    # HIDDriverKit/DriverKit: the DriverKit headers the kexts' HID stack includes.
+    for d in HIDDriverKit DriverKit; do
+      [ -d "$kfh/$d" ] && ln -sfn "$kfh/$d" "$X/inc-hid/$d"
     done
     [ -d "$kio/storage" ] && ln -sfn "$kio/storage" "$X/storage-abi/include/IOKit/storage"
     echo "  wired SDK kernel headers from $sdk"
@@ -510,6 +531,31 @@ stage_kernel() {
   cp "$k" "$M/out/k27/kernel-k27-$TOP-native.macho"
   ( cd "$OUT" && piano_sha256_lines kernel-k27-native.macho > kernel-k27-native.macho.sha256 && cat kernel-k27-native.macho.sha256 )
   echo "PIANO_K27_TREE=$M"
+}
+
+stage_verify() {
+  say "verify pinned Apple OSS commits upstream"
+  if [ "$DRY_RUN" = 1 ]; then
+    echo "  [dry-run] would verify XNU/libdispatch/libplatform/AvailabilityVersions commits upstream"
+    return 0
+  fi
+  local t rc=0 pair url commit
+  for pair in \
+    "$XNU_URL $XNU_COMMIT" \
+    "$DISPATCH_URL $DISPATCH_COMMIT" \
+    "$PLATFORM_URL $PLATFORM_COMMIT" \
+    "$AVAIL_URL $AVAIL_COMMIT"; do
+    IFS=' ' read -r url commit <<< "$pair"
+    t=$(mktemp -d)
+    if git -C "$t" init -q && git -C "$t" fetch -q --depth 1 --filter=blob:none "$url" "$commit"; then
+      echo "  ok   $url @ ${commit:0:10}"
+    else
+      echo "  FAIL $url @ ${commit:0:10}"
+      rc=1
+    fi
+    rm -rf "$t"
+  done
+  return $rc
 }
 
 if [ "$CHECK_ONLY" = 1 ]; then

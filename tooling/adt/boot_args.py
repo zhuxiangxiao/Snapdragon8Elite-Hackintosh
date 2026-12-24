@@ -47,7 +47,7 @@ SET_MAX = 15           # PIANO_BOOT_ARGS_SET_MAX
 KC_MARKER = b'piano-boot-args: /chosen/%s (%u bytes): %u bytes appended'
 MERGED_SYSCTL_MARKER = b'Piano merged boot arguments (0066 ADT tail)\0'
 READER_ABI = b'kern.piano_bootargs\0PianoBootArgs ABI 1\0'
-KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage', PROP)
+KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage', 'piano-mem-mode', 'piano-outside-pil', PROP)
 SET_RE = re.compile(r'[A-Za-z0-9._-]{1,%d}' % SET_MAX)
 
 MERGED_READERS = {
@@ -82,6 +82,26 @@ def name_of(arg):
 def movable(arg):
     n = name_of(arg)
     return n.startswith('piano-') and n not in KEEP and not n.startswith('piano-boot-guard-')
+
+
+def override_tokens(base_args, extra_args):
+    """BASE_ARGS with each key=val token of EXTRA_ARGS applied: a name already on the line is replaced in place (its
+    other copies dropped, one kept); a new name is appended; a valueless token passes through appended. Pure: neither
+    input is mutated. The kernel's last-match readers then always see the override, whatever the profile put first."""
+    result = list(base_args)
+    for token in extra_args:
+        if '=' not in token:
+            result.append(token)
+            continue
+        name = name_of(token)
+        found = [i for i, word in enumerate(result) if '=' in word and name_of(word) == name]
+        if found:
+            result[found[0]] = token
+            for i in reversed(found[1:]):
+                del result[i]
+        else:
+            result.append(token)
+    return result
 
 
 def line_max(args):

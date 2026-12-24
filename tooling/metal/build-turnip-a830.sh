@@ -6,7 +6,7 @@
 #
 #   tooling/metal/build-turnip-a830.sh        -> out/turnip-a830/NativeAdrenoMetal.bundle (arm64e-apple-macos14.0, ad hoc signed)
 #
-# Then tooling/k27/stage-soft-metal.py --out out/turnip-a830/stage out/turnip-a830/NativeAdrenoMetal.bundle puts it into a Data seed
+# Then tooling/userland/stage.py --out out/turnip-a830/stage --gpu-bundle out/turnip-a830/NativeAdrenoMetal.bundle puts it into a Data seed
 # and its CDHashes into a trust cache; tooling/k27/build-native-image.sh does both by itself when PianoA830 is linked.
 #
 # Inputs, all read only (nothing is written outside out/turnip-a830):

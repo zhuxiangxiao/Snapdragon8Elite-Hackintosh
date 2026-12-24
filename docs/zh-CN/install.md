@@ -32,10 +32,10 @@
 | 项目 | 要求 |
 | --- | --- |
 | 硬件 | 小米平板 8 Pro（骁龙 8 至尊版 SM8750、Adreno 830） |
-| 内存 | 12 / 16 / 24 GB。**已实机验证：24 GB + OS4.0.5**；12 / 16 GB 尚待验证 |
-| 存储 | 256 / 512 GB / 1 TB UFS。纯内存临时模式不依赖容量；**1 TB 已验证**，其余待验证 |
+| 内存 | 12 / 16 / 24 GB。**已实机验证：24 GB + OS4.0.5**；12 / 16 GB 窗口参数已就绪，待实机验证 |
+| 存储 | 256 / 512 GB / 1 TB UFS。纯内存临时模式不依赖容量；持久化由 `tooling/linux/gpt-layout.py` 动态读取本机 GPT |
 | 系统版本 | OS3.0.303.0 或 OS4.0.5 |
-| 构建机 | Debian Linux（aarch64；完成容器化后支持 Docker/Podman 的 linux/arm64 与 linux/amd64）。测试者不构建，见步骤四 |
+| 构建机 | **纯 glibc Linux**（平板双系统 Debian 或任意 Debian/Ubuntu x86_64/aarch64，**零 Mac、零 Xcode**）。完整从零构建教程见 [`build-and-install.md`](build-and-install.md) |
 | 屏幕 | 只支持 120 Hz |
 
 硬规则：
@@ -61,10 +61,7 @@
 | 设备固件（`boot_a` 等） | 本机备份（`fastboot getvar` / 备份工具） |
 
 > [!NOTE]
-> 仍在进行中（TASK-REPRO-001）：IPSW → 输入 seed 的脚本、
-> 容器化构建环境、NativeUfs v9 源码与 `Sm8750Platform` 工具包
-> 的恢复。当前构建在 Debian Linux 上手动完成；测试者不需要
-> 构建，直接用步骤四的预建变体。
+> 纯 Linux 零 Mac 全链路构建脚本现已全部就绪：见 [`docs/zh-CN/build-and-install.md`](build-and-install.md)（包含完整的 Debian/Ubuntu `apt` 依赖清单、`apfs-dkms` + `apfsprogs`、`extract-macos-sdk.py`、纯 Linux IPSW 解密与 `make-systemos-linux.sh` / `make-k273-data-seed-linux.sh` / `gpt-layout.py`）。如果你手头已有已验证的单包，可直接跳至步骤四。
 
 ## 3. 步骤二：生成本机身份
 
@@ -197,18 +194,16 @@ GPU 固件钉由 `tooling/metal/stage-piano-gpu-firmware.py
 `Pins.h` + `Firmware.c`，同时支持 OS3.0.303 与 OS4.0.5；
 提取出的专有固件 blob 永远不要提交到仓库。
 
-### 构建者步骤（Linux / 容器侧，可复现构建参考）
+### 构建者步骤（纯 Linux 零 Mac 完整链路）
 
-1. 提取 IPSW 与设备固件，按 `build.lock.json` 校验 SHA-256；
-2. `python3 tools/gen-identity.py` 生成本机身份；
-3. 构建共享的 FD / DTB / KC / trustcache / seed（一次）；
-4. 用 `--ram-window` 与 `data-volatile-mib`、
-   `PIANO_DATA_PERSIST=0` 生成 24g / 16g / 12g 镜像
-   （只支持 120 Hz）；
-5. 对每个变体运行 `verify-ram-images.py`，生成 `manifest.json`。
+完整命令与依赖清单见 [`docs/zh-CN/build-and-install.md`](build-and-install.md)（或运行 `bash tooling/linux/build-all-linux.sh --dry-run`）：
 
-就绪情况：构建脚本（FD / KC / trustcache / RAM 镜像）与 `doctor.sh`、`gen-identity.py`、`install-volatile.py` 已实现；
-IPSW → 输入 seed 脚本与容器化环境仍在 TASK-REPRO-001 中进行。
+1. 运行 `sudo bash tooling/linux/install-host-deps.sh` 安装全部 Debian/Ubuntu 依赖、`apfs-dkms`/`apfsprogs`、`ipsw`、`/opt/unixnu-linux`（`ld64-956.6`）与 Rust `nightly`；
+2. 用 `7z x` + `tooling/linux/extract-macos-sdk.py` 纯 Linux 提取 `MacOSX.sdk`；
+3. 运行 `tooling/repro/fetch-ipsw.py`（Linux `ipsw fw aea` + `lzfse`）、`tooling/k273/make-systemos-linux.sh`（10240 MiB）、`tooling/userland/make-k273-data-seed-linux.sh` 与 `tooling/k273/make-root-image.sh`；
+4. `python3 tools/gen-identity.py` 生成本机三码；
+5. 构建内核、FD、kext、Metal V2、KC 与 120 Hz RAM 镜像并过 `tools/check-kc-gates.py` 6/6 硬门禁；
+6. 用 `tooling/linux/gpt-layout.py` 校验分区后安全写入 `/dev/disk/by-partlabel/macos`，随后 Windows `fastboot boot`。
 
 ## 5. 步骤四：路径 A——零写入临时 RAM 启动
 
@@ -292,8 +287,7 @@ IPSW → 输入 seed 脚本与容器化环境仍在 TASK-REPRO-001 中进行。
 | 256 / 512 GB 容量 | ⏳ 待验证 |
 | `install-volatile.py` | ✅ 已实现（离线单测通过，待 12/16 GB 真机验证） |
 | `gen-identity.py` | ✅ 已实现（[直接下载](https://github.com/mccding/Snapdragon8Elite-Hackintosh/raw/main/tools/gen-identity.py)，离线单测通过） |
-| IPSW → 输入 seed 脚本 | ⏳ TASK-REPRO-001 缺口 |
-| 持久化（路径 B/C） | ⏳ 方案已定，脚本未发布 |
-| NativeUfs v9 源码 / 工具包恢复 | ⏳ TASK-REPRO-001 缺口 |
+| 纯 Linux 零 Mac IPSW → SystemOS → Seed → `root.img` → 镜像全链路 | ✅ 已实现（`install-host-deps.sh`、`extract-macos-sdk.py`、`make-systemos-linux.sh`、`make-k273-data-seed-linux.sh`、`gpt-layout.py`、`build-all-linux.sh`） |
+| 持久化（路径 B/C） | ✅ `gpt-layout.py` 只读规划与保护校验已就绪，按 [`build-and-install.md`](build-and-install.md) §7 操作 |
 
 有问题先看 [故障排查](troubleshooting.md)，再提交 Issue。

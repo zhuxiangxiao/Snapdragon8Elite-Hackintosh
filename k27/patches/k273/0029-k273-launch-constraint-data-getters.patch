@@ -1,0 +1,89 @@
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+index c1c3929..8014df4 100644
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -1974,3 +1974,21 @@ launch_constraint_data_get_launch_type(launch_constraint_data_t lcd)
+ {
+ 	return lcd->launch_type;
+ }
++
++bool
++launch_constraint_data_get_is_exec(launch_constraint_data_t lcd)
++{
++	return lcd->is_exec;
++}
++
++bool
++launch_constraint_data_get_caller_is_platform_binary(launch_constraint_data_t lcd)
++{
++	return lcd->caller_is_platform_binary;
++}
++
++bool
++launch_constraint_data_get_caller_is_xpc_launcher(launch_constraint_data_t lcd)
++{
++	return lcd->caller_is_xpc_launcher;
++}
+diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
+index 9da328f..708a60a 100644
+--- a/bsd/sys/codesign.h
++++ b/bsd/sys/codesign.h
+@@ -104,6 +104,9 @@ int     cs_entitlements_dictionary_copy(struct proc *, void **);
+ int     cs_restricted(struct proc *);
+ uint8_t *__counted_by_or_null(CS_CDHASH_LEN) cs_get_cdhash(struct proc *);
+ cs_launch_type_t launch_constraint_data_get_launch_type(launch_constraint_data_t lcd);
++bool launch_constraint_data_get_is_exec(launch_constraint_data_t lcd);
++bool launch_constraint_data_get_caller_is_platform_binary(launch_constraint_data_t lcd);
++bool launch_constraint_data_get_caller_is_xpc_launcher(launch_constraint_data_t lcd);
+ 
+ struct cs_blob * csproc_get_blob(struct proc *);
+ struct cs_blob * csvnode_get_blob(struct vnode *, off_t);
+diff --git a/config/Private.exports b/config/Private.exports
+index 9c32b79..b92efed 100644
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -1454,6 +1454,9 @@ _SecureDTRestartPropertyIteration
+ __ZN9os_detail19GetOSValueObjectKTVEv
+ _gIOTrackingLeakScanCallback
+ _launch_constraint_data_get_launch_type
++_launch_constraint_data_get_is_exec
++_launch_constraint_data_get_caller_is_platform_binary
++_launch_constraint_data_get_caller_is_xpc_launcher
+ 
+ __ZNK8OSNumber10floatValueEv
+ __ZN8OSNumber9withFloatEf
+diff --git a/osfmk/kern/cs_blobs.h b/osfmk/kern/cs_blobs.h
+index 9d36c1a..2768f06 100644
+--- a/osfmk/kern/cs_blobs.h
++++ b/osfmk/kern/cs_blobs.h
+@@ -30,6 +30,7 @@
+ #define _KERN_CODESIGN_H_
+ 
+ #include <stdint.h>
++#include <stdbool.h>
+ #include <string.h>
+ 
+ /* code signing attributes of a process */
+@@ -311,6 +312,9 @@ __enum_decl(cs_launch_type_t, uint8_t, {
+ 
+ struct launch_constraint_data {
+ 	cs_launch_type_t launch_type;
++	bool is_exec;
++	bool caller_is_platform_binary;
++	bool caller_is_xpc_launcher;
+ };
+ typedef struct launch_constraint_data* launch_constraint_data_t;
+ 
+diff --git a/security/mac_process.c b/security/mac_process.c
+index f86e54a..b803c6c 100644
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -990,7 +990,7 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
+ 		size_t spawnattrlen = 0;
+ 		void *spawnattr = exec_spawnattr_getmacpolicyinfo(&imgp->ip_px_smpx, mpc->mpc_name, &spawnattrlen);
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+-		struct launch_constraint_data lcd;
++		struct launch_constraint_data lcd = {0};
+ 		lcd.launch_type = CS_LAUNCH_TYPE_NONE;
+ 
+ 		/* Check to see if psa_launch_type was initalized */

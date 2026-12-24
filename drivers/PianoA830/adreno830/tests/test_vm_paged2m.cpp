@@ -142,6 +142,43 @@ int main()
         CHECK(bo.release()==kIOReturnSuccess);
     }
 
+    /* 3. kept-empty L3 -> L2 2 MiB block promotion: a 4 KiB BO at the 2 MiB-aligned IOVA leaves an
+     * emptied L3 table linked (no trim), then a 2 MiB BO on the same IOVA promotes it through
+     * Break-Before-Make — break, publish, sync, the empty L3 page handed back (the table count drops
+     * by exactly one), the block installed — and the whole thing survives unmap, trim and audit
+     * without poisoning. */
+    {
+        NativeAdrenoMemory small;
+        CHECK(small.allocate(4096,36,true,size_t(4096))==kIOReturnSuccess);
+        Paged p;
+        CHECK(attachPaged(p)==kIOReturnSuccess);
+        uint64_t handle=0;
+        NativeAdrenoVmPagedStats st;
+        CHECK(p.vm.mapClient(&small,Iova,R|W,0,2,&handle,0,0)==kIOReturnSuccess && handle);
+        CHECK(p.vm.unmap(handle)==kIOReturnSuccess);
+        p.vm.pagedStats(&st);
+        const uint64_t tables_with_empty_l3=st.table_pages;
+        NativeAdrenoMemory bo;
+        CHECK(bo2m(&bo,2*MiB)==kIOReturnSuccess);
+        uint64_t block=0;
+        CHECK(p.vm.mapClient(&bo,Iova,R|W,0,2,&block,0,0)==kIOReturnSuccess && block);
+        p.vm.pagedStats(&st);
+        CHECK(st.l2_blocks==1 && st.l2_promotions==1 && !p.vm.poisoned());
+        CHECK(st.table_pages==tables_with_empty_l3-1);   /* the emptied L3 page went back through BBM */
+        ArmSmmu4KPagedAuditResult audit;
+        CHECK(p.vm.auditTables(&audit)==kIOReturnSuccess);
+        CHECK(p.vm.unmap(block)==kIOReturnSuccess);
+        size_t retired=0;
+        CHECK(p.vm.trimTables(&retired)==kIOReturnSuccess);
+        p.vm.pagedStats(&st);
+        CHECK(!p.vm.poisoned() && st.l2_blocks==0);
+        CHECK(p.vm.auditTables(&audit)==kIOReturnSuccess);
+        CHECK(p.vm.detach()==kIOReturnSuccess);
+        CHECK(p.vm.releasePaged()==kIOReturnSuccess);
+        CHECK(bo.release()==kIOReturnSuccess);
+        CHECK(small.release()==kIOReturnSuccess);
+    }
+
     native_adreno_pt_2m=0;
     std::printf("PASS: pt_2m L2 block poison regression: a single 2 MiB BO and a mixed 7 MiB BO "
                 "(3 L2 blocks + retired L3 tail) survive mapClient -> unmap -> trimTables -> "

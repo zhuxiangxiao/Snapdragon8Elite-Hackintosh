@@ -81,6 +81,31 @@ def make_trustcache(cdhash_present=True, num_entries=10001):
     return header + body
 
 
+def make_fileset_kc(kernel_cpusubtype, root_cpusubtype=0x2, bundles=None):
+    """A synthetic MH_FILESET collection: root header + one LC_FILESET_ENTRY for
+    com.apple.kernel (the same '<QQI' va/fileoff/name_at walk kc-space.py and the
+    k27 tree's scripts/fileset_kc.py use; the name follows the 28-byte command at
+    name_at=28 inside the command's extent), whose entry header carries
+    `kernel_cpusubtype`, plus the bundle bytes gate 4 scans."""
+    entry_off = 128
+    name = b"com.apple.kernel\x00"
+    cmdsize = 28 + len(name)
+    root = struct.pack("<6I", 0xfeedfacf, 0x100000c, root_cpusubtype, 12, 1, cmdsize)
+    root += struct.pack("<II", 0, 0)                       # flags, reserved
+    cmd = struct.pack("<II", 0x80000035, cmdsize)
+    cmd += struct.pack("<QQI", 0x80000000, entry_off, 28)  # va, fileoff, name_at
+    cmd += name
+    entry = struct.pack("<6I", 0xfeedfacf, 0x100000c, kernel_cpusubtype, 5, 0, 0)
+    entry += struct.pack("<II", 0, 0)                      # flags, reserved
+    if bundles is None:
+        bundles = ["ARMPlatformStandIn", "PianoA830", "NativeUfs", "NativeRamBlock",
+                   "PianoDpu", "PianoPower", "PianoWifi", "PianoSensors",
+                   *[f"Extra{i}" for i in range(21)]]
+    payload = b"\x00".join(f"com.unixnu.driver.{n}".encode() for n in bundles)
+    pad = b"\x00" * (entry_off - len(root) - len(cmd))
+    return root + cmd + pad + entry + b"\x00" + payload
+
+
 class TestGate1(unittest.TestCase):
     def test_pass(self):
         ok, detail = gates.gate1_applekeystore(make_kc())
@@ -440,6 +465,72 @@ class TestCli(unittest.TestCase):
             report = json.loads(proc.stdout[proc.stdout.index("{"):])
             self.assertTrue(report["pass"])
             self.assertEqual(len(report["results"]), 5)
+
+
+class TestGate4Cpusubtype(unittest.TestCase):
+    """Gate 4 hard-fails when a real MH_FILESET's com.apple.kernel entry carries
+    a cpusubtype off the fileset root's; synthetic non-fileset fixtures skip it."""
+
+    def test_drift_fails_with_hex(self):
+        kc = make_fileset_kc(kernel_cpusubtype=0x1, root_cpusubtype=0x2)
+        ok, detail = gates.gate4_kext_integrity(kc)
+        self.assertFalse(ok)
+        self.assertIn("cpusubtype mismatch", detail)
+        self.assertIn("0x2", detail)
+        self.assertIn("0x1", detail)
+
+    def test_aligned_passes(self):
+        kc = make_fileset_kc(kernel_cpusubtype=0x2, root_cpusubtype=0x2)
+        ok, detail = gates.gate4_kext_integrity(kc)
+        self.assertTrue(ok, detail)
+        self.assertIn("cpusubtype aligned", detail)
+
+    def test_non_fileset_skipped(self):
+        ok, detail = gates.gate4_kext_integrity(make_kc())
+        self.assertTrue(ok, detail)
+        self.assertNotIn("cpusubtype", detail)
+
+
+class TestAlignKcCpusubtype(unittest.TestCase):
+    """tooling/kc/align-kc-cpusubtype.py: aligns a drifted entry in place, leaves
+    a consistent KC untouched, fail-closes on non-filesets and missing entries."""
+
+    def setUp(self):
+        self.align = load_module(
+            "align_kc_cpusubtype", REPO / "tooling" / "kc" / "align-kc-cpusubtype.py")
+
+    def _write(self, kc):
+        fd, path = tempfile.mkstemp(suffix=".bin")
+        with os.fdopen(fd, "wb") as f:
+            f.write(kc)
+        self.addCleanup(os.unlink, path)
+        return path
+
+    def test_misaligned_entry_is_fixed_in_place(self):
+        path = self._write(make_fileset_kc(kernel_cpusubtype=0x1, root_cpusubtype=0x2))
+        self.assertEqual(self.align.main(path), 0)
+        data = Path(path).read_bytes()
+        fileoff, root_cs = self.align.find_kernel_entry(data)
+        self.assertEqual(root_cs, 0x2)
+        entry_cs, = struct.unpack_from("<I", data, fileoff + 8)
+        self.assertEqual(entry_cs, 0x2)
+
+    def test_consistent_is_untouched(self):
+        kc = make_fileset_kc(kernel_cpusubtype=0x2, root_cpusubtype=0x2)
+        path = self._write(kc)
+        self.assertEqual(self.align.main(path), 0)
+        self.assertEqual(Path(path).read_bytes(), kc)
+
+    def test_non_fileset_fails_closed(self):
+        path = self._write(make_kc())
+        self.assertEqual(self.align.main(path), 2)
+
+    def test_missing_kernel_entry_fails_closed(self):
+        kc = bytearray(make_fileset_kc(kernel_cpusubtype=0x2, root_cpusubtype=0x2))
+        i = bytes(kc).index(b"com.apple.kernel")
+        kc[i:i + 16] = b"com.apple.other\x00"
+        path = self._write(bytes(kc))
+        self.assertEqual(self.align.main(path), 2)
 
 
 if __name__ == "__main__":

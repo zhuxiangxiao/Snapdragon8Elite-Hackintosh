@@ -11,11 +11,11 @@ enum : uint32_t {
   kUcdOffset = 4096,
   kRspOffset = 512,
   kPrdtOffset = 1024,
-  kDataOffset = 8192,
+  kDataOffset = 12288,
   kDataMax = 131072,
   kSlots = 32,
   kRegionSlots = 16,
-  kUcdStride = 2048,
+  kUcdStride = 8192,
   kExtraUcdOffset = kDataOffset + kDataMax,
   kExtraDataOffset = (kExtraUcdOffset + (kRegionSlots - 1) * kUcdStride + 4095) & ~4095U,
   kDmaBytes = kExtraDataOffset + (kRegionSlots - 1) * kDataMax,
@@ -30,5 +30,7 @@ static constexpr uint32_t ufsSlotDataOffset (unsigned slot) { return slot ? kExt
 // The request list entry of slot s with the list in region A.
 static constexpr uint32_t ufsSlotEntry (unsigned slot) { return 2 * slot; }
 static constexpr uint32_t ufsSlotUtrdOffset (unsigned slot) { return 32 * ufsSlotEntry (slot); }
-static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kPrdtOffset + 16 <= kExtraDataOffset, "slot descriptors overlap data");
+static_assert (kUcdOffset + kUcdStride <= kDataOffset, "slot 0 descriptor overlaps data");
+static_assert (ufsSlotUcdOffset (kRegionSlots - 1) + kUcdStride <= kExtraDataOffset, "slot descriptors overlap data");
 static_assert (ufsSlotUtrdOffset (kRegionSlots - 1) + 32 <= kUcdOffset, "request list overlaps slot 0's descriptor");
+static_assert ((kUcdStride - kPrdtOffset) / 16 >= 256, "UCD stride must hold at least 256 PRDT entries");

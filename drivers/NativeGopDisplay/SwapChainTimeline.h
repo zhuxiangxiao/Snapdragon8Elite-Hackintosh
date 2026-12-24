@@ -64,33 +64,6 @@ struct SwapChainTimeline {
     bool hasSubmitted = false;
     bool hasCompleted = false;
 
-    // A cursor swap can complete while an older frame is still in the fence queue.
-    // The family's last-completed ID is a high water mark, not a contiguous prefix.
-    // Keep exact IDs under fSwapWaitLock. Never evict an older outstanding frame.
-    static constexpr unsigned kMaxPending = 64;
-    uint32_t pendingIDs[kMaxPending]{};
-    unsigned pendingCount = 0;
-    bool pendingOverflow = false;
-
-    constexpr bool isPending(uint32_t id) const
-    {
-        for (unsigned i = 0; i < pendingCount; ++i)
-            if (pendingIDs[i] == id)
-                return true;
-        return false;
-    }
-
-    constexpr void forgetPending(uint32_t id)
-    {
-        for (unsigned i = 0; i < pendingCount; ++i) {
-            if (pendingIDs[i] == id) {
-                --pendingCount;
-                pendingIDs[i] = pendingIDs[pendingCount];
-                return;
-            }
-        }
-    }
-
     constexpr void reset()
     {
         *this = SwapChainTimeline{};
@@ -125,12 +98,6 @@ struct SwapChainTimeline {
             if (id == swapID)
                 id = 0;
         }
-        if (deferRelbuf && !isPending(swapID)) {
-            if (pendingCount < kMaxPending)
-                pendingIDs[pendingCount++] = swapID;
-            else
-                pendingOverflow = true;  // conservative until all family queues drain
-        }
         if (!hasSubmitted || seqAfter(swapID, submittedSwapID)) {
             submittedSwapID = swapID;
             hasSubmitted = true;
@@ -139,7 +106,6 @@ struct SwapChainTimeline {
 
     constexpr void rollbackSubmit(uint32_t failedSwapID, uint32_t prevSubmitted, bool prevHadSubmitted)
     {
-        forgetPending(failedSwapID);
         if (failedSwapID && hasSubmitted && submittedSwapID == failedSwapID) {
             submittedSwapID = prevSubmitted;
             hasSubmitted = prevHadSubmitted;
@@ -166,8 +132,6 @@ struct SwapChainTimeline {
 
     constexpr void reconcileIdleQueue()
     {
-        pendingCount = 0;
-        pendingOverflow = false;
         if (hasSubmitted && (!hasCompleted || seqAfter(submittedSwapID, completedSwapID))) {
             completedSwapID = submittedSwapID;
             hasCompleted = true;
@@ -180,7 +144,6 @@ struct SwapChainTimeline {
     // which do not invoke swap_complete_gated or advance kLastCompletedSwap.
     constexpr void onAbortSwap(uint32_t abortedID, bool queueStillActive)
     {
-        forgetPending(abortedID);
         if (!queueStillActive) {
             if (hasSubmitted)
                 reconcileIdleQueue();
@@ -210,7 +173,6 @@ struct SwapChainTimeline {
 
     constexpr void noteComplete(uint32_t swapID, uint64_t latchTimestampNs = 0)
     {
-        forgetPending(swapID);
         if (latchTimestampNs > lastVblankTimestampNs)
             lastVblankTimestampNs = latchTimestampNs;
         syncCompleted(swapID);
@@ -251,15 +213,6 @@ struct SwapChainTimeline {
         const uint32_t mode = options & kSwapWaitModeMask;
 
         if (targetSwapID != 0) {
-            // A higher completed ID (including a VBlank snapshot) cannot retire this
-            // exact request. Check both release and completion polls before the watermark.
-            if (deferRelbuf && queueActive && (isPending(targetSwapID) || pendingOverflow) &&
-                !isAborted(targetSwapID)) {
-                out.verdict = nonBlocking ? WaitVerdict::NonBlockingBusy : WaitVerdict::BlockForRetirement;
-                if (!nonBlocking)
-                    out.waitBudgetNs = computeWaitBudgetNs(timeoutMs);
-                return out;
-            }
             // Zero-copy flip keeps the currently latched surface on DPU scanout for the full frame: defer buffer-release
             // retirement (mode 0) until replaced by the next flip, forcing WindowServer into triple buffering while
             // letting completion queries (mode 1/2) and retired swaps proceed immediately.

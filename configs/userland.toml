@@ -553,6 +553,7 @@ mode = "0644"
 [[unit]]
 name = "piano-status"
 about = "Menu bar telemetry and power panel for Piano (SM8750): GPU/DPU/battery/thermal readouts, LPM switch; build via tooling/native/piano-status/build-piano-status.sh (Debian cross toolchain)"
+status = "planned"
 default_on = true
 
 [[unit.file]]

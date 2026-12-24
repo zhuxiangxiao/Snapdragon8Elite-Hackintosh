@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// CMIO publisher for the two Piano sensors and a separate moving-pattern control.
+// CMIO publisher for the two Piano sensors (32BGRA / 420v / 420f at 15..30 fps) and optional test camera.
 #import <CoreMediaIO/CoreMediaIO.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -9,7 +9,10 @@
 #import <IOKit/IOKitLib.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include "../../../drivers/PianoCamera/PianoCameraABI.h"
 #include "../../../drivers/PianoCamera/CameraIsp.h"
 #import "Devices.h"
@@ -24,7 +27,7 @@ static os_log_t gLog;
 @end
 
 @implementation PianoStreamSource {
-  CVPixelBufferPoolRef _outputPools[2], _sourcePool, _compatPool;
+  CVPixelBufferPoolRef _outputPools[kPianoOutputFormatCount], _sourcePool;
   NSArray<CMIOExtensionStreamFormat *> *_formats;
   dispatch_source_t _timer;
   dispatch_semaphore_t _timerCancelled;
@@ -34,31 +37,55 @@ static os_log_t gLog;
   uint32_t _sensor;
   atomic_bool _running;
   atomic_uint_fast64_t _captureDropped;
-  // Output queue owns all published state and the immutable latest source reference.
+  // Output queue owns all published state, scratch conversion buffer, and latest immutable source reference.
   NSUInteger _activeFormat;
   CMTime _duration, _maxDuration;
   CVPixelBufferRef _latest;
+  uint8_t *_scratchBgra;
+  size_t _scratchBytes;
   uint64_t _latestSequence, _latestDrops, _latestSourceNs;
   uint64_t _frame, _dropped, _repeated, _sourceFrames, _staleTicks, _discontinuities;
   uint64_t _lastPublishedSequence, _lastPresentationTicks, _lastPresentationNs, _lastDropCount, _firstDropCount;
   BOOL _configurationChanged, _stalled;
-  // Capture queue owns the RAW lease, ISP buffers and these capture counters.
+  // Capture queue owns the RAW lease, ISP buffers/state and capture counters.
   io_connect_t _connection;
   mach_vm_address_t _raw;
   mach_vm_size_t _rawSize;
   float *_work;
-  uint8_t *_rgb;
+  size_t _workCount;
+  PianoIspState _ispState;
   uint64_t _lastReadSequence, _ispTotal, _ispMax, _converted;
 }
 
-static CVReturn makePool(uint32_t width, uint32_t height, CVPixelBufferPoolRef *pool)
+static CVReturn makePoolWithType(uint32_t width, uint32_t height, OSType pixelFormat, BOOL ioSurface, CVPixelBufferPoolRef *pool)
 {
-  NSDictionary *attrs = @{
-    (id)kCVPixelBufferWidthKey : @(width), (id)kCVPixelBufferHeightKey : @(height),
-    (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA),
-    (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
-  };
+  NSMutableDictionary *attrs = [@{
+    (id)kCVPixelBufferWidthKey : @(width),
+    (id)kCVPixelBufferHeightKey : @(height),
+    (id)kCVPixelBufferPixelFormatTypeKey : @(pixelFormat),
+  } mutableCopy];
+  if (ioSurface) {
+    attrs[(id)kCVPixelBufferIOSurfacePropertiesKey] = @{};
+    if (pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+        pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+      attrs[(id)kCVPixelBufferMetalCompatibilityKey] = @YES;
+    }
+  }
   return CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, (__bridge CFDictionaryRef)attrs, pool);
+}
+
+__attribute__((unused)) static CVReturn makePool(uint32_t width, uint32_t height, CVPixelBufferPoolRef *pool)
+{
+  return makePoolWithType(width, height, kCVPixelFormatType_32BGRA, YES, pool);
+}
+
+static OSType cvPixelFormatForFourcc(uint32_t fourcc)
+{
+  switch (fourcc) {
+  case kPianoFourcc420v: return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+  case kPianoFourcc420f: return kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+  default: return kCVPixelFormatType_32BGRA;
+  }
 }
 
 static NSDictionary *timeDictionary(CMTime time)
@@ -71,11 +98,24 @@ static BOOL validDuration(NSUInteger index, CMTime time)
   return CMTIME_IS_NUMERIC(time) && time.epoch == 0 && pianoOutputDurationValid((unsigned)index, time.value, time.timescale);
 }
 
+static BOOL positiveTime(CMTime time)
+{
+  return CMTIME_IS_NUMERIC(time) && time.epoch == 0 && pianoOutputDurationPositive(time.value, time.timescale);
+}
+
+static CMTime clampDuration(CMTime time)
+{
+  int64_t value = time.value;
+  int32_t timescale = time.timescale;
+  pianoOutputClampDuration(&value, &timescale);
+  return (value == time.value && timescale == time.timescale) ? time : CMTimeMake(value, timescale);
+}
+
 - (instancetype)initWithWidth:(int32_t)width height:(int32_t)height sensor:(uint32_t)sensor
 {
   if (!(self = [super init])) return nil;
   if (width <= 0 || height <= 0 || width > 1280 || height > 768 ||
-      (sensor == kPianoCameraFront && (width != 816 || height != 459)) ||
+      (sensor == kPianoCameraFront && (width != 816 || (height != 458 && height != 459))) ||
       (sensor == kPianoCameraRear && (width != 1020 || height != 768)) ||
       (sensor && sensor != kPianoCameraFront && sensor != kPianoCameraRear)) return nil;
   _nativeWidth = width;
@@ -87,6 +127,10 @@ static BOOL validDuration(NSUInteger index, CMTime time)
   _lifecycleLock = [NSObject new];
   _outputQueue = dispatch_queue_create("com.unixnu.PianoCamera.output", DISPATCH_QUEUE_SERIAL);
   _captureQueue = dispatch_queue_create("com.unixnu.PianoCamera.capture", DISPATCH_QUEUE_SERIAL);
+  _scratchBytes = (size_t)kPianoHdWidth * kPianoHdHeight * 4u;
+  _scratchBgra = malloc(_scratchBytes);
+  if (!_scratchBgra) return nil;
+
   NSDictionary *color = @{
       (__bridge NSString *)kCMFormatDescriptionExtension_ColorPrimaries:
           (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
@@ -94,21 +138,22 @@ static BOOL validDuration(NSUInteger index, CMTime time)
           (__bridge NSString *)kCMFormatDescriptionTransferFunction_sRGB,
   };
   NSMutableArray *formats = [NSMutableArray array];
-  for (unsigned index = 0; index < 2; ++index) {
-    PianoOutputFormat f = pianoOutputFormat(width, height, index);
+  for (unsigned index = 0; index < kPianoOutputFormatCount; ++index) {
+    PianoOutputFormat f = pianoOutputFormat((uint32_t)width, (uint32_t)height, index);
+    OSType subtype = cvPixelFormatForFourcc(f.fourcc);
     CMFormatDescriptionRef description = NULL;
     NSMutableDictionary *extensions = [color mutableCopy];
-    if (index) extensions[(__bridge NSString *)kCMFormatDescriptionExtension_YCbCrMatrix] =
-        (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2;
-    const OSType subtype = index ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA;
-    OSStatus result = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, subtype, f.width, f.height,
+    if (subtype != kCVPixelFormatType_32BGRA)
+      extensions[(__bridge NSString *)kCMFormatDescriptionExtension_YCbCrMatrix] =
+          (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2;
+    OSStatus result = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, subtype, (int32_t)f.width, (int32_t)f.height,
                                                     (__bridge CFDictionaryRef)extensions, &description);
     if (!result) {
       [formats addObject:[CMIOExtensionStreamFormat streamFormatWithFormatDescription:description
                            maxFrameDuration:CMTimeMake(1, f.minFps) minFrameDuration:CMTimeMake(1, f.maxFps)
                            validFrameDurations:nil]];
       CFRelease(description);
-      result = makePool(f.width, f.height, &_outputPools[index]);
+      result = makePoolWithType(f.width, f.height, subtype, YES, &_outputPools[index]);
     }
     if (result) {
       os_log_error(gLog, "camera init failed sensor=%u format=%u result=%d", _sensor, index, (int)result);
@@ -116,13 +161,11 @@ static BOOL validDuration(NSUInteger index, CMTime time)
     }
   }
   _formats = [formats copy];
-  NSDictionary *compatAttrs = @{
-    (id)kCVPixelBufferWidthKey: @(kPianoCompatWidth), (id)kCVPixelBufferHeightKey: @(kPianoCompatHeight),
-    (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-    (id)kCVPixelBufferIOSurfacePropertiesKey: @{}, (id)kCVPixelBufferMetalCompatibilityKey: @YES,
-  };
-  if (CVPixelBufferPoolCreate(NULL, NULL, (__bridge CFDictionaryRef)compatAttrs, &_compatPool)) return nil;
-  if (sensor && makePool(width, height, &_sourcePool)) return nil;
+  // _sourcePool stays strictly in CPU process memory (never crosses XPC / IOSurface), preventing odd-height IOSurface failures.
+  if (sensor && makePoolWithType((uint32_t)width, (uint32_t)height, kCVPixelFormatType_32BGRA, NO, &_sourcePool)) {
+    os_log_error(gLog, "camera source pool create failed sensor=%u %dx%d", _sensor, width, height);
+    return nil;
+  }
   return self;
 }
 
@@ -130,8 +173,9 @@ static BOOL validDuration(NSUInteger index, CMTime time)
 {
   if (_latest) CVPixelBufferRelease(_latest);
   if (_sourcePool) CVPixelBufferPoolRelease(_sourcePool);
-  if (_compatPool) CVPixelBufferPoolRelease(_compatPool);
-  for (unsigned i = 0; i < 2; ++i) if (_outputPools[i]) CVPixelBufferPoolRelease(_outputPools[i]);
+  for (unsigned i = 0; i < kPianoOutputFormatCount; ++i)
+    if (_outputPools[i]) CVPixelBufferPoolRelease(_outputPools[i]);
+  free(_scratchBgra);
 }
 
 - (NSArray<CMIOExtensionStreamFormat *> *)formats { return _formats; }
@@ -172,17 +216,31 @@ static BOOL validDuration(NSUInteger index, CMTime time)
   __block NSDictionary *changed;
   dispatch_sync(_outputQueue, ^{
     NSUInteger next = self->_activeFormat;
-    if ([index isEqualToNumber:@0]) next = 0;
-    else if ([index isEqualToNumber:@1]) next = 1;
-    else if (index) return;
+    if (index) {
+      if (![index isKindOfClass:NSNumber.class]) return;
+      if (CFNumberIsFloatType((__bridge CFNumberRef)index)) {
+        double dv = index.doubleValue;
+        if (!isfinite(dv) || dv < 0 || dv >= (double)kPianoOutputFormatCount || floor(dv) != dv) return;
+        next = (NSUInteger)dv;
+      } else {
+        long long iv = index.longLongValue;
+        uint64_t uv = index.unsignedLongLongValue;
+        if (iv < 0 || uv >= (uint64_t)kPianoOutputFormatCount) return;
+        next = (NSUInteger)uv;
+      }
+    }
     CMTime duration = requested ? CMTimeMakeFromDictionary((__bridge CFDictionaryRef)requested) : self->_duration;
     CMTime maximum = requestedMax ? CMTimeMakeFromDictionary((__bridge CFDictionaryRef)requestedMax) : self->_maxDuration;
-    // A format-only transition chooses a valid duration before notifying the client.
+    if (requested && !positiveTime(duration)) return;
+    if (requestedMax && !positiveTime(maximum)) return;
     if (!requested && !validDuration(next, duration)) duration = CMTimeMake(1, kPianoNativeFps);
     if (!requestedMax && !validDuration(next, maximum)) maximum = CMTimeMake(1, kPianoNativeFps);
+    if (requested && requestedMax &&
+        pianoOutputCompareDurations(duration.value, duration.timescale, maximum.value, maximum.timescale) > 0) return;
+    if (requested) duration = clampDuration(duration);
+    if (requestedMax) maximum = clampDuration(maximum);
     if (!validDuration(next, duration) || !validDuration(next, maximum)) return;
     if (CMTimeCompare(duration, maximum) > 0) {
-      // AVCapture clients may set min/max separately, in either order.
       if (requested && !requestedMax) maximum = duration;
       else if (requestedMax && !requested) duration = maximum;
       else return;
@@ -211,27 +269,23 @@ static BOOL validDuration(NSUInteger index, CMTime time)
     os_log_error(gLog, "camera format rejected sensor=%u index=%{public}@ duration=%{public}@ max=%{public}@",
                  _sensor, index, requested, requestedMax);
     if (outError) *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL
-                     userInfo:@{NSLocalizedDescriptionKey: @"Expected native BGRA at 15 fps or 640x480 420v at 15..30 fps."}];
+                     userInfo:@{NSLocalizedDescriptionKey: @"Unsupported format index or invalid frame duration (supported positive durations clamped to 15..30 fps, BGRA/420v/420f)."}];
   }
   return accepted;
 }
 
 - (BOOL)authorizedToStartStreamForClient:(CMIOExtensionClient *)client { return YES; }
 
-// Eight moving bars, a sweeping line and 24 clipped counter squares.
-- (BOOL)fill:(CVPixelBufferRef)pb
+- (BOOL)fillBase:(uint8_t *)base stride:(size_t)stride width:(int32_t)width height:(int32_t)height
 {
-  uint8_t *base = CVPixelBufferGetBaseAddress(pb);
-  const size_t stride = CVPixelBufferGetBytesPerRow(pb);
-  const int32_t width = (int32_t)CVPixelBufferGetWidth(pb), height = (int32_t)CVPixelBufferGetHeight(pb);
-  if (!base || width <= 0 || height <= 0 || !pianoOutputRowsValid(stride, (uint64_t)width * 4, height)) return NO;
+  if (!base || width <= 0 || height <= 0 || !pianoOutputRowsValid(stride, (uint64_t)width * 4u, (uint32_t)height)) return NO;
   static const uint8_t bars[8][3] = {{255, 255, 255}, {0, 255, 255}, {255, 255, 0}, {0, 255, 0},
                                      {255, 0, 255}, {0, 0, 255},   {255, 0, 0},   {16, 16, 16}};
-  const uint32_t shift = (uint32_t)(_frame * 8 % width), sweep = (uint32_t)(_frame * 6 % height);
+  const uint32_t shift = (uint32_t)(_frame * 8 % (uint32_t)width), sweep = (uint32_t)(_frame * 6 % (uint32_t)height);
   for (int32_t y = 0; y < height; ++y) {
     uint8_t *row = base + (size_t)y * stride;
     for (int32_t x = 0; x < width; ++x) {
-      const uint8_t *c = bars[((x + shift) % width) * 8 / width];
+      const uint8_t *c = bars[((x + shift) % (uint32_t)width) * 8 / (uint32_t)width];
       uint8_t *px = row + (size_t)x * 4;
       const int line = (uint32_t)y >= sweep && (uint32_t)y < sweep + 4;
       px[0] = line ? 255 : c[0]; px[1] = line ? 255 : c[1]; px[2] = line ? 255 : c[2]; px[3] = 255;
@@ -247,6 +301,14 @@ static BOOL validDuration(NSUInteger index, CMTime time)
       }
   }
   return YES;
+}
+
+- (BOOL)fill:(CVPixelBufferRef)pb
+{
+  return [self fillBase:CVPixelBufferGetBaseAddress(pb)
+                 stride:CVPixelBufferGetBytesPerRow(pb)
+                  width:(int32_t)CVPixelBufferGetWidth(pb)
+                 height:(int32_t)CVPixelBufferGetHeight(pb)];
 }
 
 static IOReturn liveCall(io_connect_t connection, uint32_t op, const void *in, size_t inSize, void *out, size_t size)
@@ -291,8 +353,6 @@ static BOOL ioResult(IOReturn status, NSError **outError)
   }
   if (error) { ++_dropped; return; }
   const uint64_t interval = (uint64_t)llround(CMTimeGetSeconds(_duration) * NSEC_PER_SEC);
-  // Kernel source drops no longer flag a discontinuity (the latest frame is repeated instead): only a format/duration change or a
-  // stall does (pianoOutputDiscontinuity), so a movie recording keeps one continuous timeline.
   const BOOL gap = pianoOutputDiscontinuity(_configurationChanged, _lastPresentationNs, (uint64_t)ns.value, interval);
   if (!_frame) _firstDropCount = drops;
   if (gap) {
@@ -348,45 +408,63 @@ static CVPixelBufferRef borrowPixel(CVPixelBufferPoolRef pool, unsigned threshol
     }
     return;
   }
-  // Bounded BGRA working/native pools and the 420v delivery pool, each up to kPianoDeliveryBuffers held by the client at once
-  // (an H.264 compressor holds about 15 before its first output; for index 1 the BGRA buffer is only this tick's working copy).
-  CVPixelBufferRef pb = borrowPixel(_outputPools[_activeFormat], kPianoDeliveryBuffers);
-  if (!pb) { ++_dropped; return; }
-  if (!CVPixelBufferLockBaseAddress(pb, 0)) {
-    BOOL initialized = YES;
-    if (!_sensor) initialized = [self fill:pb];
-    else if (CVPixelBufferLockBaseAddress(_latest, kCVPixelBufferLock_ReadOnly)) initialized = NO;
-    else {
-      initialized = pianoOutputScaleBGRA(CVPixelBufferGetBaseAddress(_latest), _nativeWidth, _nativeHeight,
-                           CVPixelBufferGetBytesPerRow(_latest), CVPixelBufferGetBaseAddress(pb),
-                           (uint32_t)CVPixelBufferGetWidth(pb), (uint32_t)CVPixelBufferGetHeight(pb),
-                           CVPixelBufferGetBytesPerRow(pb));
-      CVPixelBufferUnlockBaseAddress(_latest, kCVPixelBufferLock_ReadOnly);
+  const PianoOutputFormat fmt = pianoOutputFormat((uint32_t)_nativeWidth, (uint32_t)_nativeHeight, (unsigned)_activeFormat);
+  CVPixelBufferRef delivered = borrowPixel(_outputPools[_activeFormat], kPianoDeliveryBuffers);
+  if (!delivered) { ++_dropped; return; }
+
+  BOOL initialized = NO;
+  if (fmt.fourcc == kPianoFourccBGRA) {
+    if (!CVPixelBufferLockBaseAddress(delivered, 0)) {
+      if (!_sensor) {
+        initialized = [self fill:delivered];
+      } else if (!CVPixelBufferLockBaseAddress(_latest, kCVPixelBufferLock_ReadOnly)) {
+        initialized = pianoOutputScaleBGRA(CVPixelBufferGetBaseAddress(_latest), (uint32_t)_nativeWidth, (uint32_t)_nativeHeight,
+                                           CVPixelBufferGetBytesPerRow(_latest), CVPixelBufferGetBaseAddress(delivered),
+                                           fmt.width, fmt.height, CVPixelBufferGetBytesPerRow(delivered));
+        CVPixelBufferUnlockBaseAddress(_latest, kCVPixelBufferLock_ReadOnly);
+      }
+      CVPixelBufferUnlockBaseAddress(delivered, 0);
     }
-    CVPixelBufferRef delivered = pb;
-    if (initialized && _activeFormat == 1) {
-      delivered = borrowPixel(_compatPool, kPianoDeliveryBuffers);
-      initialized = delivered && !CVPixelBufferLockBaseAddress(delivered, 0);
-      if (initialized) {
-        initialized = pianoOutputBGRAto420v(CVPixelBufferGetBaseAddress(pb), kPianoCompatWidth, kPianoCompatHeight,
-            CVPixelBufferGetBytesPerRow(pb), CVPixelBufferGetBaseAddressOfPlane(delivered, 0),
-            CVPixelBufferGetBytesPerRowOfPlane(delivered, 0), CVPixelBufferGetBaseAddressOfPlane(delivered, 1),
-            CVPixelBufferGetBytesPerRowOfPlane(delivered, 1));
+  } else {
+    const size_t ss = (size_t)fmt.width * 4u;
+    if (_scratchBgra && (size_t)fmt.height * ss <= _scratchBytes) {
+      BOOL scaled = NO;
+      if (!_sensor) {
+        scaled = [self fillBase:_scratchBgra stride:ss width:(int32_t)fmt.width height:(int32_t)fmt.height];
+      } else if (!CVPixelBufferLockBaseAddress(_latest, kCVPixelBufferLock_ReadOnly)) {
+        scaled = pianoOutputScaleBGRA(CVPixelBufferGetBaseAddress(_latest), (uint32_t)_nativeWidth, (uint32_t)_nativeHeight,
+                                      CVPixelBufferGetBytesPerRow(_latest), _scratchBgra, fmt.width, fmt.height, ss);
+        CVPixelBufferUnlockBaseAddress(_latest, kCVPixelBufferLock_ReadOnly);
+      }
+      if (scaled && !CVPixelBufferLockBaseAddress(delivered, 0)) {
+        if (fmt.fourcc == kPianoFourcc420f)
+          initialized = pianoOutputBGRAto420f(_scratchBgra, fmt.width, fmt.height, ss,
+                                              CVPixelBufferGetBaseAddressOfPlane(delivered, 0),
+                                              CVPixelBufferGetBytesPerRowOfPlane(delivered, 0),
+                                              CVPixelBufferGetBaseAddressOfPlane(delivered, 1),
+                                              CVPixelBufferGetBytesPerRowOfPlane(delivered, 1));
+        else
+          initialized = pianoOutputBGRAto420v(_scratchBgra, fmt.width, fmt.height, ss,
+                                              CVPixelBufferGetBaseAddressOfPlane(delivered, 0),
+                                              CVPixelBufferGetBytesPerRowOfPlane(delivered, 0),
+                                              CVPixelBufferGetBaseAddressOfPlane(delivered, 1),
+                                              CVPixelBufferGetBytesPerRowOfPlane(delivered, 1));
         CVPixelBufferUnlockBaseAddress(delivered, 0);
       }
     }
-    CVPixelBufferUnlockBaseAddress(pb, 0);
-    if (initialized && atomic_load(&_running)) {
-      if (_activeFormat == 1 && !_frame)
-        os_log(gLog, "camera cpu420v-v1 sensor=%u Y=%zu UV=%zu complete-before-send", _sensor,
-               CVPixelBufferGetBytesPerRowOfPlane(delivered, 0), CVPixelBufferGetBytesPerRowOfPlane(delivered, 1));
-      [self publish:delivered ticks:mach_absolute_time() sequence:_sensor ? _latestSequence : _frame + 1
-              drops:_latestDrops + atomic_load(&_captureDropped)];
-    }
-    else ++_dropped;
-    if (delivered && delivered != pb) CVPixelBufferRelease(delivered);
-  } else ++_dropped;
-  CVPixelBufferRelease(pb);
+  }
+
+  if (initialized && atomic_load(&_running)) {
+    if (fmt.fourcc != kPianoFourccBGRA && !_frame)
+      os_log(gLog, "camera cpu-nv12 sensor=%u fmt=%#x %ux%u Y=%zu UV=%zu complete-before-send",
+             _sensor, fmt.fourcc, fmt.width, fmt.height,
+             CVPixelBufferGetBytesPerRowOfPlane(delivered, 0), CVPixelBufferGetBytesPerRowOfPlane(delivered, 1));
+    [self publish:delivered ticks:mach_absolute_time() sequence:_sensor ? _latestSequence : _frame + 1
+            drops:_latestDrops + atomic_load(&_captureDropped)];
+  } else {
+    ++_dropped;
+  }
+  CVPixelBufferRelease(delivered);
 }
 
 static BOOL validLiveFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, uint64_t mapSize, uint64_t lastSequence)
@@ -405,33 +483,42 @@ static BOOL validLiveFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, u
 {
   if (!_raw || !validLiveFrame(frame, _sensor, _rawSize, _lastReadSequence) || !pb ||
       CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA ||
-      CVPixelBufferGetWidth(pb) != (size_t)_nativeWidth || CVPixelBufferGetHeight(pb) != (size_t)_nativeHeight) return NO;
-  const BOOL rear = _sensor == kPianoCameraRear;
-  const size_t samples = (size_t)_nativeWidth * _nativeHeight * 3;
-  uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-  PianoIspStats stats;
-  const uint8_t *raw = (const uint8_t *)(uintptr_t)_raw + (uint64_t)frame->slot * kPianoCameraSlotBytes;
-  if (pianoIsp(raw, frame->bytes, frame->width, frame->height, frame->stride, frame->bayer, frame->black, 2,
-               _work, samples, _rgb, samples, &stats) ||
-      stats.width != (uint32_t)_nativeWidth || stats.height != (uint32_t)_nativeHeight) return NO;
+      CVPixelBufferGetWidth(pb) != (size_t)_nativeWidth || CVPixelBufferGetHeight(pb) != (size_t)_nativeHeight) {
+    if (atomic_load(&_captureDropped) < 5)
+      os_log_error(gLog, "camera convert reject sensor=%u raw=%llu pb=%d w=%u h=%u stride=%u bayer=%u bytes=%u seq=%llu",
+                   _sensor, (uint64_t)_raw, pb != NULL, frame ? frame->width : 0, frame ? frame->height : 0,
+                   frame ? frame->stride : 0, frame ? frame->bayer : 0, frame ? frame->bytes : 0,
+                   frame ? frame->sequence : 0);
+    return NO;
+  }
   if (CVPixelBufferLockBaseAddress(pb, 0)) return NO;
   uint8_t *base = CVPixelBufferGetBaseAddress(pb);
   const size_t rowBytes = CVPixelBufferGetBytesPerRow(pb);
-  if (!base || !pianoOutputRowsValid(rowBytes, (uint64_t)_nativeWidth * 4, _nativeHeight)) {
+  if (!base || !pianoOutputRowsValid(rowBytes, (uint64_t)_nativeWidth * 4u, (uint32_t)_nativeHeight)) {
     CVPixelBufferUnlockBaseAddress(pb, 0);
     return NO;
   }
-  for (int32_t y = 0; y < _nativeHeight; ++y) {
-    uint8_t *row = base + y * rowBytes;
-    for (int32_t x = 0; x < _nativeWidth; ++x) {
-      // The rear sensor is mounted upside down. Leave selfie mirroring to clients.
-      size_t source = rear ? (size_t)(_nativeHeight - 1 - y) * _nativeWidth + _nativeWidth - 1 - x :
-                             (size_t)y * _nativeWidth + x;
-      row[x * 4 + 0] = _rgb[source * 3 + 2]; row[x * 4 + 1] = _rgb[source * 3 + 1];
-      row[x * 4 + 2] = _rgb[source * 3 + 0]; row[x * 4 + 3] = 255;
-    }
-  }
+  const BOOL rear = _sensor == kPianoCameraRear;
+  uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  const uint8_t *raw = (const uint8_t *)(uintptr_t)_raw + (uint64_t)frame->slot * kPianoCameraSlotBytes;
+  PianoIspConfig cfg = {
+    .scale = 2u,
+    .black = frame->black,
+    .sensor = rear ? 1 : 2,
+    .rotate180 = rear ? 1 : 0,   // Rear S5KJN1 is mounted upside-down (180 deg); front OV32D40 is upright (0 deg).
+    .targetLuma = 0.195f,
+    .ccm = {0},
+  };
+  const int rc = pianoIspPreviewBGRA(raw, frame->bytes, frame->width, frame->height, frame->stride, frame->bayer,
+                                     &cfg, &_ispState, _work, _workCount,
+                                     base, rowBytes * (size_t)_nativeHeight, (uint32_t)rowBytes,
+                                     (uint32_t)_nativeWidth, (uint32_t)_nativeHeight);
   CVPixelBufferUnlockBaseAddress(pb, 0);
+  if (rc) {
+    if (atomic_load(&_captureDropped) < 5)
+      os_log_error(gLog, "camera isp failed sensor=%u rc=%d", _sensor, rc);
+    return NO;
+  }
   const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
   _ispTotal += elapsed;
   _ispMax = MAX(_ispMax, elapsed);
@@ -442,7 +529,6 @@ static BOOL validLiveFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, u
 // Called only with a fully converted, immutable source after its RAW lease has been returned.
 - (void)acceptSource:(CVPixelBufferRef)pb sequence:(uint64_t)sequence drops:(uint64_t)drops sourceNs:(uint64_t)sourceNs
 {
-  // Backpressure bounds this handoff to one frame instead of accumulating an async queue of sources.
   dispatch_sync(_outputQueue, ^{
     if (!atomic_load(&self->_running)) return;
     if (self->_latest) CVPixelBufferRelease(self->_latest);
@@ -474,17 +560,20 @@ static BOOL validLiveFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, u
       }
       deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + NSEC_PER_SEC;
       CVPixelBufferRef pb = borrowPixel(_sourcePool, 3);
+      if (!pb) {
+        CVPixelBufferCreate(kCFAllocatorDefault, _nativeWidth, _nativeHeight, kCVPixelFormatType_32BGRA, NULL, &pb);
+        if (!pb && atomic_load(&_captureDropped) < 5)
+          os_log_error(gLog, "camera source pixel alloc failed sensor=%u %dx%d", _sensor, _nativeWidth, _nativeHeight);
+      }
       const BOOL valid = pb && [self convert:&frame pixel:pb];
       PianoCameraLiveReleaseArgs release = {kPianoCameraLiveVersion, frame.slot, frame.sequence};
       result = liveCall(_connection, kPianoCameraLiveRelease, &release, sizeof release, NULL, 0);
       if (valid && !result && atomic_load(&_running)) {
         _lastReadSequence = frame.sequence;
-        // The source's age is counted from its arrival here, not from the sensor's start of frame: the rear's SOF-to-arrival
-        // latency (readout plus a 73 ms average, 143 ms worst CPU ISP pass) alone reaches the 250 ms limit, so an SOF age declared a
-        // stall before nearly every rear frame and each resume flagged a discontinuity (inst-v131w: 122 stalls, 77 discontinuities
-        // in 10 s, no movie written). A stall now means what it says: no new frame for 250 ms.
         [self acceptSource:pb sequence:frame.sequence drops:frame.drops sourceNs:clock_gettime_nsec_np(CLOCK_UPTIME_RAW)];
-      } else atomic_fetch_add(&_captureDropped, 1);
+      } else {
+        atomic_fetch_add(&_captureDropped, 1);
+      }
       if (pb) CVPixelBufferRelease(pb);
       if (result) {
         os_log_error(gLog, "camera RAW lease release failed sensor=%u result=%#x", _sensor, result);
@@ -499,11 +588,13 @@ static BOOL validLiveFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, u
 - (BOOL)openLiveAndReturnError:(NSError **)outError
 {
   if (_sensor) {
-    _work = malloc((size_t)_nativeWidth * _nativeHeight * 3 * sizeof(float));
-    _rgb = malloc((size_t)_nativeWidth * _nativeHeight * 3);
-    const char *step = !_work ? "isp-work" : !_rgb ? "isp-rgb" : "service-open";
-    IOReturn result = _work && _rgb ? kIOReturnNotFound : kIOReturnNoMemory;
-    if (_work && _rgb) {
+    const size_t maxW = MAX((size_t)_nativeWidth, 1020u), maxH = MAX((size_t)_nativeHeight + 1u, 768u);
+    _workCount = maxW * maxH * 3u;
+    _work = malloc(_workCount * sizeof(float));
+    memset(&_ispState, 0, sizeof _ispState);
+    const char *step = !_work ? "isp-work" : "service-open";
+    IOReturn result = _work ? kIOReturnNotFound : kIOReturnNoMemory;
+    if (_work) {
       io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoCamera"));
       if (service) {
         result = IOServiceOpen(service, mach_task_self(), 0, &_connection);
@@ -514,7 +605,11 @@ static BOOL validLiveFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, u
     if (!result) {
       step = "abi2-start";
       PianoCameraLiveStartArgs req = {kPianoCameraLiveVersion, _sensor};
-      result = liveCall(_connection, kPianoCameraLiveStart, &req, sizeof req, NULL, 0);
+      for (unsigned attempt = 0; attempt < 15; ++attempt) {
+        result = liveCall(_connection, kPianoCameraLiveStart, &req, sizeof req, NULL, 0);
+        if (result != kIOReturnBusy) break;
+        usleep(100000);
+      }
       os_log(gLog, "camera ABI2 start sensor=%u result=%#x", _sensor, result);
     }
     const BOOL started = !result;
@@ -586,15 +681,15 @@ static BOOL validLiveFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, u
   if (_raw) IOConnectUnmapMemory64(_connection, kPianoCameraMemoryRing, mach_task_self(), _raw);
   if (_connection) IOServiceClose(_connection);
   _raw = _rawSize = _connection = 0;
-  free(_rgb); free(_work);
-  _rgb = NULL; _work = NULL;
+  free(_work);
+  _work = NULL;
+  _workCount = 0;
 }
 
 - (BOOL)stopStreamAndReturnError:(NSError **)outError
 {
   @synchronized (_lifecycleLock) {
     if (!atomic_exchange(&_running, false)) return YES;
-    // Cancel on the output queue, then stop/wake the RAW waiter, drain both queues, and only then free mappings/ISP memory.
     __block dispatch_semaphore_t cancelled;
     dispatch_sync(_outputQueue, ^{
       if (self->_timer) {
@@ -660,14 +755,21 @@ static BOOL validLiveFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, u
 
 - (NSSet<CMIOExtensionProperty> *)availableProperties
 {
-  return [NSSet setWithObjects:CMIOExtensionPropertyDeviceTransportType, CMIOExtensionPropertyDeviceModel, nil];
+  return [NSSet setWithObjects:CMIOExtensionPropertyDeviceTransportType,
+                               CMIOExtensionPropertyDeviceModel,
+                               CMIOExtensionPropertyDeviceCanBeDefaultInputDevice,
+                               nil];
 }
 
 - (CMIOExtensionDeviceProperties *)devicePropertiesForProperties:(NSSet<CMIOExtensionProperty> *)properties error:(NSError **)outError
 {
   CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
-  if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType]) p.transportType = @((uint32_t)'bltn');   // built in (kIOAudioDeviceTransportTypeBuiltIn)
+  if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType]) p.transportType = @((uint32_t)'bltn');
   if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"Xiaomi Pad 8 Pro";
+  if ([properties containsObject:CMIOExtensionPropertyDeviceCanBeDefaultInputDevice]) {
+    [p setPropertyState:[CMIOExtensionPropertyState propertyStateWithValue:@YES]
+            forProperty:CMIOExtensionPropertyDeviceCanBeDefaultInputDevice];
+  }
   return p;
 }
 
@@ -698,8 +800,9 @@ static BOOL publishTestCamera(void)
 {
   if (!(self = [super init])) return nil;
   _provider = [CMIOExtensionProvider providerWithSource:self clientQueue:queue];
+  // Front native output uses 816x458 (even height for full IOSurface/VideoToolbox/Vision compatibility).
   PianoDeviceSource *front = [[PianoDeviceSource alloc] initWithName:PIANO_FRONT_NAME
-                                     identifier:PIANO_FRONT_ID sensor:kPianoCameraFront width:816 height:459];
+                                     identifier:PIANO_FRONT_ID sensor:kPianoCameraFront width:816 height:458];
   PianoDeviceSource *rear = [[PianoDeviceSource alloc] initWithName:PIANO_REAR_NAME
                                      identifier:PIANO_REAR_ID sensor:kPianoCameraRear width:1020 height:768];
   if (!front || !rear) return nil;
@@ -712,7 +815,7 @@ static BOOL publishTestCamera(void)
     [sources addObject:pattern];
   }
   _deviceSources = [sources copy];
-  os_log(gLog, "camera device policy cmio-apps3-device-policy-v1 pattern=%u real=2", testEnabled);
+  os_log(gLog, "camera device policy cmio-apps3-device-policy-v2 pattern=%u real=2", testEnabled);
   for (PianoDeviceSource *source in _deviceSources) {
     NSError *error = nil;
     if (![_provider addDevice:source.device error:&error]) {
@@ -752,7 +855,7 @@ int main(void)
 {
   @autoreleasepool {
     gLog = os_log_create("com.unixnu.PianoCamera", "extension");
-    os_log(gLog, "PianoCamera extension starting: sensor=%d fps compat=15..30 fps", kPianoNativeFps);
+    os_log(gLog, "PianoCamera extension starting: formats=%u fps=%d..%d", kPianoOutputFormatCount, kPianoNativeFps, kPianoCompatMaxFps);
     dispatch_queue_t control = dispatch_queue_create("com.unixnu.PianoCamera.client", DISPATCH_QUEUE_SERIAL);
     __attribute__((objc_precise_lifetime)) PianoProviderSource *source = [[PianoProviderSource alloc] initWithClientQueue:control];
     if (!source) return 1;
@@ -761,3 +864,4 @@ int main(void)
   }
   return 0;
 }
+

@@ -1,0 +1,20 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -2325,6 +2330,16 @@
+ 	lck_attr_setdefault(&pmap_lck_rw_attr);
+ 	pmap_lck_rw_attr.lck_attr_val |= LCK_ATTR_RW_NO_SLEEP;
+ 
++#if defined(__arm64__)
++	arm64_icache_check_cpu_ctr();
++	{
++		uint64_t ctr = __builtin_arm_rsr64("CTR_EL0");
++		kprintf("pmap_bootstrap: CTR_EL0=0x%llx L1Ip=%llu IminLine=%u icache_pipt_state=%d\n",
++		    ctr, (ctr & CTR_EL0_L1Ip_MASK) >> CTR_EL0_L1Ip_OFFSET,
++		    4u << (ctr & 0xFu), arm64_icache_pipt_state);
++	}
++#endif
++
+ #if XNU_MONITOR
+ #if (DEVELOPMENT || DEBUG) || CONFIG_CSR_FROM_DT
+ 	pmap_ppl_disable = ml_unsafe_kernel_text();

@@ -224,6 +224,12 @@ static uint64_t ownedMapped,ownedUnmapped,importBytes,mappedPeak,backingAllocs,b
 /* Stage B.5 (r9.16): huge2m admission counters so the pt4 row of machdep.piano_gpu_pt can show WHY l2b stays 0 on a
  * real tablet (boot-arg off vs write-combine BOs vs size out of range vs contiguous-chunk refusal). Monotonic. */
 static uint64_t huge2mTry,huge2mOk,huge2mFallback,huge2mQuarantined,huge2mSkipWc,huge2mSkipSize;
+/* Contiguous-chunk backoff: after a 2 MiB attempt stalls the fragmentation compression or is
+ * refused for memory, the monotonic-clock instant (us) until the next attempt; stays inert while
+ * the clock source is absent (host tests keep it at zero, so their determinism never changes). */
+static uint64_t huge2mBackoffUntilUs=0;
+static constexpr uint64_t NativeAdrenoHuge2mStallThresholdUs=2000;   /* 2 ms */
+static constexpr uint64_t NativeAdrenoHuge2mBackoffUs=2000000;       /* 2 s */
 void NativeAdrenoMemory::setUnmappedUser(bool enabled) {userUnmapped=enabled;}
 bool NativeAdrenoMemory::unmappedUser() {return userUnmapped;}
 void NativeAdrenoMemory::setHuge2mUser(bool enabled) {__atomic_store_n(&userHuge2m,enabled,__ATOMIC_RELEASE);}
@@ -1292,6 +1298,9 @@ IOReturn NativeAdrenoMemory::allocateParts(size_t bytes,uint64_t limit,unsigned 
  * so allocateBacking() transparently falls back to the pageable 4 KiB path. */
 IOReturn NativeAdrenoMemory::allocateHuge2m(size_t bytes,uint64_t limit,bool wc)
 {
+    const uint64_t nowUs=NativeAdrenoP0bNow();
+    const uint64_t untilUs=__atomic_load_n(&huge2mBackoffUntilUs,__ATOMIC_RELAXED);
+    if(nowUs && untilUs && nowUs<untilUs)return kIOReturnNoResources;
     const size_t fullChunks=bytes>>21;
     const size_t tailBytes=bytes&(NativeAdrenoHuge2mBytes-1);
     const size_t totalChunks=fullChunks+(tailBytes?1u:0u);
@@ -1337,6 +1346,9 @@ IOReturn NativeAdrenoMemory::allocateHuge2m(size_t bytes,uint64_t limit,bool wc)
             break;
         }
     }
+    const uint64_t finishUs=NativeAdrenoP0bNow();
+    if(finishUs && (status==kIOReturnNoMemory || finishUs-p0bClock>NativeAdrenoHuge2mStallThresholdUs))
+        __atomic_store_n(&huge2mBackoffUntilUs,finishUs+NativeAdrenoHuge2mBackoffUs,__ATOMIC_RELAXED);
     if(status!=kIOReturnSuccess) {
         for(size_t i=0;i<preparedChunks;++i) {
             if(parts_[i]->complete()!=kIOReturnSuccess)quarantined_=true;

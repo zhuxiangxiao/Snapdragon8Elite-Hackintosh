@@ -73,6 +73,7 @@ typedef struct {
     uint64_t descriptor_reads,descriptor_writes,published_pages;
     uint64_t plans_pages,plans_asid,plans_walk;
     uint64_t l2_blocks,l2_blocks_peak,l2_splits;            /* Stage B.3: active/peak 2 MiB L2 blocks and partial-unmap splits */
+    uint64_t l2_promotions;                                 /* kept-empty L3 tables promoted to L2 2 MiB blocks (Break-Before-Make) */
 } ArmSmmu4KPagedCounters;
 typedef int (*ArmSmmu4KPagedBbmSyncFn)(void *cookie,uint64_t block_iova);
 typedef struct {

@@ -6,6 +6,7 @@ exactly 465 bytes, the defaults/product additions), make-piano-adt.py's
 PIANO_ROOT_VOLUME_UUID priority, and Gate 6A/6B on synthetic ADTs."""
 
 import importlib.util
+import os
 import struct
 import sys
 import tempfile
@@ -463,7 +464,7 @@ class Fat32AndAdtBounds(unittest.TestCase):
             gates.adt_properties(b"\x01\x00\x00\x00")
 
 
-class PianoAdtInvariantsAndPatch0020(unittest.TestCase):
+class PianoAdtInvariants(unittest.TestCase):
     def _build_device_tree_adt(self, root_uuid: str, owner_uuid: str = "00000000-0000-0000-0000-000000000000",
                                include_wifi: bool = True) -> bytes:
         chosen_props = [
@@ -481,7 +482,6 @@ class PianoAdtInvariantsAndPatch0020(unittest.TestCase):
         return pack((root_props, [(chosen_props, [])]))
 
     def test_adt_invariants_legacy_and_adr001_and_env_override(self):
-        import os
         inv = load_module("check_piano_adt_invariants_test", TOOLS / "check-piano-adt-invariants.py")
         old_env = os.environ.get("PIANO_ROOT_UUID")
         try:
@@ -516,100 +516,21 @@ class PianoAdtInvariantsAndPatch0020(unittest.TestCase):
             else:
                 os.environ["PIANO_ROOT_UUID"] = old_env
 
-    def test_patch_0020_applies_and_trims_whitespace_with_maxcomlen(self):
-        import shutil
-        import subprocess
-        patch_path = REPO / "k27" / "patches" / "k273" / "0020-k273-native-sandbox-grant-list-and-all.patch"
-        self.assertTrue(patch_path.is_file())
-        pre_fn = (
-            "static bool\n"
-            "native_sandbox_grant(IOService * service)\n"
-            "{\n"
-            "\tOSString * process = OSDynamicCast(OSString, service->getProperty(\"NativeSandboxGrantProcess\"));\n"
-            "\tchar name[17] = {};\n"
-            "\tif (!process) {\n"
-            "\t\treturn false;\n"
-            "\t}\n"
-            "\tproc_selfname(name, sizeof(name));\n"
-            "\treturn 0 == strncmp(name, process->getCStringNoCopy(), sizeof(name) - 1);\n"
-            "}\n"
-            "\n"
-            "kern_return_t\n"
-        )
-        cxx = shutil.which("c++") or shutil.which("clang++")
-        patch_bin = shutil.which("patch")
-        self.assertIsNotNone(cxx)
-        self.assertIsNotNone(patch_bin)
-        with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            target = td_path / "iokit" / "Kernel" / "IOUserClient.cpp"
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(pre_fn)
-            subprocess.run([patch_bin, "-p1", "--silent", "-i", str(patch_path)], cwd=td, check=True)
-            patched_body = target.read_text()
-            # Drop trailing `kern_return_t` stub line and compile with a standalone test harness.
-            patched_fn = patched_body[:patched_body.rindex("kern_return_t")]
-            harness = td_path / "test_0020.cpp"
-            harness.write_text(
-                "#include <cassert>\n"
-                "#include <cstring>\n"
-                "#include <string>\n"
-                "static std::string gSelfName;\n"
-                "extern \"C\" void proc_selfname(char *buf, int size) {\n"
-                "  if (size <= 0) return;\n"
-                "  std::strncpy(buf, gSelfName.c_str(), static_cast<size_t>(size - 1));\n"
-                "  buf[size - 1] = '\\0';\n"
-                "}\n"
-                "struct OSObject { virtual ~OSObject() = default; };\n"
-                "struct OSBoolean : OSObject { bool v; explicit OSBoolean(bool b) : v(b) {} };\n"
-                "static OSBoolean gTrue(true), gFalse(false);\n"
-                "static OSBoolean *const kOSBooleanTrue = &gTrue;\n"
-                "struct OSString : OSObject {\n"
-                "  std::string s;\n"
-                "  explicit OSString(const char *c) : s(c ? c : \"\") {}\n"
-                "  bool isEqualTo(const char *c) const { return s == (c ? c : \"\"); }\n"
-                "  const char *getCStringNoCopy() const { return s.c_str(); }\n"
-                "};\n"
-                "struct IOService {\n"
-                "  bool grantAll = false;\n"
-                "  bool hasProc = false;\n"
-                "  OSString proc{\"\"};\n"
-                "  OSObject *getProperty(const char *k) {\n"
-                "    if (std::strcmp(k, \"NativeSandboxGrantAll\") == 0) return grantAll ? &gTrue : &gFalse;\n"
-                "    if (std::strcmp(k, \"NativeSandboxGrantProcess\") == 0 && hasProc) return &proc;\n"
-                "    return nullptr;\n"
-                "  }\n"
-                "};\n"
-                "#define OSDynamicCast(T, expr) dynamic_cast<T *>(expr)\n"
-                + patched_fn +
-                "int main() {\n"
-                "  IOService svc;\n"
-                "  gSelfName = \"WindowServer\";\n"
-                "  assert(!native_sandbox_grant(&svc));\n"
-                "  svc.grantAll = true;\n"
-                "  assert(native_sandbox_grant(&svc));\n"
-                "  svc.grantAll = false; svc.hasProc = true;\n"
-                "  svc.proc.s = \"*\";\n"
-                "  assert(native_sandbox_grant(&svc));\n"
-                "  svc.proc.s = \"foo, * , bar\";\n"
-                "  assert(native_sandbox_grant(&svc));\n"
-                "  svc.proc.s = \" bluetoothd , \\tWindowServer\\t , PerfPowerServices \";\n"
-                "  assert(native_sandbox_grant(&svc));\n"
-                "  gSelfName = \"Window\";\n"
-                "  assert(!native_sandbox_grant(&svc));\n"
-                "  gSelfName = \"WindowServerX\";\n"
-                "  assert(!native_sandbox_grant(&svc));\n"
-                "  // MAXCOMLEN (16 chars): 17+ char token matches 16-char truncated proc_selfname.\n"
-                "  gSelfName = \"PerfPowerService\";\n"
-                "  assert(native_sandbox_grant(&svc));\n"
-                "  svc.proc.s = \" , \\t , \";\n"
-                "  assert(!native_sandbox_grant(&svc));\n"
-                "  return 0;\n"
-                "}\n"
-            )
-            exe = td_path / "test_0020_bin"
-            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(harness), "-o", str(exe)], check=True)
-            subprocess.run([str(exe)], check=True)
+
+class PianoAdtResearchDefault(unittest.TestCase):
+    """make-piano-adt.py's RESEARCH default is the repository's unixnu-research/ (DEVICE),
+    not a hardcoded home-directory path."""
+
+    def test_research_default_is_repo_unixnu_research(self):
+        saved = os.environ.pop('UNIXNU_RESEARCH', None)
+        try:
+            mod = load_module("make_piano_adt_research_test",
+                              REPO / "tooling" / "adt" / "make-piano-adt.py")
+            self.assertEqual(mod.RESEARCH, mod.DEVICE / "unixnu-research")
+        finally:
+            if saved is not None:
+                os.environ["UNIXNU_RESEARCH"] = saved
+
 
 
 if __name__ == "__main__":

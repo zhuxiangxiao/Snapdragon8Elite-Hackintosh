@@ -5,17 +5,25 @@ set -euo pipefail
 export PATH="/usr/sbin:/sbin:/usr/bin:/bin:$PATH"
 
 P="${PIANO_REPO_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}"
+export PIANO_REPO_ROOT="$P"
 R="${UNIXNU_RESEARCH:-$P/unixnu-research}"
 
 OS_DMG=${1:-$P/out/inputs/k273/26C5035r/141-22233-021.dmg}
 OUT_SEED=${2:-$P/out/inputs/k273/root/scratch-data.img}
 SIZE_MIB=${3:-12288}
 VOLUME_UUID=${VOLUME_UUID:-8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6}
-PACKER=${PACKER:-$R/DarwinBoot/Test/packed_ramdisk.py}
+PACKER=${PACKER:-}
+if [ -z "$PACKER" ]; then
+  for cand in "$R/DarwinBoot/Test/packed_ramdisk.py" \
+              "$R/k27-tree/sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py" \
+              "$R/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py"; do
+    if [ -f "$cand" ]; then PACKER=$cand; break; fi
+  done
+fi
 APFS_VOLUMES=${APFS_VOLUMES:-$R/k27-tree/scripts/apfs-volumes.py}
 
 [ -f "$OS_DMG" ] || { echo "missing OS_DMG: $OS_DMG" >&2; exit 1; }
-[ -f "$PACKER" ] || { echo "missing packed_ramdisk.py: $PACKER" >&2; exit 1; }
+[ -n "$PACKER" ] && [ -f "$PACKER" ] || { echo "missing packed_ramdisk.py (run python3 scripts/fetch-pins.py)" >&2; exit 1; }
 [ -f "$APFS_VOLUMES" ] || { echo "missing apfs-volumes.py: $APFS_VOLUMES" >&2; exit 1; }
 
 # Optional per-unit inputs: canonicalise the paths that exist BEFORE the sudo re-exec (sudo's
@@ -34,12 +42,20 @@ for _var in "${SEED_PASSTHROUGH[@]}"; do
 done
 
 if [ "$(id -u)" -ne 0 ]; then
-  SUDO_ENV=(VOLUME_UUID="$VOLUME_UUID" PACKER="$PACKER" APFS_VOLUMES="$APFS_VOLUMES")
+  SUDO_ENV=(VOLUME_UUID="$VOLUME_UUID" PACKER="$PACKER" APFS_VOLUMES="$APFS_VOLUMES" MKAPFS_BIN="${MKAPFS_BIN:-}")
   for _var in "${SEED_PASSTHROUGH[@]}"; do
     if [[ -n ${!_var:-} ]]; then SUDO_ENV+=("$_var=${!_var}"); fi
   done
   exec sudo "${SUDO_ENV[@]}" "$0" "$OS_DMG" "$OUT_SEED" "$SIZE_MIB"
 fi
+
+MKAPFS=${MKAPFS_BIN:-}
+if [ -z "$MKAPFS" ]; then
+  for cand in "$(command -v mkapfs 2>/dev/null || true)" /sbin/mkapfs /usr/sbin/mkapfs /usr/local/sbin/mkapfs; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then MKAPFS=$cand; break; fi
+  done
+fi
+[ -n "$MKAPFS" ] && [ -x "$MKAPFS" ] || { echo "missing mkapfs (install apfsprogs)" >&2; exit 1; }
 
 if ! grep -q '^apfs ' /proc/modules; then
   modprobe apfs
@@ -76,12 +92,39 @@ copy_tree() {
 
 echo "Creating ${SIZE_MIB} MiB sparse APFS Data image (UUID $VOLUME_UUID) in $IMAGE..."
 truncate -s "${SIZE_MIB}M" "$IMAGE"
-/usr/sbin/mkapfs -L Data -u "$VOLUME_UUID" "$IMAGE"
+"$MKAPFS" -L Data -u "$VOLUME_UUID" "$IMAGE"
 
 LOOP=$(losetup --find --show "$IMAGE")
-OS_LOOP=$(losetup --find --show --read-only "$OS_DMG")
+OS_IS_RAW=$(python3 - "$OS_DMG" <<'PY'
+import sys
+with open(sys.argv[1], 'rb') as f:
+    f.seek(32)
+    print('1' if f.read(4) == b'NXSB' else '0')
+PY
+)
+if [ "$OS_IS_RAW" = "1" ]; then
+  OS_LOOP=$(losetup --find --show --read-only "$OS_DMG")
+  OS_DEV="$OS_LOOP"
+else
+  OS_LOOP=$(losetup --find --show --read-only --partscan "$OS_DMG")
+  OS_DEV=""
+  for part in "${OS_LOOP}"p*; do
+    [ -b "$part" ] || continue
+    if python3 - "$part" <<'PY'
+import sys
+with open(sys.argv[1], 'rb') as f:
+    f.seek(32)
+    sys.exit(0 if f.read(4) == b'NXSB' else 1)
+PY
+    then
+      OS_DEV="$part"
+      break
+    fi
+  done
+  [ -n "$OS_DEV" ] || { echo "Error: no APFS container (NXSB) found in $OS_DMG ($OS_LOOP)" >&2; exit 1; }
+fi
 mount -t apfs -o readwrite "$LOOP" "$MNT"
-mount -t apfs -o ro "$OS_LOOP" "$OSM"
+mount -t apfs -o ro "$OS_DEV" "$OSM"
 
 chown 0:0 "$MNT"
 chmod 0755 "$MNT"

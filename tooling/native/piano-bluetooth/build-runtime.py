@@ -5,6 +5,11 @@
 
 This builds files only. It does not mount disks, run bluetoothd, access a
 controller, alter the image recipe, or install anything on the host/tablet.
+
+On Linux (or with --linux) the same runtime is cross-built with
+metal-v2/bin/darwin-a830-cc and signed/verified in pure Python with
+tooling/k27/sign_macho_4k.py: zero xcrun, zero lipo, zero codesign, and a
+report.json schema identical on both paths.
 """
 from __future__ import annotations
 
@@ -17,6 +22,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -25,9 +31,76 @@ REPO = HERE.parents[2]
 PIN = 'effe4ec5c57cd400a5f818b21c9903fef237edbc'
 BUILD = '26C5035r'
 TARGET = 'arm64e-apple-macos27.0'
+LINUX = sys.platform != 'darwin'   # --linux forces it on any host; on Linux this is the only path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE / 'patcher'))
 native = importlib.import_module('native_macos27')
+
+_SIGNER = None
+
+
+def signer():
+    """tooling/k27/sign_macho_4k.py as a module: the pure-Python 4 KiB signer and verifier the Linux path uses."""
+    global _SIGNER
+    if _SIGNER is None:
+        sys.path.insert(0, str(REPO / 'tooling/k27'))
+        _SIGNER = importlib.import_module('sign_macho_4k')
+    return _SIGNER
+
+
+def signature_linux(path):
+    """The 40-hex CDHash + identifier of a Linux-signed Mach-O (verify_macho_4k checks slots and code page hashes)."""
+    meta = signer().verify_macho_4k(Path(path).read_bytes())
+    return {'cdhash': meta['cdhash'], 'identifier': meta['identifier']}
+
+
+def entitlements_linux(path):
+    """The signed entitlements of a Mach-O as a dict (the codesign --display --entitlements path's Linux equivalent)."""
+    meta = signer().extract_signature_metadata(Path(path).read_bytes())
+    for slot, decode in (('ent_xml_blob', plistlib.loads), ('ent_der_blob', signer().decode_der_entitlements)):
+        blob = meta.get(slot)
+        if blob is not None and len(blob) > 8:
+            return decode(blob[8:])
+    return {}
+
+
+def _auto_sdk():
+    """The Linux path's default SDK: --sdk, then $MACOS_SDK, then the usual /opt/unixnu-linux locations."""
+    for cand in (Path('/opt/unixnu-linux/sdks/MacOSX.sdk'), Path('/opt/unixnu-linux/sdks/MacOSX26.1.sdk')):
+        if cand.is_dir():
+            return str(cand)
+    raise ValueError('no macOS SDK: pass --sdk, set $MACOS_SDK, or install /opt/unixnu-linux/sdks/MacOSX*.sdk')
+
+
+def extract_arm64e_slice(src, dst):
+    """The arm64e thin slice of a Mach-O file at dst, pure Python (the lipo replacement the Linux path needs): a thin
+    0xFEEDFACF file is copied; a FAT (0xCAFEBABE / 0xCAFEBABF) yields its CPU_TYPE_ARM64 (0x0100000C) slice whose
+    cpusubtype low byte is 2 (CPU_SUBTYPE_ARM64E)."""
+    src, dst = Path(src), Path(dst)
+    data = src.read_bytes()
+    magic = data[:4]
+    if magic == b'\xcf\xfa\xed\xfe':
+        dst.write_bytes(data)
+        return
+    if magic in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'):
+        fat64 = magic == b'\xca\xfe\xba\xbf'
+        count, = struct.unpack_from('>I', data, 4)
+        width = 32 if fat64 else 20
+        for index in range(count):
+            at = 8 + index * width
+            if at + width > len(data):
+                raise ValueError(f'{src}: truncated fat header')
+            cputype, cpusubtype = struct.unpack_from('>II', data, at)
+            if cputype != 0x0100000C or (cpusubtype & 0xFF) != 2:
+                continue
+            offset, size = (struct.unpack_from('>QQ', data, at + 8) if fat64
+                            else struct.unpack_from('>II', data, at + 8))
+            if offset + size > len(data):
+                raise ValueError(f'{src}: the arm64e slice runs past the end of the file')
+            dst.write_bytes(data[offset:offset + size])
+            return
+        raise ValueError(f'{src}: no arm64e slice')
+    raise ValueError(f'{src}: not a Mach-O')
 
 
 def command(argv, **kwargs):
@@ -39,6 +112,8 @@ def sha(path):
 
 
 def signature(path):
+    if LINUX:
+        return signature_linux(path)
     command(['codesign', '--verify', '--strict', path], capture_output=True)
     detail = command(['codesign', '--display', '--verbose=4', path], capture_output=True, text=True).stderr
     cdhash = re.search(r'^CDHash=([0-9a-f]{40})$', detail, re.M)
@@ -49,11 +124,21 @@ def signature(path):
 
 
 def entitlements(path):
+    if LINUX:
+        return entitlements_linux(path)
     data = command(['codesign', '--display', '--entitlements', ':-', path], capture_output=True).stdout
     return plistlib.loads(data) if data.strip() else {}
 
 
-def sign(path, identifier=None, entitlement=None, preserve=False):
+def sign(path, identifier=None, entitlement=None, preserve=False, preserve_from=None):
+    if LINUX:
+        signed, _cdhash = signer().sign_macho_4k(
+            Path(path).read_bytes(), identifier,
+            entitlements=Path(entitlement).read_bytes() if entitlement else None,
+            preserve_from=Path(preserve_from).read_bytes() if preserve_from else None)
+        Path(path).write_bytes(signed)
+        Path(path).chmod(0o755)
+        return signature_linux(path)
     args = ['codesign', '--force', '--sign', '-', '--pagesize', '4096']
     if identifier:
         args += ['--identifier', identifier]
@@ -76,6 +161,14 @@ def external_output(path):
 
 
 def compile_program(source, output, *, sdk, extra=()):
+    if LINUX:
+        cc = Path(os.environ.get('DARWIN_CC') or (REPO / 'metal-v2/bin/darwin-a830-cc'))
+        env = {**os.environ, 'MACOS_SDK': str(sdk),
+               'LLVM_BIN': os.environ.get('LLVM_BIN', '/opt/unixnu-linux/llvm/bin')}
+        args = [str(cc), '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
+                '-fstack-protector-strong', *extra, str(HERE / source), '-o', str(output)]
+        subprocess.run(args, check=True, timeout=600, capture_output=True, env=env)
+        return
     args = ['xcrun', '--sdk', 'macosx', 'clang', '-target', TARGET, '-isysroot', sdk,
             '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations',
             '-fstack-protector-strong', *extra, HERE / source, '-o', output]
@@ -87,7 +180,10 @@ def main():
     parser.add_argument('--bluetoothd', required=True, type=Path, help='External, original macOS 27.3 daemon')
     parser.add_argument('--output', required=True, type=Path, help='External directory; runtime/ is created inside it')
     parser.add_argument('--sdk', type=Path, help='macOS SDK, default xcrun macosx')
+    parser.add_argument('--linux', action='store_true', help='force the pure-Linux cross-build path on any host')
     args = parser.parse_args()
+    global LINUX
+    LINUX = args.linux or LINUX
     out = external_output(args.output)
     runtime = out / 'runtime'
     build = out / 'build'
@@ -104,14 +200,19 @@ def main():
     (runtime / 'report.json').unlink(missing_ok=True)
     source = args.bluetoothd.expanduser().resolve(strict=True)
     thin = build / 'bluetoothd.arm64e'
-    if source.read_bytes()[:4] == b'\xcf\xfa\xed\xfe':
+    if LINUX:
+        extract_arm64e_slice(source, thin)
+    elif source.read_bytes()[:4] == b'\xcf\xfa\xed\xfe':
         shutil.copyfile(source, thin)
     else:
         command(['lipo', source, '-thin', 'arm64e', '-output', thin], capture_output=True)
     image = native.NativeImage(thin)  # Hash, UUID, CPU ABI, cave and tables checked here.
     original_entitlements = entitlements(thin)
     original_signature = signature(thin)
-    sdk = str(args.sdk or command(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], capture_output=True, text=True).stdout.strip())
+    if LINUX:
+        sdk = str(args.sdk or os.environ.get('MACOS_SDK') or _auto_sdk())
+    else:
+        sdk = str(args.sdk or command(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], capture_output=True, text=True).stdout.strip())
     header = build / 'qbt_macos27_layout.h'
     header.write_text(native.layout_header())
     type0 = runtime / 'lib/QcaBTType0.dylib'
@@ -128,7 +229,7 @@ def main():
     daemon = runtime / 'bin/bluetoothd'
     daemon.write_bytes(patched.data)
     daemon.chmod(0o755)
-    signed = sign(daemon, preserve=True)
+    signed = sign(daemon, preserve=True, preserve_from=thin)
     if entitlements(daemon) != original_entitlements or signed['identifier'] != original_signature['identifier']:
         raise ValueError('Original daemon entitlements or identifier changed')
     final = native.ios._inspect.Image(daemon)
@@ -192,7 +293,7 @@ def main():
               'hardware_verified': False, 'files': files, 'inputs': inputs, 'patch': patched.report()}
     (runtime / 'report.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
     print('piano-bt-path1 runtime built: ' + str(runtime))
-    print('version=' + BUILD + ' signed_machos=5 hardware_verified=false')
+    print('version=' + BUILD + ' signed_machos=6 hardware_verified=false')
     return 0
 
 

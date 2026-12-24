@@ -8,8 +8,8 @@ diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
 -        if not 0x10000000 <= size <= 0x200000000 or size % 0x200000:
 -            raise Error('Owned memory must be 256 MiB to 8 GiB in 2 MiB steps')
 +        # UniXNU-piano: DarwinBoot's bound and the ADT's described DRAM range.
-+        if not 0x10000000 <= size <= min(0x540000000, dram_size) or size % 0x200000:
-+            raise Error('Owned memory must be 256 MiB to 21 GiB (and within the DRAM range) in 2 MiB steps')
++        if not 0x10000000 <= size <= min(0x580000000, dram_size) or size % 0x200000:
++            raise Error('Owned memory must be 256 MiB to 22 GiB (and within the DRAM range) in 2 MiB steps')
          chosen.append(('darwinboot-memory-size', struct.pack('<Q', size)))
      if options.get('root_match_volume_uuid'):
          volume = str(uuid.UUID(options['root_match_volume_uuid'])).upper()

@@ -127,7 +127,8 @@ static bool hostStartQueue (const char **why)
 {
 #if defined(NATIVE_UFS_SM8750) && NATIVE_UFS_SM8750
   if (!hostWakeLink (why)) return false;
-  // Single-slot polling must not inherit firmware's completion aggregation policy.
+  // Hardware completion aggregation stays off (IACR = 0) on both the polling and the low-latency interrupt completion
+  // paths: an aggregation timer would hold each completion back and raise the 4 KiB random-read latency.
   gRootDiagnostic.iacrBefore = read32 (gHost.hc, 0x4c);
   hostWrite (0x4c, 0);
   gRootDiagnostic.iacr = read32 (gHost.hc, 0x4c);

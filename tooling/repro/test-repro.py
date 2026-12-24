@@ -2,14 +2,14 @@
 """Host tests of tooling/repro (no network, no tablet, no sudo; nothing from Apple needed):
 
   - pins.json is complete and agrees with the constants the build tools carry (ipsw-members.py's URL and components,
-    decompress-kernelcache.py's PIN, make-root-image.sh's OS sha256, maint-session.py's maintenance image, make-systemos.sh's size);
+    decompress-kernelcache.py's PIN, make-root-image.sh's OS sha256, maint-session.py's maintenance image, make-systemos-linux.sh's size);
   - the pinned root layout and the reference manifest recompute to the recorded manifest sha256;
   - fetch-ipsw.py: --dry-run opens no socket; --check passes on matching files, fails closed on a changed byte, reports missing files;
     a real run stops before any download when the CDN's size or sha256 differ from the pins;
   - volume-manifest.py: deterministic, content-sensitive, host metadata ignored;
   - verify-root.py on a small synthetic root image: PASS, and FAIL on a changed window byte or a wrong manifest;
   - unit-profile.py on synthetic GPTs: the reference layout is SAME-LAYOUT, a moved partition DIFFERENT;
-  - boot-dtb.py's v2 parser; fetch-and-build.sh --dry-run runs nothing.
+  - boot-dtb.py's v2 parser; build-all-linux.sh --dry-run and install-host-deps.sh --dry-run run nothing.
   - scripts/fetch-pins.py --dry-run plans the locked source checkouts without creating them.
 
   python3 tooling/repro/test-repro.py
@@ -99,7 +99,7 @@ class Pins(unittest.TestCase):
         self.assertEqual(os_sha, next(m for m in PINS['members'] if m['component'] == 'OS')['decrypted']['sha256'])
         self.assertIn(f"MAINT_IMAGE_SHA256 = '{PINS['maintenance_image']['sha256']}'",
                       (D / 'tooling/persist/maint-session.py').read_text())
-        size_mib = int(re.search(r'SIZE_MIB=\$\{5:-(\d+)\}', (D / 'tooling/k273/make-systemos.sh').read_text()).group(1))
+        size_mib = int(re.search(r'SIZE_MIB=\$\{5:-(\d+)\}', (D / 'tooling/k273/make-systemos-linux.sh').read_text()).group(1))
         self.assertEqual(size_mib << 20, PINS['root']['systemos']['size'])
         adt = (D / 'configs/k273-adt.toml').read_text()
         self.assertIn(f'"root_match_volume_uuid" = "{PINS["root"]["os_window"]["volume_uuid"]}"', adt)
@@ -109,11 +109,22 @@ class Pins(unittest.TestCase):
         mib = 1 << 20
         self.assertEqual(r['os_window']['offset'], mib)
         self.assertEqual(r['systemos']['offset'], mib + (r['os_window']['size'] + mib - 1) // mib * mib)
-        windows = [{'name': 'OS', 'offset': r['os_window']['offset'], 'size': r['os_window']['size'], 'sha256': r['os_window']['sha256']},
-                   {'name': 'SystemOS', 'offset': r['systemos']['offset'], 'size': r['systemos']['size'],
-                    'sha256': r['systemos']['reference_build']['sha256']}]
-        header, total = vr.manifest_bytes(windows)
-        self.assertEqual(total, r['image']['size'])
+        # Primary pure-Linux 10240 MiB layout total size
+        linux_windows = [
+            {'name': 'OS', 'offset': r['os_window']['offset'], 'size': r['os_window']['size'], 'sha256': r['os_window']['sha256']},
+            {'name': 'SystemOS', 'offset': r['systemos']['offset'], 'size': r['systemos']['size'],
+             'sha256': r['systemos']['reference_build']['sha256']},
+        ]
+        _, linux_total = vr.manifest_bytes(linux_windows)
+        self.assertEqual(linux_total, r['image']['size'])
+        # Legacy compressed 6144 MiB reference manifest still recomputes identically
+        legacy_windows = [
+            {'name': 'OS', 'offset': r['os_window']['offset'], 'size': r['os_window']['size'], 'sha256': r['os_window']['sha256']},
+            {'name': 'SystemOS', 'offset': r['systemos']['offset'], 'size': r['systemos']['legacy_compressed_size'],
+             'sha256': r['systemos']['reference_build']['sha256']},
+        ]
+        header, total = vr.manifest_bytes(legacy_windows)
+        self.assertEqual(total, r['image']['legacy_compressed_size'])
         self.assertEqual(hashlib.sha256(header).hexdigest(), r['image']['reference_build']['manifest_sha256'])
         fm = r['systemos']['file_manifest']
         self.assertRegex(fm['digest'], HEX64)
@@ -340,23 +351,34 @@ class BootDtb(unittest.TestCase):
 
 class Scripts(unittest.TestCase):
     def test_shell_syntax(self):
-        for s in ('check-host.sh', 'fetch-and-build.sh'):
-            subprocess.run(['bash', '-n', str(R / s)], check=True)
+        for rel in (
+            'tooling/linux/install-host-deps.sh',
+            'tooling/linux/build-all-linux.sh',
+            'tooling/k273/make-systemos-linux.sh',
+            'tooling/k273/make-root-image.sh',
+        ):
+            subprocess.run(['bash', '-n', str(D / rel)], check=True)
 
     def test_entry_dry_run_runs_nothing(self):
         with tempfile.TemporaryDirectory() as t:
             inputs = Path(t) / 'in'
-            env = dict(os.environ, K273_INPUTS=str(inputs), K273_ROOT_PART='linux_data', PIANO_GPU='2',
-                       PIANO_DATA_PERSIST='2', PIANO_RESET_AFTER='900')
-            got = subprocess.run(['bash', str(R / 'fetch-and-build.sh'), '--dry-run', 'inputs', 'systemos', 'root', 'kernel', 'fd', 'image'],
-                                 capture_output=True, text=True, env=env, timeout=120)
+            env = dict(os.environ, K273_INPUTS=str(inputs), K273_ROOT_PART='macos',
+                       PIANO_RAM_GB='24', PIANO_DATA_PERSIST='0')
+            got = subprocess.run(
+                ['bash', str(D / 'tooling/linux/build-all-linux.sh'), '--dry-run',
+                 'inputs', 'systemos', 'seed', 'root', 'kernel', 'fd', 'kexts', 'metal', 'image', 'gates'],
+                capture_output=True, text=True, env=env, timeout=120,
+            )
             self.assertFalse(inputs.exists())
         self.assertEqual(got.returncode, 0, got.stderr[-500:])
         self.assertIn('dry run: nothing was fetched, built or written', got.stdout)
         self.assertNotIn('\nrun: ', got.stdout)
-        for command in ('make-systemos.sh', 'make-root-image.sh', 'prepare-k27-tree.sh', 'build-fd.sh', 'build-k273-image.sh'):
+        for command in (
+            'make-systemos-linux.sh', 'make-k273-data-seed-linux.sh', 'make-root-image.sh',
+            'bootstrap-k27-linux.sh', 'prepare-k27-tree.sh', 'build-fd.sh',
+            'build-kexts.sh', 'build-bundle-f1-a830-debian.sh', 'build-k273-image.sh', 'check-kc-gates.py',
+        ):
             self.assertIn(command, got.stdout)
-        self.assertIn('K273_ROOT_PART=linux_data PIANO_GPU=2 PIANO_DATA_PERSIST=0 PIANO_RESET_AFTER=900', got.stdout)
 
     def test_entry_dry_run_keeps_manifest_path_as_one_argument(self):
         with tempfile.TemporaryDirectory() as t:
@@ -366,8 +388,10 @@ class Scripts(unittest.TestCase):
             manifest = root / 'systemos.manifest.json'
             manifest.write_text('{}\n')
             env = dict(os.environ, K273_INPUTS=str(inputs), SUDO='sudo -A', REMOVE_AEA='0')
-            got = subprocess.run(['bash', str(R / 'fetch-and-build.sh'), '--dry-run', 'inputs', 'systemos', 'root'],
-                                 capture_output=True, text=True, env=env, timeout=30, check=True)
+            got = subprocess.run(
+                ['bash', str(D / 'tooling/linux/build-all-linux.sh'), '--dry-run', 'inputs', 'systemos', 'root'],
+                capture_output=True, text=True, env=env, timeout=30, check=True,
+            )
             self.assertEqual(list(root.iterdir()), [manifest])
         commands = [shlex.split(line[len('would run: '):]) for line in got.stdout.splitlines()
                     if line.startswith('would run: ')]

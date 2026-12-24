@@ -227,53 +227,6 @@ void testOptionsAndBudgetBounds()
           WaitVerdict::CompleteNow);
 }
 
-void testCursorOvertakesFencedFrame()
-{
-    SwapChainTimeline tl;
-    tl.setDeferRelbuf(true);
-    const auto poll = [&](uint32_t id, uint32_t mode) {
-        return tl.evaluate(id, kSwapWaitNonBlocking | mode, 0, 0, true).verdict;
-    };
-    tl.noteSubmit(12177);
-    tl.noteSubmit(12178);
-    tl.noteComplete(12178);
-    tl.syncCompleted(12178);
-    CHECK(poll(12178, 1) == WaitVerdict::CompleteNow);
-    CHECK(poll(12177, 0) == WaitVerdict::NonBlockingBusy);
-    CHECK(poll(12177, 1) == WaitVerdict::NonBlockingBusy);
-    CHECK(tl.evaluate(12177, 1, 8, 0, true).waitBudgetNs == 8000000ULL);
-    tl.setActiveScanout(12177);
-    tl.noteComplete(12177);
-    CHECK(poll(12177, 1) == WaitVerdict::CompleteNow);
-    CHECK(poll(12177, 0) == WaitVerdict::NonBlockingBusy);
-    tl.setActiveScanout(12179);
-    CHECK(poll(12177, 0) == WaitVerdict::CompleteNow);
-    tl.noteSubmit(12180);
-    tl.noteSubmit(12181);
-    tl.noteComplete(12181);
-    tl.onAbortSwap(12180, true);
-    CHECK(poll(12180, 0) == WaitVerdict::CompleteNow);
-    tl.noteSubmit(12182);
-    tl.rollbackSubmit(12182, 12181, true);
-    CHECK(!tl.isPending(12182));
-    tl.reset();
-    tl.setDeferRelbuf(true);
-    tl.noteSubmit(UINT32_MAX);
-    tl.noteSubmit(1);
-    tl.noteComplete(1);
-    CHECK(poll(UINT32_MAX, 0) == WaitVerdict::NonBlockingBusy);
-    tl.noteComplete(UINT32_MAX);
-    CHECK(poll(UINT32_MAX, 1) == WaitVerdict::CompleteNow);
-    for (unsigned i = 2; i <= SwapChainTimeline::kMaxPending + 2; ++i)
-        tl.noteSubmit(i);
-    CHECK(tl.pendingOverflow);
-    tl.syncCompleted(100);
-    CHECK(poll(2, 0) == WaitVerdict::NonBlockingBusy);
-    tl.reconcileIdleQueue();
-    CHECK(!tl.pendingOverflow && tl.pendingCount == 0);
-    CHECK(poll(2, 0) == WaitVerdict::CompleteNow);
-}
-
 void testConcurrentInFlightWakeup()
 {
     std::mutex lock;
@@ -341,7 +294,6 @@ int main()
     testWraparoundAndRollback();
     testAbortSwapAndDrainedQueueReconciliation();
     testOptionsAndBudgetBounds();
-    testCursorOvertakesFencedFrame();
     testConcurrentInFlightWakeup();
     return 0;
 }

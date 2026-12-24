@@ -323,5 +323,61 @@ class TestRunnerPlatformGuards(unittest.TestCase):
         self.assertIn("detect_leaks=0", text)
 
 
+class TestK273Patch0022TrustCacheChain(unittest.TestCase):
+    """0022 adds the 27.3 secondary loadable trust-cache chain to Types.h: the
+    kTCQueryTypeSecondaryLoadable query type and the secondaryLoadableTCHead field
+    after loadableTCHead; prepare-k27-tree.sh applies patches/k273 by glob, so the
+    file only needs to parse and carry both."""
+
+    PATCH = REPO / "k27" / "patches" / "k273" / "0022-trustcache-secondary-loadable-chain.patch"
+    README = REPO / "k27" / "patches" / "k273" / "README.md"
+
+    def test_patch_parses_and_carries_the_chain(self):
+        self.assertTrue(self.PATCH.is_file())
+        text = self.PATCH.read_text()
+        self.assertIn("diff --git a/EXTERNAL_HEADERS/TrustCache/Types.h "
+                      "b/EXTERNAL_HEADERS/TrustCache/Types.h", text)
+        self.assertRegex(text, r"(?m)^@@ -249,6 \+249,9 @@")
+        self.assertRegex(text, r"(?m)^@@ -294,6 \+297,8 @@")
+        added = [ln for ln in text.splitlines()
+                 if ln.startswith("+") and not ln.startswith("+++")]
+        self.assertEqual(len(added), 5, added)
+        self.assertIn("+    kTCQueryTypeSecondaryLoadable = 0x03,", text)
+        self.assertIn(" TrustCache_t *loadableTCHead;", text)
+        self.assertIn("+    TrustCache_t *secondaryLoadableTCHead;", text)
+        self.assertGreater(text.index("+    TrustCache_t *secondaryLoadableTCHead;"),
+                           text.index(" TrustCache_t *loadableTCHead;"))
+
+    def test_readme_registers_0022(self):
+        self.assertIn("0022-trustcache-secondary-loadable-chain.patch",
+                      self.README.read_text())
+
+
+class TestD18LinuxBuildScriptFixes(unittest.TestCase):
+    """The clean-clone audit's build-script fixes: build-native-kext.py's fakeroot include and
+    warning suppressions, build-piano-rotated.sh's pure-Linux toolchain, and self-tests.py's
+    Linux clang mapping."""
+
+    def test_build_native_kext_fakeroot_and_suppressions(self):
+        text = (REPO / "tooling/k27/build-native-kext.py").read_text()
+        self.assertIn("if (X / 'fakeroot/usr/include').is_dir():", text)
+        self.assertIn("'-Wno-unknown-warning-option'", text)
+        self.assertIn("'-Wno-unused-but-set-global'", text)
+
+    def test_piano_rotated_is_pure_linux(self):
+        text = (REPO / "tooling/k27/build-piano-rotated.sh").read_text()
+        for gone in ("xcrun", "plutil", "codesign"):
+            self.assertNotIn(gone, text)
+        self.assertIn("darwin-a830-cc", text)
+        self.assertIn("sign_macho_4k.py", text)
+        self.assertIn("plistlib.loads", text)
+
+    def test_self_tests_linux_clang_mapping(self):
+        text = (REPO / "scripts/ci/self-tests.py").read_text()
+        self.assertIn("_LINUX_CLANG = sys.platform.startswith('linux')", text)
+        self.assertIn("+-Wno-error=missing-designated-field-initializers", text)
+        self.assertIn(r"re.sub(r'^(cc)(?=\s)', r'clang', line, count=1)", text)
+
+
 if __name__ == "__main__":
     unittest.main()

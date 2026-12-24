@@ -1269,7 +1269,7 @@ def esp_seed_regions(record):
 def k273_store_grow(s):
     """The installed 27.3 Data store (installed.json's record, backed up by k273-store-backup) carried into the store window of --esp
     (build-k273-esp.py --seed: a larger disk), so the new ESP resumes the owner's Data instead of starting a fresh store. Only for a
-    new seed that is the old one with zeros appended (compact-seed.py --grow-gib --disk-only: the same extents, a larger logical
+    new seed that is the old one with zeros appended (same extents, a larger logical
     size): the old store's disk read over the new seed is then the old disk followed by zeros, and the container is grown on the
     running system (diskutil apfs resizeContainer). Page i keeps its index; its block moves from the old window to the new one.
 

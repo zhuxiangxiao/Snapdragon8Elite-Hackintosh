@@ -242,6 +242,14 @@
       "status": "resolved",
       "snapshot": "v0.7.1-20261223",
       "path": "docs/kb/v0.7.1-20261223/issues/power/POWER-003-ucsi-connector-event-reverify-grace.md"
+    },
+    {
+      "id": "BUILD-003",
+      "domain": "build",
+      "title": "Pure-Linux zero-Mac install chain, dynamic GPT, and legacy macOS script removal",
+      "status": "resolved",
+      "snapshot": "v0.7.1-20261223",
+      "path": "docs/kb/v0.7.1-20261223/issues/build/BUILD-003-pure-linux-zero-mac-install-chain-and-legacy-cleanup.md"
     }
   ]
 }

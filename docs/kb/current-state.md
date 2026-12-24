@@ -40,8 +40,16 @@ references only; everything compiled is first-party.
 ## In progress
 
 - **v0.7.1** is released and tagged (snapshot `v0.7.1-20261223`), closing
-  `BUILD-002`, `DISPLAY-003`, `AUDIO-002`, `VIDEO-001`, `USERLAND-001`,
-  `GPU-004`, `BT-003`, `BT-004`, `POWER-002`, and `POWER-003`.
+  `BUILD-002`, `BUILD-003`, `DISPLAY-003`, `AUDIO-002`, `VIDEO-001`,
+  `USERLAND-001`, `GPU-004`, `BT-003`, `BT-004`, `POWER-002`, and
+  `POWER-003`.
+- Pure glibc-Linux is now the sole host build and install path (`BUILD-003`):
+  all 16 legacy macOS-only host scripts have been removed and replaced by
+  `install-host-deps.sh`, `extract-macos-sdk.py`, `gpt-layout.py`,
+  `make-systemos-linux.sh`, `build-all-linux.sh`, standalone
+  `make-trust.py`, pure-Linux `decrypt-aea.py` (`ipsw fw aea`),
+  `decompress-kernelcache.py` (`lzfse`), `volume-manifest.py`, and
+  `stage.py`.
 - Carried forward to the next cycle (`v0.7.2`):
   - **GPU-005** — Electron/ANGLE partial rendering in QQ 7.0.6
     (`in_progress`; `NM_V2_TRACE_UPLOAD=1` `stderr` trace channel landed

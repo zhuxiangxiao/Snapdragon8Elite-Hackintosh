@@ -1,0 +1,345 @@
+diff --git a/bsd/kern/kern_mman.c b/bsd/kern/kern_mman.c
+--- a/bsd/kern/kern_mman.c
++++ b/bsd/kern/kern_mman.c
+@@ -773,17 +773,6 @@
+ 	}
+ #endif
+ 
+-#if defined(__arm64__) && !__ARM_16K_PG__
+-	/*
+-	 * A 4K kernel under arm64 macOS user space, which takes pages for 16K: Chromium's PartitionAlloc and V8 round with a
+-	 * constant 16K mask (an aligned reservation maps size + alignment and trims both ends at 16K bounds), so a placed mapping
+-	 * starts on a 16K boundary, as on Apple's 16K kernels. MAP_FIXED keeps the address it is given.
+-	 */
+-	const mach_vm_offset_t anywhere_mask = (flags & MAP_FIXED) ? 0 : (mach_vm_offset_t)0x3fff;
+-#else
+-	const mach_vm_offset_t anywhere_mask = 0;
+-#endif
+-
+ 	/*
+ 	 * Lookup/allocate object.
+ 	 */
+@@ -813,7 +802,7 @@
+ 
+ 		result = mach_vm_map_kernel(user_map,
+ 		    vm_sanitize_wrap_addr_ref(&user_addr), user_size,
+-		    anywhere_mask, vmk_flags,
++		    0, vmk_flags,
+ 		    IPC_PORT_NULL, 0, FALSE,
+ 		    prot, maxprot,
+ 		    (flags & MAP_SHARED) ?
+@@ -909,7 +898,7 @@
+ 
+ 		result = vm_map_enter_mem_object_control(user_map,
+ 		    vm_sanitize_wrap_addr_ref(&user_addr), user_size,
+-		    anywhere_mask, vmk_flags,
++		    0, vmk_flags,
+ 		    control, vm_map_trunc_page(file_pos, user_mask),
+ 		    docow, prot, maxprot,
+ 		    (flags & MAP_SHARED) ?
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -845,17 +845,26 @@
+ 	 * Compute a random offset for ASLR, and an independent random offset for dyld.
+ 	 */
+ 	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
++		int aslr_shift = vm_map_page_shift(map);
++#if defined(__arm64__) && !__ARM_16K_PG__
++		if (result->is_64bit_addr && aslr_shift < SIXTEENK_PAGE_SHIFT) {
++			aslr_shift = SIXTEENK_PAGE_SHIFT;
++		}
++#endif
++		uint64_t shift_delta = (uint64_t)(aslr_shift - vm_map_page_shift(map));
++		uint64_t max_aslr_slots = vm_map_get_max_aslr_slide_pages(map) >> shift_delta;
++		uint64_t max_dyld_slots = vm_map_get_max_loader_aslr_slide_pages(map) >> shift_delta;
++
+ 		vm_map_get_max_aslr_slide_section(map, &aslr_section_offset, &aslr_section_size);
+ 		aslr_section_offset = (random() % aslr_section_offset) * aslr_section_size;
+ 
+ 		aslr_page_offset = random();
+-		aslr_page_offset = (aslr_page_offset % (vm_map_get_max_aslr_slide_pages(map) - 1)) + 1;
+-		aslr_page_offset <<= vm_map_page_shift(map);
++		aslr_page_offset = (aslr_page_offset % (max_aslr_slots - 1)) + 1;
++		aslr_page_offset <<= aslr_shift;
+ 
+ 		dyld_aslr_page_offset = random();
+-		dyld_aslr_page_offset = (dyld_aslr_page_offset %
+-		    (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		dyld_aslr_page_offset <<= vm_map_page_shift(map);
++		dyld_aslr_page_offset = (dyld_aslr_page_offset % (max_dyld_slots - 1)) + 1;
++		dyld_aslr_page_offset <<= aslr_shift;
+ 
+ 		aslr_page_offset += aslr_section_offset;
+ 	}
+@@ -1158,12 +1167,10 @@
+ 	 * arm64e plugin hosts currently run with JOP keys disabled, since they
+ 	 * may need to run arm64 plugins.
+ 	 */
+-#if !defined(BCM2837)
+ 	if (imgp->ip_flags & IMGPF_3P_PLUGINS) {
+ 		imgp->ip_flags |= IMGPF_NOJOP;
+ 		pmap_disable_user_jop(pmap);
+ 	}
+-#endif /* !BCM2837 */
+ 
+ #if CONFIG_ROSETTA
+ 	/* Disable JOP keys if the Rosetta runtime being used isn't arm64e */
+@@ -1486,7 +1493,13 @@
+ 				 * directly to the given slide.
+ 				 */
+ 				mach_vm_address_t max_vm_addr = binresult->max_vm_addr;
+-				slide = vm_map_round_page(slide + max_vm_addr, effective_page_mask);
++				vm_map_offset_t dyld_mask = effective_page_mask;
++#if defined(__arm64__) && !__ARM_16K_PG__
++				if (result->is_64bit_addr) {
++					dyld_mask |= SIXTEENK_PAGE_MASK;
++				}
++#endif
++				slide = vm_map_round_page(slide + max_vm_addr, dyld_mask);
+ 			}
+ 		}
+ 
+@@ -3656,9 +3669,18 @@
+ 	}
+ 
+ 	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
++		int aslr_shift = vm_map_page_shift(map);
++#if defined(__arm64__) && !__ARM_16K_PG__
++		if (aslr_shift < SIXTEENK_PAGE_SHIFT) {
++			aslr_shift = SIXTEENK_PAGE_SHIFT;
++		}
++#endif
++		uint64_t shift_delta = (uint64_t)(aslr_shift - vm_map_page_shift(map));
++		uint64_t max_loader_slots = vm_map_get_max_loader_aslr_slide_pages(map) >> shift_delta;
++
+ 		slide = random();
+-		slide = (slide % (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
+-		slide <<= vm_map_page_shift(map);
++		slide = (slide % (max_loader_slots - 1)) + 1;
++		slide <<= aslr_shift;
+ 	}
+ 
+ 	if (imgp->ip_origcputype == CPU_TYPE_X86_64) {
+@@ -3666,6 +3688,9 @@
+ 	}
+ 
+ 	rosetta_size = round_page(myresult->max_vm_addr - myresult->min_vm_addr);
++#if defined(__arm64__) && !__ARM_16K_PG__
++	rosetta_size = vm_map_round_page(rosetta_size, SIXTEENK_PAGE_MASK);
++#endif
+ 	rosetta_load_addr = shared_cache_base - rosetta_size - slide;
+ 
+ 	*myresult = load_result_null;
+diff --git a/libkern/libclosure/runtime.cpp b/libkern/libclosure/runtime.cpp
+--- a/libkern/libclosure/runtime.cpp
++++ b/libkern/libclosure/runtime.cpp
+@@ -304,29 +304,21 @@
+ 		// Resign the invoke pointer as it uses address authentication.
+ 		result->invoke = aBlock->invoke;
+ 
+-#if __has_feature(ptrauth_signed_block_descriptors)
+-		uintptr_t oldDesc =
+-		    ptrauth_blend_discriminator(
+-			&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+-		uintptr_t newDesc =
+-		    ptrauth_blend_discriminator(
+-			&result->descriptor, _Block_descriptor_ptrauth_discriminator);
+-
+-		result->descriptor =
+-		    ptrauth_auth_and_resign(aBlock->descriptor, ptrauth_key_asda, oldDesc,
+-		    ptrauth_key_asda, newDesc);
+-#elif defined(XNU_TARGET_OS_OSX)
+-		// A signed descriptor from a macOS kext must follow the block to its new address.
+-		if (ptrauth_strip(aBlock->descriptor, ptrauth_key_asda) != aBlock->descriptor) {
++		if (aBlock->descriptor) {
+ 			uintptr_t oldDesc = ptrauth_blend_discriminator(
+-				&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+-			uintptr_t newDesc = ptrauth_blend_discriminator(
+-				&result->descriptor, _Block_descriptor_ptrauth_discriminator);
+-			result->descriptor = ptrauth_auth_and_resign(aBlock->descriptor,
+-			    ptrauth_key_asda, oldDesc, ptrauth_key_asda, newDesc);
++			    &aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
++			void *raw = aBlock->descriptor;
++			void *stripped = ptrauth_strip(raw, ptrauth_key_asda);
++			void *expected = ptrauth_sign_unauthenticated(stripped, ptrauth_key_asda, oldDesc);
++			if (raw == expected) {
++				uintptr_t newDesc = ptrauth_blend_discriminator(
++				    &result->descriptor, _Block_descriptor_ptrauth_discriminator);
++				result->descriptor = static_cast<struct Block_descriptor_1 *>(
++				    ptrauth_auth_and_resign(raw, ptrauth_key_asda, oldDesc,
++				    ptrauth_key_asda, newDesc));
++			}
+ 		}
+ #endif
+-#endif
+ 
+ 		// reset refcount
+ 		result->flags &= ~(BLOCK_REFCOUNT_MASK | BLOCK_DEALLOCATING); // XXX not needed
+diff --git a/libkern/libkern/Block_private.h b/libkern/libkern/Block_private.h
+--- a/libkern/libkern/Block_private.h
++++ b/libkern/libkern/Block_private.h
+@@ -436,18 +436,29 @@
+ static inline void *
+ _Block_get_descriptor(struct Block_layout *aBlock)
+ {
+-#if __has_feature(ptrauth_signed_block_descriptors)
++#if __has_feature(ptrauth_calls)
++	/*
++	 * Hybrid arm64e descriptor authentication: stock 26C5035r kexts sign
++	 * Block_layout->descriptor (PACDA with 0xC0BB), while Linux-built code
++	 * without -fptrauth-block-descriptor-pointers emits unsigned canonical
++	 * pointers. Accept valid PACDA or canonical unsigned pointers without
++	 * FPAC traps, while still trapping via ptrauth_auth_data on corrupt PACs.
++	 */
++	void *raw = aBlock->descriptor;
++	if (!raw) {
++		return NULL;
++	}
+ 	uintptr_t disc = ptrauth_blend_discriminator(
+-		&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+-	return ptrauth_auth_data(aBlock->descriptor, ptrauth_key_asda, disc);
+-#elif defined(XNU_TARGET_OS_OSX) && __has_feature(ptrauth_calls)
+-	// macOS kexts use signed descriptors while the port's compiler emits unsigned ones.
+-	if (ptrauth_strip(aBlock->descriptor, ptrauth_key_asda) != aBlock->descriptor) {
+-		uintptr_t disc = ptrauth_blend_discriminator(
+-			&aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
+-		return ptrauth_auth_data(aBlock->descriptor, ptrauth_key_asda, disc);
++	    &aBlock->descriptor, _Block_descriptor_ptrauth_discriminator);
++	void *stripped = ptrauth_strip(raw, ptrauth_key_asda);
++	void *expected = ptrauth_sign_unauthenticated(stripped, ptrauth_key_asda, disc);
++	if (raw == expected) {
++		return ptrauth_auth_data(raw, ptrauth_key_asda, disc);
++	} else if (raw == stripped) {
++		return raw;
++	} else {
++		return ptrauth_auth_data(raw, ptrauth_key_asda, disc);
+ 	}
+-	return aBlock->descriptor;
+ #else
+ 	return aBlock->descriptor;
+ #endif
+diff --git a/osfmk/arm/machine_routines_apple.c b/osfmk/arm/machine_routines_apple.c
+--- a/osfmk/arm/machine_routines_apple.c
++++ b/osfmk/arm/machine_routines_apple.c
+@@ -269,10 +269,10 @@
+ 	return generate_jop_key();
+ #else
+ 	/*
+-	 * Keys-off processes (AMFI asks for it, for sh among others) cannot really run without the hardware keys here, as those are
+-	 * not switched per process: their cache pointers have to be signed just the same, so the key is nonzero as for any other.
++	 * Keys-off processes run with every user key off at EL0 (locore.s, NOJOP_SCTLR) and nothing is signed for them: zero, for
++	 * "the user keys are not in use".
+ 	 */
+-	return 1;
++	return 0;
+ #endif /* HAS_PARAVIRTUALIZED_PAC */
+ }
+ #endif /* HAS_APPLE_PAC */
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -43,12 +43,14 @@
+  * The virtual board's CPUs have plain ARMv8.3 pointer authentication: no per-process key switching (paravirtualized or Apple's),
+  * so a process whose user JOP keys are off (an arm64 one, not arm64e: IMGPF_NOJOP) cannot have them off by its key. Its shared
+  * cache's authenticated pointers are slid unsigned (vm_shared_region_auth_remap, key 0) and its own pointers are never signed:
+- * what Apple's CPUs make work by turning the A keys off at EL0, done here with SCTLR_EL1.EnIA/EnDA, cleared on the way out to such
+- * a thread and set again first thing on the way in (before LOAD_USER_PCB's AUTDA). The B keys (return addresses) stay on.
++ * what Apple's CPUs make work by turning the keys off at EL0, done here with SCTLR_EL1.EnIA/EnIB/EnDA/EnDB, cleared on the way out
++ * to such a thread and set again first thing on the way in (before LOAD_USER_PCB's AUTDA). All four keys, as an Apple CPU runs
++ * such a process: its return addresses are unsigned too, and the arm64e system unwinder authenticates every frame's return
++ * address with the IB key (libunwind), which fails on an unsigned one while EnIB is on.
+  */
+ #if defined(BCM2837) && defined(HAS_APPLE_PAC) && !HAS_PARAVIRTUALIZED_PAC
+ #define NOJOP_SCTLR 1
+-#define NOJOP_SCTLR_KEYS (SCTLR_PACIA_ENABLED | SCTLR_PACDA_ENABLED)
++#define NOJOP_SCTLR_KEYS (SCTLR_PACIA_ENABLED | SCTLR_PACIB_ENABLED | SCTLR_PACDA_ENABLED | SCTLR_PACDB_ENABLED)
+ #endif
+ #include "dwarf_unwind.h"
+ 
+@@ -2165,8 +2167,8 @@
+ 	strb	wzr, [x1, CPU_SYNC_ON_CSWITCH]
+ 
+ #if NOJOP_SCTLR
+-	// To a keys-off thread at EL0: its A keys off (see NOJOP_SCTLR). No A-key instruction runs from here to the eret, which
+-	// synchronizes the change.
++	// To a keys-off thread at EL0: its keys off (see NOJOP_SCTLR). No pointer authentication instruction runs from here to the
++	// eret, which synchronizes the change.
+ 	mrs		x2, SPSR_EL1
+ 	tst		x2, #(PSR64_MODE_EL_MASK)
+ 	b.ne	1f
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -2689,6 +2689,24 @@
+ 		return KERN_NO_SPACE;
+ 	}
+ 
++#if defined(__arm64__) && !__ARM_16K_PG__
++	/*
++	 * 64-bit arm64e user binaries and allocators assume 16 KiB base and
++	 * allocation alignment even when the kernel runs with 4 KiB pages.
++	 * Enforce 16 KiB alignment only (without changing page size) on
++	 * non-fixed placements in 64-bit user task maps; leave kernel maps,
++	 * submaps, and shared regions unaffected.
++	 */
++	if (map->pmap != NULL &&
++	    !vm_kernel_map_is_kernel(map) &&
++	    !map->is_nested_map &&
++	    map->vmmap_sealed == VM_MAP_NOT_SEALED &&
++	    !pmap_is_nested(map->pmap) &&
++	    vm_map_is_64bit(map)) {
++		mask |= SIXTEENK_PAGE_MASK;
++	}
++#endif
++
+ 	/*
+ 	 * Validate range_id from flags and get associated range
+ 	 */
+diff --git a/osfmk/vm/vm_map_store.c b/osfmk/vm/vm_map_store.c
+--- a/osfmk/vm/vm_map_store.c
++++ b/osfmk/vm/vm_map_store.c
+@@ -1650,23 +1650,29 @@
+ 	vm_map_t                map,
+ 	struct mach_vm_range    range,
+ 	vm_map_size_t           size,
++	vm_map_offset_t         mask,
+ 	vm_map_store_rsv_t     *rsv)
+ {
+-	vm_map_size_t total_size = range.max_address - range.min_address;
++	vm_map_offset_t min_addr;
+ 
+-	if (size >= total_size) {
++	if (os_add_overflow(range.min_address, mask, &min_addr)) {
++		return KERN_NO_SPACE;
++	}
++	min_addr &= ~mask;
++	if (min_addr >= range.max_address ||
++	    range.max_address - min_addr <= size) {
+ 		return KERN_NO_SPACE;
+ 	}
+ 
++	vm_map_size_t total_size = range.max_address - min_addr;
++
+ 	assert(VM_MAP_PAGE_ALIGNED(size, VM_MAP_PAGE_MASK(map)));
+ 
+ 	for (uint32_t tries = 0; tries < 1000; tries++) {
+ 		vm_map_offset_t address = 0;
+ 		vms_slot_t      slot;
+ 
+-		address = vm_map_trunc_page(range.min_address +
+-		    (early_random() % (total_size - size)),
+-		    VM_MAP_PAGE_MASK(map));
++		address = (min_addr + (early_random() % (total_size - size))) & ~mask;
+ 
+ 		slot = vm_map_store_lookup(map, address);
+ 		if (vms_slot_is_null(slot) && address + size <= vms_end(slot)) {
+@@ -1693,7 +1699,7 @@
+ 	mask |= VM_MAP_PAGE_MASK(map);
+ 
+ 	if (!map->disable_vmentry_reuse && vmk_flags.vmf_random_addr) {
+-		return vm_map_store_find_space_random(map, range, size, rsv);
++		return vm_map_store_find_space_random(map, range, size, mask, rsv);
+ 	}
+ 
+ 	if (vmk_flags.vmkf_last_free) {

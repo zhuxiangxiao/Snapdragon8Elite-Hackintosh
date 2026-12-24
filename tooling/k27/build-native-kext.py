@@ -64,8 +64,13 @@ for source in args.sources:
     command += [f'-DPIANO_KEXT_NAME="{args.name}"']
     for define in args.defines:
         command += ['-U', define[2:]] if define.startswith('U:') else ['-D', define]
-    command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator', '-Wno-reorder-init-list',
-                '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers']
+    # The fakeroot's generated headers (storage ABI, xnu, IOKit hid/net/gfx) go behind the driver's own
+    # -I: available to the driver's includes that reach for them, never shadowing them.
+    if (X / 'fakeroot/usr/include').is_dir():
+        command += ['-idirafter', str(X / 'fakeroot/usr/include')]
+    command += ['-Wall', '-Wextra', '-Werror', '-Wno-unknown-warning-option', '-Wno-unused-parameter', '-Wno-c99-designator', '-Wno-reorder-init-list',
+                '-Wno-deprecated-enum-enum-conversion', '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers',
+                '-Wno-unused-but-set-global']
     # Append to, rather than replace, any CCC_OVERRIDE_OPTIONS the caller already set (host checklists and
     # wrapper scripts pass their own suppressions; clobbering them would re-enable -Werror on those).
     override = '+-Wno-error=missing-designated-field-initializers'

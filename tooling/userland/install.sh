@@ -24,6 +24,10 @@
 #     coreaudiod's driver service). Every directory of a plugin bundle (/Library/GPUBundles/<x>.bundle/..., /Library/Audio/Plug-Ins/HAL/
 #     <x>.driver/...: from the bundle root down to the file) is made 0755 root:wheel when it is not, also on an unchanged file;
 #     --check reports such a directory.
+#   - The /Library/GPUBundles roots a layer installs get root:wheel + the BSD restricted flag (SF_RESTRICTED) on the tablet's
+#     macOS: XNU 0078 (native_macos_gpu_bundle_vnode_allowed) refuses sandboxed processes a GPU bundle's mmap without it,
+#     and pure-Linux apfs.ko cannot write the flag; --check reports a missing flag, PIANO_USERLAND_NOCHOWN=1 or a non-Darwin
+#     host skips it.
 #   - A file this installer put in place earlier (the receipt) that the manifest no longer lists is removed, its job booted out,
 #     when it is unchanged since; anything else is left alone.
 #   - kind link (LT-B3, gpu/cryptex2): DEST is a symbolic link; the staged file holds its absolute target (no newline) and the
@@ -134,18 +138,18 @@ mkdirs() {
   if [ "$NOCHOWN" = 1 ]; then install -d -m 755 "$1"; else install -d -o root -g wheel -m 755 "$1"; fi
 }
 
-# bundle_dirs DEST: the directories of DEST's plugin bundle, from DEST's parent up to the bundle root (none outside a bundle)
+# bundle_dirs DEST: the directories of DEST's plugin or app bundle, from DEST's parent up to the bundle root (none outside one)
 bundle_dirs() {
-  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*) ;; *) return 0 ;; esac
+  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Applications/*.app/*) ;; *) return 0 ;; esac
   bd=$(dirname "$1")
   while [ "$bd" != / ]; do
     echo "$bd"
-    case "${bd##*/}" in *.bundle|*.driver) return 0 ;; esac
+    case "${bd##*/}" in *.bundle|*.driver|*.app) return 0 ;; esac
     bd=$(dirname "$bd")
   done
 }
 
-# bundle_fix DEST: every directory of DEST's plugin bundle 0755 root:wheel (repaired and logged; --check: reported). 1 when one is not.
+# bundle_fix DEST: every directory of DEST's plugin or app bundle 0755 root:wheel (repaired and logged; --check: reported). 1 when one is not.
 bundle_fix() {
   bf=0
   while IFS= read -r bdir; do
@@ -161,6 +165,48 @@ bundle_fix() {
 $(bundle_dirs "$1")
 EOF
   return "$bf"
+}
+
+# gpu_bundle_root DEST: the /Library/GPUBundles/<name>.bundle root that holds DEST (nothing when DEST is not in one)
+gpu_bundle_root() {
+  case "$1" in
+    /Library/GPUBundles/*.bundle/*) printf '%s\n' "$1" | cut -d/ -f1-4 ;;
+  esac
+}
+
+# gpu_bundle_restrict: the manifest's /Library/GPUBundles roots get root:wheel + the BSD restricted flag (SF_RESTRICTED
+# 0x80000), which XNU 0078 (native_macos_gpu_bundle_vnode_allowed) requires before sandboxed processes (iconservicesagent,
+# WebKit.GPU, Finder, QuickLook, QuickTime) may mmap a GPU bundle; pure-Linux apfs.ko cannot write the flag, so the
+# tablet's installer does. --check reports a missing flag, --boot/--live ensures it. Darwin only and never under
+# PIANO_USERLAND_NOCHOWN=1 (host tests and Linux): elsewhere this is a no-op.
+gpu_bundle_restrict() {
+  [ "$(uname -s)" = Darwin ] && [ "$NOCHOWN" != 1 ] || return 0
+  groot=$(awk -F '\t' '$9 ~ /^\/Library\/GPUBundles\// { print $9 }' "$S/manifest.tsv" |
+    while IFS= read -r d; do gpu_bundle_root "$d"; done | sort -u)
+  [ -n "$groot" ] || return 0
+  grc=0
+  while IFS= read -r g; do
+    [ -n "$g" ] || continue
+    [ -d "$R$g" ] || continue
+    if [ "$MODE" = --check ]; then
+      gflags=$(stat -f '%Sf' "$R$g" 2> /dev/null || true)
+      case "$gflags" in *restricted*) ;; *) say "$g: missing restricted flag (SF_RESTRICTED required by XNU 0078)"; grc=1; continue ;; esac
+      while IFS= read -r d; do
+        [ -n "$d" ] && [ -f "$R$d" ] || continue
+        dflags=$(stat -f '%Sf' "$R$d" 2> /dev/null || true)
+        case "$dflags" in *restricted*) ;; *) say "$d: missing restricted flag (SF_RESTRICTED required by XNU 0078)"; grc=1 ;; esac
+      done <<GRFILES
+$(awk -F '\t' -v g="$g" '$9 ~ "^" g "/" { print $9 }' "$S/manifest.tsv")
+GRFILES
+      continue
+    fi
+    chown -R root:wheel "$R$g" && chflags -R restricted "$R$g" ||
+      { say "$g: could not be made root:wheel + restricted"; grc=1; continue; }
+    say "$g: ensured root:wheel + restricted flag"
+  done <<GROOTS
+$groot
+GROOTS
+  return "$grc"
 }
 
 [ -f "$S/manifest.tsv" ] || { say "no manifest at $S/manifest.tsv"; exit 1; }
@@ -267,6 +313,9 @@ done < "$S/manifest.tsv"
 if [ -z "$passd_on" ] && [ "$MODE" != --check ]; then
   passd_revert || { FAILED=1; PASSD_KEEP=1; }
 fi
+
+# The GPU bundles this layer installed need the BSD restricted flag before sandboxed processes may map them.
+gpu_bundle_restrict || FAILED=1
 
 # 2. Files of the previous receipt that the manifest no longer lists: removed when unchanged since, their jobs booted out first.
 if [ "$MODE" != --check ] && [ -f "$STATE/receipt.tsv" ]; then

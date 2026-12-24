@@ -23,6 +23,7 @@ import concurrent.futures
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -50,6 +51,9 @@ ESTIMATED_SECONDS = {
 }
 SANITIZED_SHELL_SUITES = {'drivers/common/tests/run.sh', 'drivers/include/tests/run.sh'}
 TIMEOUT = int(os.environ.get('SELFTEST_TIMEOUT', '600'))
+# Linux CI hosts: the build lines' bare cc/c++ map to clang/clang++ when both are present
+# (the macOS/xcrun hosts keep their own); the Apple-clang suppressions append under the same guard.
+_LINUX_CLANG = sys.platform.startswith('linux') and bool(shutil.which('clang')) and bool(shutil.which('clang++'))
 PY_RE = re.compile(r'(^|/)(test[-_][^/]*\.py|run-[^/]*(?:tests?|-host)\.py)$')
 SH_RE = re.compile(r'(^|/)(test-[^/]*\.sh|run-tests\.sh|run-[^/]*-host\.sh|tests/run\.sh)$')
 C_RE = re.compile(r'^drivers/.*/tests/[^/]+\.(c|cc|cpp)$')
@@ -161,6 +165,11 @@ def run_one(kind, path, line, subjob_limit=1, processes=None):
     with tempfile.TemporaryDirectory(prefix='selftest-') as tmp:
         home = os.path.join(tmp, 'home'); os.mkdir(home)
         env = env_for(home)
+        if _LINUX_CLANG:
+            # Clang-21 on the Linux hosts makes missing designated field initializers errors under the
+            # tests' -Werror; append the suppression (env_for may already carry one -- never clobber).
+            override = '+-Wno-error=missing-designated-field-initializers'
+            env['CCC_OVERRIDE_OPTIONS'] = ' '.join([*env.get('CCC_OVERRIDE_OPTIONS', '').split(), override])
         full = ROOT / path
         if path == A830_HOST_TESTS:
             cmd, cwd = [sys.executable, str(ROOT / 'scripts/ci/adreno830-host.py'), tmp], ROOT
@@ -176,6 +185,11 @@ def run_one(kind, path, line, subjob_limit=1, processes=None):
         else:
             out = os.path.join(tmp, 'bin')
             os.mkdir(out)
+            # Linux CI hosts: the build lines' leading cc/c++ become clang/clang++ when both are
+            # present (the macOS/xcrun hosts keep their own compilers).
+            if _LINUX_CLANG:
+                line = re.sub(r'^(cc)(?=\s)', r'clang', line, count=1)
+                line = re.sub(r'^(c\+\+)(?=\s)', r'clang++', line, count=1)
             # Relocate each use of the executable, including later invocations and fixture builders.
             output = BUILD_RE.search(line)['output']
             exe = shlex.quote(os.path.join(out, os.path.basename(output)))

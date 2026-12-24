@@ -1,0 +1,833 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8389,7 +8389,7 @@
+ 	static const char app_source[] = "/private/var/ngpu/app-library", app_point[] = "/System/Volumes/Preboot/Cryptexes/App/System/Library";
+ 	native_gpu_addon_mount(p, scratch, 0xa00, app_source, sizeof(app_source), app_point, sizeof(app_point),
+ 	    "/System/Volumes/Preboot/Cryptexes/App/System/Library/LaunchAgents",
+-	    "/System/Volumes/Preboot/Cryptexes/App/System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/Info.plist",
++	    "/System/Volumes/Preboot/Cryptexes/App/System/Library/Frameworks/NativeAdrenoMetal.bundle/Contents/Info.plist",
+ 	    &native_gpu_addon3_stage, &native_gpu_addon3_status);
+ 	printf("piano-gpu-addon: extensions stage %d status %d; daemons stage %d status %d; app-library stage %d status %d\n",
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_addon2_stage, native_gpu_addon2_status,
+diff --git a/bsd/kern/kern_priv.c b/bsd/kern/kern_priv.c
+--- a/bsd/kern/kern_priv.c
++++ b/bsd/kern/kern_priv.c
+@@ -83,16 +83,6 @@
+ 	int error;
+ 
+ 	/*
+-	 * CoreAnimation creates its render-server work interval as an ordinary user, and
+-	 * UIKit processes (SpringBoard, apps) abort with "Failed to create work interval"
+-	 * without it. This board loads no Sandbox/AMFI privilege policy that would grant it,
+-	 * and the policy set that is present denies it, so it is decided before the policies.
+-	 */
+-	if (priv == PRIV_WORK_INTERVAL) {
+-		return 0;
+-	}
+-
+-	/*
+ 	 * We first evaluate policies that may deny the granting of
+ 	 * privilege unilaterally.
+ 	 */
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -84,9 +84,21 @@
+ 			return error;
+ 		}
+ 
+-		if ((error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0)) != 0) {
+-			native_wi_note("priv", error, 0, create_params.wicp_create_flags);
+-			return error;
++		uint32_t flags = create_params.wicp_create_flags;
++		uint32_t type = flags & WORK_INTERVAL_TYPE_MASK;
++
++		if (flags & WORK_INTERVAL_FLAG_UNRESTRICTED) {
++			if (!(flags & WORK_INTERVAL_FLAG_GROUP) ||
++			    (type != WORK_INTERVAL_TYPE_DEFAULT && type != WORK_INTERVAL_TYPE_COREAUDIO &&
++			    type != WORK_INTERVAL_TYPE_CA_CLIENT)) {
++				return EINVAL;
++			}
++		} else if (type != WORK_INTERVAL_TYPE_CA_CLIENT) {
++			error = priv_check_cred(kauth_cred_get(), PRIV_WORK_INTERVAL, 0);
++			if (error) {
++				native_wi_note("priv", error, 0, flags);
++				return error;
++			}
+ 		}
+ 
+ 		create_args = (struct kern_work_interval_create_args) {
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -227,6 +227,11 @@
+ SYSCTL_UINT(_security_mac, OID_AUTO, vnode_enforce, SECURITY_MAC_CTLFLAGS,
+     &mac_vnode_enforce, 0, "Enforce MAC policy on vnode operations");
+ 
++int piano_ck_sandbox_allow = 1;
++SYSCTL_INT(_security_mac, OID_AUTO, piano_ck_sandbox_allow,
++    CTLFLAG_RW | CTLFLAG_LOCKED, &piano_ck_sandbox_allow, 0,
++    "Allow CloudKit/HomeKit cache writes and homed listpids when Sandbox returns EPERM");
++
+ /*
+  * mac_policy_list holds the list of policy modules.  Modules with a
+  * handle lower than staticmax are considered "static" and cannot be
+diff --git a/security/mac_internal.h b/security/mac_internal.h
+--- a/security/mac_internal.h
++++ b/security/mac_internal.h
+@@ -263,6 +263,7 @@
+  */
+ /* Bring-up (boot-arg mac-amfi-launch-permissive=1): AMFI's launch constraints name macOS launch categories; its denials there are dropped. */
+ extern bool virt_mac_amfi_launch_permissive;
++extern int piano_ck_sandbox_allow;
+ 
+ #define MAC_CHECK(check, args...) do {                                   \
+     error = 0;                                                           \
+diff --git a/security/mac_process.c b/security/mac_process.c
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -70,6 +70,9 @@
+ #include <sys/vnode.h>
+ #include <sys/proc.h>
+ #include <sys/proc_internal.h>
++#ifndef PROC_INFO_CALL_LISTPIDS
++#define PROC_INFO_CALL_LISTPIDS 0x1
++#endif
+ #include <sys/kauth.h>
+ #include <sys/imgact.h>
+ #include <sys/reason.h>
+@@ -90,6 +93,29 @@
+ 	}
+ 	return error;
+ }
++
++static inline bool
++piano_ck_sandbox_should_bypass_proc_info(struct mac_policy_conf *mpc,
++    kauth_cred_t cred, proc_t curp, proc_t target, int callnum)
++{
++	const char *pname;
++
++	if (__improbable(!piano_ck_sandbox_allow)) {
++		return false;
++	}
++	if (callnum != PROC_INFO_CALL_LISTPIDS || target != PROC_NULL) {
++		return false;
++	}
++	if (mpc == NULL || mpc->mpc_name == NULL ||
++	    strcmp(mpc->mpc_name, "Sandbox") != 0) {
++		return false;
++	}
++	if (cred == NOCRED || kauth_cred_getuid(cred) < 500 || curp == PROC_NULL) {
++		return false;
++	}
++	pname = proc_best_name(curp);
++	return pname != NULL && strcmp(pname, "homed") == 0;
++}
+ #include <security/mac_mach_internal.h>
+ 
+ #include <bsd/security/audit/audit.h>
+@@ -717,6 +743,7 @@
+ int
+ mac_proc_check_proc_info(proc_t curp, proc_t target, int callnum, int flavor)
+ {
++	kauth_cred_t cred;
+ 	int error = 0;
+ 
+ #if SECURITY_MAC_CHECK_ENFORCE
+@@ -729,8 +756,20 @@
+ 		return 0;
+ 	}
+ 
+-	MAC_CHECK(proc_check_proc_info, current_cached_proc_cred(curp),
+-	    target, callnum, flavor);
++	cred = current_cached_proc_cred(curp);
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_proc_check_proc_info != NULL) {
++			if (__improbable(piano_ck_sandbox_should_bypass_proc_info(mpc,
++			    cred, curp, target, callnum))) {
++				continue;
++			}
++			MAC_CHECK_CALL(proc_check_proc_info, mpc);
++			int __step_err = mpc->mpc_ops->mpo_proc_check_proc_info(
++			    cred, target, callnum, flavor);
++			MAC_CHECK_RSLT(proc_check_proc_info, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 
+ 	return error;
+ }
+diff --git a/security/mac_vfs.c b/security/mac_vfs.c
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -316,6 +316,467 @@
+ /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
+ #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
+ 
++static const char *
++piano_ck_sandbox_matched_dir(const char *proc_name)
++{
++	static const struct {
++		const char *proc_name;
++		const char *cloudkit_dir;
++	} kAllow[] = {
++		{ "homed", "com.apple.willowd" },
++		{ "willowd", "com.apple.willowd" },
++		{ "suggestd", "com.apple.suggestd" },
++		{ "donotdisturbd", "com.apple.donotdisturbd" },
++		{ "findmydevice-us", "com.apple.icloud.findmydeviced" },
++		{ "findmydevice-user-agent", "com.apple.icloud.findmydeviced" },
++	};
++	size_t idx;
++
++	if (proc_name == NULL || proc_name[0] == '\0') {
++		return NULL;
++	}
++	for (idx = 0; idx < sizeof(kAllow) / sizeof(kAllow[0]); idx++) {
++		if (strcmp(proc_name, kAllow[idx].proc_name) == 0) {
++			return kAllow[idx].cloudkit_dir;
++		}
++	}
++	return NULL;
++}
++
++static inline const char *
++piano_ck_is_allowed_proc(vfs_context_t ctx, kauth_cred_t cred)
++{
++	proc_t p;
++
++	if (__improbable(!piano_ck_sandbox_allow)) {
++		return NULL;
++	}
++	if (ctx == NULL || cred == NOCRED || kauth_cred_getuid(cred) < 500) {
++		return NULL;
++	}
++	p = vfs_context_proc(ctx);
++	if (p == NULL) {
++		return NULL;
++	}
++	return piano_ck_sandbox_matched_dir(proc_best_name(p));
++}
++
++static inline bool
++piano_ck_is_sandbox_policy(struct mac_policy_conf *mpc)
++{
++	return mpc != NULL && mpc->mpc_name != NULL &&
++	    strcmp(mpc->mpc_name, "Sandbox") == 0;
++}
++
++static bool
++piano_ck_is_safe_component(const char *name, size_t len)
++{
++	size_t i;
++
++	if (len == 0 || len > 255) {
++		return false;
++	}
++	if (len == 1 && name[0] == '.') {
++		return false;
++	}
++	if (len == 2 && name[0] == '.' && name[1] == '.') {
++		return false;
++	}
++	for (i = 0; i < len; i++) {
++		if (name[i] == '/' || name[i] == '\0') {
++			return false;
++		}
++	}
++	return true;
++}
++
++static size_t
++piano_ck_seg_len(const char *s)
++{
++	size_t len = 0;
++
++	while (s[len] != '\0' && s[len] != '/') {
++		len++;
++	}
++	return len;
++}
++
++static bool
++piano_ck_path_matches_cache_policy(const char *parent_path,
++    const char *target_name, size_t target_len, const char *matched_dir,
++    bool allow_top_dirs, bool allow_dir_leaf, enum vtype target_vtype)
++{
++	static const char kDataUsersPrefix[] = "/System/Volumes/Data/Users/";
++	static const char kUsersPrefix[] = "/Users/";
++	static const char kCloudKitSubpath[] = "/Library/Caches/CloudKit/";
++	static const char kFrameworkCaches[] = "/FrameworkCaches";
++	static const char kCloudKitLeaf[] = "/CloudKit";
++	static const char kTargetFrameworkCaches[] = "FrameworkCaches";
++	static const char kTargetCloudKit[] = "CloudKit";
++	const char *p;
++	size_t matched_len;
++	size_t seg_len;
++
++	if (parent_path == NULL || target_name == NULL || matched_dir == NULL) {
++		return false;
++	}
++	if (!piano_ck_is_safe_component(target_name, target_len)) {
++		return false;
++	}
++
++	/* Require canonical [/System/Volumes/Data]/Users/<single-user-component>/Library/Caches/CloudKit/<matched_dir>/<hash>... */
++	if (strncmp(parent_path, kDataUsersPrefix,
++	    sizeof(kDataUsersPrefix) - 1) == 0) {
++		p = parent_path + (sizeof(kDataUsersPrefix) - 1);
++	} else if (strncmp(parent_path, kUsersPrefix,
++	    sizeof(kUsersPrefix) - 1) == 0) {
++		p = parent_path + (sizeof(kUsersPrefix) - 1);
++	} else {
++		return false;
++	}
++	seg_len = piano_ck_seg_len(p);
++	if (p[seg_len] != '/' || !piano_ck_is_safe_component(p, seg_len)) {
++		return false;
++	}
++	p += seg_len;
++
++	if (strncmp(p, kCloudKitSubpath, sizeof(kCloudKitSubpath) - 1) != 0) {
++		return false;
++	}
++	p += (sizeof(kCloudKitSubpath) - 1);
++
++	matched_len = strlen(matched_dir);
++	if (strncmp(p, matched_dir, matched_len) != 0 || p[matched_len] != '/') {
++		return false;
++	}
++	p += matched_len + 1;
++
++	/* Next component must be a single <account-hash> directory component. */
++	seg_len = piano_ck_seg_len(p);
++	if (!piano_ck_is_safe_component(p, seg_len)) {
++		return false;
++	}
++	p += seg_len;
++
++	if (*p == '\0') {
++		/* Creating FrameworkCaches directly inside <hash> */
++		if (!allow_top_dirs) {
++			return false;
++		}
++		if (target_vtype != VNON && target_vtype != VDIR) {
++			return false;
++		}
++		return target_len == (sizeof(kTargetFrameworkCaches) - 1) &&
++		    memcmp(target_name, kTargetFrameworkCaches,
++		    sizeof(kTargetFrameworkCaches) - 1) == 0;
++	}
++
++	if (strncmp(p, kFrameworkCaches, sizeof(kFrameworkCaches) - 1) != 0) {
++		return false;
++	}
++	p += (sizeof(kFrameworkCaches) - 1);
++
++	if (*p == '\0') {
++		/* Creating CloudKit directly inside .../FrameworkCaches */
++		if (!allow_top_dirs) {
++			return false;
++		}
++		if (target_vtype != VNON && target_vtype != VDIR) {
++			return false;
++		}
++		return target_len == (sizeof(kTargetCloudKit) - 1) &&
++		    memcmp(target_name, kTargetCloudKit,
++		    sizeof(kTargetCloudKit) - 1) == 0;
++	}
++
++	if (strncmp(p, kCloudKitLeaf, sizeof(kCloudKitLeaf) - 1) != 0) {
++		return false;
++	}
++	p += (sizeof(kCloudKitLeaf) - 1);
++
++	/*
++	 * Parent must be either .../FrameworkCaches/CloudKit or a clean relative
++	 * subdirectory chain beneath it (no empty segments, '.' or '..').
++	 */
++	while (*p != '\0') {
++		if (*p != '/') {
++			return false;
++		}
++		p++;
++		seg_len = piano_ck_seg_len(p);
++		if (!piano_ck_is_safe_component(p, seg_len)) {
++			return false;
++		}
++		p += seg_len;
++	}
++
++	/* Never permit symlinks, devices, FIFOs, or sockets. */
++	if (allow_dir_leaf) {
++		return target_vtype == VNON || target_vtype == VREG ||
++		    target_vtype == VDIR;
++	}
++	return target_vtype == VREG;
++}
++
++static inline bool
++piano_ck_is_valid_cnp(struct componentname *cnp)
++{
++	return cnp != NULL && cnp->cn_nameptr != NULL &&
++	    cnp->cn_namelen > 0 && cnp->cn_namelen <= 255 &&
++	    (cnp->cn_flags & ISDOTDOT) == 0;
++}
++
++static __attribute__((noinline)) bool
++piano_ck_is_allowed_vnode(struct vnode *dvp, struct vnode *vp,
++    struct componentname *cnp, const char *matched_dir, bool allow_vnon)
++{
++	char pathbuf[512];
++	int pathlen = (int)sizeof(pathbuf);
++	enum vtype target_vtype;
++
++	if (matched_dir == NULL || dvp == NULLVP || !vnode_isdir(dvp) ||
++	    !piano_ck_is_valid_cnp(cnp)) {
++		return false;
++	}
++	if (vp == NULLVP) {
++		if (!allow_vnon) {
++			return false;
++		}
++		target_vtype = VNON;
++	} else if (vnode_isreg(vp)) {
++		target_vtype = VREG;
++	} else if (vnode_isdir(vp)) {
++		target_vtype = VDIR;
++	} else {
++		return false;
++	}
++	if (vn_getpath(dvp, pathbuf, &pathlen) != 0 || pathlen <= 1 ||
++	    pathlen > (int)sizeof(pathbuf) || pathbuf[pathlen - 1] != '\0') {
++		return false;
++	}
++	return piano_ck_path_matches_cache_policy(pathbuf, cnp->cn_nameptr,
++	    (size_t)cnp->cn_namelen, matched_dir, false, true, target_vtype);
++}
++
++static __attribute__((noinline)) bool
++piano_ck_sandbox_should_allow_create(vfs_context_t ctx, kauth_cred_t cred,
++    struct vnode *dvp, struct componentname *cnp, struct vnode_attr *vap)
++{
++	char pathbuf[512];
++	int pathlen = (int)sizeof(pathbuf);
++	const char *matched_dir;
++	enum vtype target_vtype = VNON;
++
++	matched_dir = piano_ck_is_allowed_proc(ctx, cred);
++	if (matched_dir == NULL) {
++		return false;
++	}
++	if (dvp == NULLVP || !vnode_isdir(dvp) || !piano_ck_is_valid_cnp(cnp)) {
++		return false;
++	}
++	if (vap != NULL && VATTR_IS_ACTIVE(vap, va_type)) {
++		target_vtype = vap->va_type;
++	}
++	if (vn_getpath(dvp, pathbuf, &pathlen) != 0 || pathlen <= 1 ||
++	    pathlen > (int)sizeof(pathbuf) || pathbuf[pathlen - 1] != '\0') {
++		return false;
++	}
++	return piano_ck_path_matches_cache_policy(pathbuf, cnp->cn_nameptr,
++	    (size_t)cnp->cn_namelen, matched_dir, true, true, target_vtype);
++}
++
++static bool
++piano_ck_temp_parent_matches(const char *parent_path, const char *target_name,
++    size_t target_len)
++{
++	static const char kDataPrivateVarFolders[] =
++	    "/System/Volumes/Data/private/var/folders/";
++	static const char kPrivateVarFolders[] = "/private/var/folders/";
++	static const char kDataPrivateTmp[] = "/System/Volumes/Data/private/tmp";
++	static const char kPrivateTmp[] = "/private/tmp";
++	const char *p;
++	size_t seg_len;
++
++	if (parent_path == NULL || target_name == NULL ||
++	    !piano_ck_is_safe_component(target_name, target_len)) {
++		return false;
++	}
++
++	if (strncmp(parent_path, kDataPrivateVarFolders,
++	    sizeof(kDataPrivateVarFolders) - 1) == 0) {
++		p = parent_path + (sizeof(kDataPrivateVarFolders) - 1);
++	} else if (strncmp(parent_path, kPrivateVarFolders,
++	    sizeof(kPrivateVarFolders) - 1) == 0) {
++		p = parent_path + (sizeof(kPrivateVarFolders) - 1);
++	} else {
++		if (strncmp(parent_path, kDataPrivateTmp,
++		    sizeof(kDataPrivateTmp) - 1) == 0) {
++			p = parent_path + (sizeof(kDataPrivateTmp) - 1);
++		} else if (strncmp(parent_path, kPrivateTmp,
++		    sizeof(kPrivateTmp) - 1) == 0) {
++			p = parent_path + (sizeof(kPrivateTmp) - 1);
++		} else {
++			return false;
++		}
++		if (*p == '\0') {
++			return true;
++		}
++		if (*p != '/') {
++			return false;
++		}
++		p++;
++	}
++
++	if (*p == '\0') {
++		return false;
++	}
++	for (;;) {
++		seg_len = piano_ck_seg_len(p);
++		if (!piano_ck_is_safe_component(p, seg_len)) {
++			return false;
++		}
++		p += seg_len;
++		if (*p == '\0') {
++			return true;
++		}
++		if (*p != '/') {
++			return false;
++		}
++		p++;
++	}
++}
++
++static __attribute__((noinline)) bool
++piano_ck_is_allowed_temp_source(struct vnode *fdvp, struct vnode *fvp,
++    struct componentname *fcnp)
++{
++	char pathbuf[512];
++	int pathlen = (int)sizeof(pathbuf);
++
++	if (fdvp == NULLVP || !vnode_isdir(fdvp) ||
++	    fvp == NULLVP || !vnode_isreg(fvp) ||
++	    !piano_ck_is_valid_cnp(fcnp)) {
++		return false;
++	}
++	if (vn_getpath(fdvp, pathbuf, &pathlen) != 0 || pathlen <= 1 ||
++	    pathlen > (int)sizeof(pathbuf) || pathbuf[pathlen - 1] != '\0') {
++		return false;
++	}
++	return piano_ck_temp_parent_matches(pathbuf, fcnp->cn_nameptr,
++	    (size_t)fcnp->cn_namelen);
++}
++
++static __attribute__((noinline)) bool
++piano_ck_is_allowed_reg_vnode_path(struct vnode *vp, const char *matched_dir,
++    bool allow_temp_source)
++{
++	char pathbuf[512];
++	int pathlen = (int)sizeof(pathbuf);
++	int last_slash = -1;
++	int i;
++	size_t name_len;
++
++	if (matched_dir == NULL || vp == NULLVP || !vnode_isreg(vp)) {
++		return false;
++	}
++	if (vn_getpath(vp, pathbuf, &pathlen) != 0 || pathlen <= 1 ||
++	    pathlen > (int)sizeof(pathbuf) || pathbuf[pathlen - 1] != '\0') {
++		return false;
++	}
++	for (i = pathlen - 2; i >= 0; i--) {
++		if (pathbuf[i] == '/') {
++			last_slash = i;
++			break;
++		}
++	}
++	if (last_slash <= 0) {
++		return false;
++	}
++	pathbuf[last_slash] = '\0';
++	name_len = (size_t)(pathlen - 1 - (last_slash + 1));
++	if (piano_ck_path_matches_cache_policy(pathbuf,
++	    &pathbuf[last_slash + 1], name_len, matched_dir, false, false,
++	    VREG)) {
++		return true;
++	}
++	return allow_temp_source &&
++	    piano_ck_temp_parent_matches(pathbuf, &pathbuf[last_slash + 1],
++	    name_len);
++}
++
++static __attribute__((noinline)) bool
++piano_ck_sandbox_should_allow_open(vfs_context_t ctx, kauth_cred_t cred,
++    struct vnode *vp, int acc_mode)
++{
++	const char *matched_dir;
++
++	if ((acc_mode & (O_CREAT | FWRITE)) == 0) {
++		return false;
++	}
++	matched_dir = piano_ck_is_allowed_proc(ctx, cred);
++	if (matched_dir == NULL) {
++		return false;
++	}
++	return piano_ck_is_allowed_reg_vnode_path(vp, matched_dir, false);
++}
++
++static __attribute__((noinline)) bool
++piano_ck_sandbox_should_allow_clone_or_link(vfs_context_t ctx,
++    kauth_cred_t cred, struct vnode *dvp, struct vnode *vp,
++    struct componentname *cnp)
++{
++	const char *matched_dir = piano_ck_is_allowed_proc(ctx, cred);
++
++	if (matched_dir == NULL) {
++		return false;
++	}
++	return piano_ck_is_allowed_reg_vnode_path(vp, matched_dir, true) &&
++	    piano_ck_is_allowed_vnode(dvp, NULLVP, cnp, matched_dir, true);
++}
++
++static __attribute__((noinline)) bool
++piano_ck_sandbox_should_allow_unlink(vfs_context_t ctx, kauth_cred_t cred,
++    struct vnode *dvp, struct vnode *vp, struct componentname *cnp)
++{
++	const char *matched_dir = piano_ck_is_allowed_proc(ctx, cred);
++
++	if (matched_dir == NULL) {
++		return false;
++	}
++	return piano_ck_is_allowed_vnode(dvp, vp, cnp, matched_dir, false);
++}
++
++static __attribute__((noinline)) bool
++piano_ck_sandbox_should_allow_rename(vfs_context_t ctx, kauth_cred_t cred,
++    struct vnode *fdvp, struct vnode *fvp, struct componentname *fcnp,
++    struct vnode *tdvp, struct vnode *tvp, struct componentname *tcnp)
++{
++	const char *matched_dir = piano_ck_is_allowed_proc(ctx, cred);
++
++	if (matched_dir == NULL) {
++		return false;
++	}
++	return (piano_ck_is_allowed_vnode(fdvp, fvp, fcnp, matched_dir, false) ||
++	    piano_ck_is_allowed_temp_source(fdvp, fvp, fcnp)) &&
++	    piano_ck_is_allowed_vnode(tdvp, tvp, tcnp, matched_dir, true);
++}
++
++static inline bool
++piano_ck_try_bypass_rename(struct mac_policy_conf *mpc, int *cached_allow,
++    vfs_context_t ctx, kauth_cred_t cred, struct vnode *fdvp,
++    struct vnode *fvp, struct componentname *fcnp, struct vnode *tdvp,
++    struct vnode *tvp, struct componentname *tcnp)
++{
++	if (__improbable(!piano_ck_sandbox_allow) || !piano_ck_is_sandbox_policy(mpc)) {
++		return false;
++	}
++	if (*cached_allow < 0) {
++		*cached_allow = piano_ck_sandbox_should_allow_rename(ctx, cred,
++		    fdvp, fvp, fcnp, tdvp, tvp, tcnp) ? 1 : 0;
++	}
++	return __improbable(*cached_allow > 0);
++}
++
+ 
+ /*
+  * Optional tracing of policy operations. Define VFS_TRACE_POLICY_OPS to trace the operations.
+@@ -1250,8 +1711,23 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(32, dvp);
+-	MAC_CHECK(vnode_check_clone, cred, dvp, mac_vnode_label(dvp), vp,
+-	    mac_vnode_label(vp), cnp);
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_vnode_check_clone != NULL) {
++			if (__improbable(piano_ck_sandbox_allow != 0 &&
++			    piano_ck_is_sandbox_policy(mpc) &&
++			    piano_ck_sandbox_should_allow_clone_or_link(ctx,
++			    cred, dvp, vp, cnp))) {
++				continue;
++			}
++			MAC_CHECK_CALL(vnode_check_clone, mpc);
++			int __step_err = mpc->mpc_ops->mpo_vnode_check_clone(
++			    cred, dvp, mac_vnode_label(dvp), vp,
++			    mac_vnode_label(vp), cnp);
++			MAC_CHECK_RSLT(vnode_check_clone, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 	VFS_KERNEL_DEBUG_END1(32, dvp);
+ 	return error;
+ }
+@@ -1273,7 +1749,22 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(33, dvp);
+-	MAC_CHECK(vnode_check_create, cred, dvp, mac_vnode_label(dvp), cnp, vap);
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_vnode_check_create != NULL) {
++			if (piano_ck_sandbox_allow != 0 &&
++			    piano_ck_is_sandbox_policy(mpc) &&
++			    __improbable(piano_ck_sandbox_should_allow_create(ctx, cred,
++			    dvp, cnp, vap))) {
++				continue;
++			}
++			MAC_CHECK_CALL(vnode_check_create, mpc);
++			int __step_err = mpc->mpc_ops->mpo_vnode_check_create(
++			    cred, dvp, mac_vnode_label(dvp), cnp, vap);
++			MAC_CHECK_RSLT(vnode_check_create, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 	VFS_KERNEL_DEBUG_END1(33, dvp);
+ 	return error;
+ }
+@@ -1296,8 +1787,23 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(34, dvp);
+-	MAC_CHECK(vnode_check_unlink, cred, dvp, mac_vnode_label(dvp), vp,
+-	    mac_vnode_label(vp), cnp);
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_vnode_check_unlink != NULL) {
++			if (piano_ck_sandbox_allow != 0 &&
++			    piano_ck_is_sandbox_policy(mpc) &&
++			    __improbable(piano_ck_sandbox_should_allow_unlink(ctx,
++			    cred, dvp, vp, cnp))) {
++				continue;
++			}
++			MAC_CHECK_CALL(vnode_check_unlink, mpc);
++			int __step_err = mpc->mpc_ops->mpo_vnode_check_unlink(
++			    cred, dvp, mac_vnode_label(dvp), vp,
++			    mac_vnode_label(vp), cnp);
++			MAC_CHECK_RSLT(vnode_check_unlink, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 	VFS_KERNEL_DEBUG_END1(34, dvp);
+ 	return error;
+ }
+@@ -1786,8 +2292,23 @@
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(48, vp);
+-	MAC_CHECK(vnode_check_link, cred, dvp, mac_vnode_label(dvp), vp,
+-	    mac_vnode_label(vp), cnp);
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_vnode_check_link != NULL) {
++			if (__improbable(piano_ck_sandbox_allow != 0 &&
++			    piano_ck_is_sandbox_policy(mpc) &&
++			    piano_ck_sandbox_should_allow_clone_or_link(ctx,
++			    cred, dvp, vp, cnp))) {
++				continue;
++			}
++			MAC_CHECK_CALL(vnode_check_link, mpc);
++			int __step_err = mpc->mpc_ops->mpo_vnode_check_link(
++			    cred, dvp, mac_vnode_label(dvp), vp,
++			    mac_vnode_label(vp), cnp);
++			MAC_CHECK_RSLT(vnode_check_link, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 	VFS_KERNEL_DEBUG_END1(48, vp);
+ 	return error;
+ }
+@@ -1899,8 +2420,24 @@
+ 	if (!mac_cred_check_enforce(cred)) {
+ 		return 0;
+ 	}
+ 	VFS_KERNEL_DEBUG_START1(52, vp);
+-	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_vnode_check_open != NULL) {
++			if (piano_ck_sandbox_allow != 0 &&
++			    (acc_mode & (O_CREAT | FWRITE)) != 0 &&
++			    piano_ck_is_sandbox_policy(mpc) &&
++			    __improbable(piano_ck_sandbox_should_allow_open(ctx, cred,
++			    vp, acc_mode))) {
++				continue;
++			}
++			MAC_CHECK_CALL(vnode_check_open, mpc);
++			int __step_err = mpc->mpc_ops->mpo_vnode_check_open(
++			    cred, vp, mac_vnode_label(vp), acc_mode);
++			MAC_CHECK_RSLT(vnode_check_open, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 	VFS_KERNEL_DEBUG_END1(52, vp);
+ 	return error;
+ }
+@@ -2022,23 +2570,67 @@
+ 		return 0;
+ 	}
+ 
++	int allow_ck_rename = -1;
++
+ 	VFS_KERNEL_DEBUG_START1(57, fvp);
+-	MAC_CHECK(vnode_check_rename_from, cred, fdvp, mac_vnode_label(fdvp), fvp, mac_vnode_label(fvp), fcnp);
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_vnode_check_rename_from != NULL) {
++			if (piano_ck_try_bypass_rename(mpc, &allow_ck_rename,
++			    ctx, cred, fdvp, fvp, fcnp, tdvp, tvp, tcnp)) {
++				continue;
++			}
++			MAC_CHECK_CALL(vnode_check_rename_from, mpc);
++			int __step_err = mpc->mpc_ops->mpo_vnode_check_rename_from(
++			    cred, fdvp, mac_vnode_label(fdvp), fvp,
++			    mac_vnode_label(fvp), fcnp);
++			MAC_CHECK_RSLT(vnode_check_rename_from, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 	if (error) {
+ 		VFS_KERNEL_DEBUG_END1(57, fvp);
+ 		return error;
+ 	}
+ 
+-	MAC_CHECK(vnode_check_rename_to, cred, tdvp, mac_vnode_label(tdvp), tvp,
+-	    tvp != NULL ? mac_vnode_label(tvp) : NULL, fdvp == tdvp, tcnp);
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_vnode_check_rename_to != NULL) {
++			if (piano_ck_try_bypass_rename(mpc, &allow_ck_rename,
++			    ctx, cred, fdvp, fvp, fcnp, tdvp, tvp, tcnp)) {
++				continue;
++			}
++			MAC_CHECK_CALL(vnode_check_rename_to, mpc);
++			int __step_err = mpc->mpc_ops->mpo_vnode_check_rename_to(
++			    cred, tdvp, mac_vnode_label(tdvp), tvp,
++			    tvp != NULL ? mac_vnode_label(tvp) : NULL,
++			    fdvp == tdvp, tcnp);
++			MAC_CHECK_RSLT(vnode_check_rename_to, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 	if (error) {
+ 		VFS_KERNEL_DEBUG_END1(57, fvp);
+ 		return error;
+ 	}
+ 
+-	MAC_CHECK(vnode_check_rename, cred, fdvp, mac_vnode_label(fdvp), fvp,
+-	    mac_vnode_label(fvp), fcnp, tdvp, mac_vnode_label(tdvp), tvp,
+-	    tvp != NULL ? mac_vnode_label(tvp) : NULL, tcnp);
++	error = 0;
++	MAC_POLICY_ITERATE({
++		if (mpc->mpc_ops->mpo_vnode_check_rename != NULL) {
++			if (piano_ck_try_bypass_rename(mpc, &allow_ck_rename,
++			    ctx, cred, fdvp, fvp, fcnp, tdvp, tvp, tcnp)) {
++				continue;
++			}
++			MAC_CHECK_CALL(vnode_check_rename, mpc);
++			int __step_err = mpc->mpc_ops->mpo_vnode_check_rename(
++			    cred, fdvp, mac_vnode_label(fdvp), fvp,
++			    mac_vnode_label(fvp), fcnp, tdvp,
++			    mac_vnode_label(tdvp), tvp,
++			    tvp != NULL ? mac_vnode_label(tvp) : NULL, tcnp);
++			MAC_CHECK_RSLT(vnode_check_rename, mpc);
++			error = mac_error_select(__step_err, error);
++		}
++	});
+ 	VFS_KERNEL_DEBUG_END1(57, fvp);
+ 	return error;
+ }

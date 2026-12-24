@@ -179,6 +179,7 @@ void NativeAdrenoUserClient::noteMapped(const Entry &entry,bool add)
         __atomic_store_n(counter,add?now+by:now>=by?now-by:0,__ATOMIC_RELAXED);
     };
     step(&mapped_objects_,1);step(&mapped_spans_,spans);step(&mapped_bytes_,bytes);
+    if(!entry.imported)step(&owned_mapped_bytes_,bytes);   /* UniXNU-piano: the own BOs' mapped bytes (the proc cap's unique accounting) */
     const uint64_t mapped=__atomic_load_n(&mapped_bytes_,__ATOMIC_RELAXED);
     if(add && mapped>__atomic_load_n(&peak_mapped_bytes_,__ATOMIC_RELAXED))
         __atomic_store_n(&peak_mapped_bytes_,mapped,__ATOMIC_RELAXED);
@@ -219,7 +220,7 @@ void NativeAdrenoUserClient::clear(Entry &entry)
     index_.erase(entry.handle);
     entry.handle=0;entry.mapped=0;entry.iova=0;entry.used=false;
     entry.mapped_state=false;entry.unreleasable=false;entry.imported=false;entry.scanout=false;entry.metadata_bytes=0;
-    entry.token=0;entry.mapping_leases=0;entry.freed_at=allocations_;
+    entry.token=0;entry.mapping_leases=0;entry.freed_at=allocations_;entry.wired_reserved_bytes=0;
     fifo_[(fifo_head_+fifo_count_)%entry_count_]=(uint32_t)(&entry-entries_);++fifo_count_;
 }
 /* A slot whose allocation or import failed (never published): released, or kept out of circulation for good when even that fails. */
@@ -271,7 +272,7 @@ IOReturn NativeAdrenoUserClient::open(uint32_t abi_version,NativeAdrenoVm *vm,
     __atomic_store_n(&pool_bytes_,uint64_t(0),__ATOMIC_RELAXED);__atomic_store_n(&other_bytes_,uint64_t(0),__ATOMIC_RELAXED);
     __atomic_store_n(&import_bytes_,uint64_t(0),__ATOMIC_RELAXED);
 #ifdef ADRENO830_MACOS
-    mapped_bytes_=mapped_objects_=mapped_spans_=0;
+    mapped_bytes_=mapped_objects_=mapped_spans_=owned_mapped_bytes_=0;
     peak_mapped_bytes_=peak_import_bytes_=imports_=peak_imports_=0;
     for(unsigned i=0;i<NativeAdrenoSizeClasses;++i)
         {__atomic_store_n(&size_count_[i],uint64_t(0),__ATOMIC_RELAXED);__atomic_store_n(&size_bytes_[i],uint64_t(0),__ATOMIC_RELAXED);}
@@ -325,6 +326,9 @@ IOReturn NativeAdrenoUserClient::close()
     NativeAdrenoDeleteMeta(entries_,Entry,entry_count_);NativeAdrenoDeleteMeta(fifo_,uint32_t,entry_count_);entry_count_=0;index_.release();
     fifo_head_=fifo_count_=fresh_=0;
     queue_base_=0;scoped_=used_=false;window_start_=window_bytes_=window_peak_=0;object_limit_=0;scanout_={};retry_fence_=0;
+#ifdef ADRENO830_MACOS
+    owned_mapped_bytes_=0;   /* UniXNU-piano */
+#endif
     keep_objects_=keep_spans_=keep_pool_=0;source_=NativeAdrenoRingSourceExternal;
     open_=false;for(auto &queue:queues_)queue=Queue{};vm_=nullptr;submit_=nullptr;ring_=nullptr;timer_=nullptr;status_=nullptr;info_=nullptr;
     return kIOReturnSuccess;
@@ -393,6 +397,36 @@ IOReturn NativeAdrenoUserClient::refuseAllocMemory(uint64_t bytes,IOReturn statu
     return refuseAlloc(NativeAdrenoAllocWhyMemory,NativeAdrenoMethodBoAlloc,status,bytes,uint32_t(status),free_bytes,largest,keep_pool_);
 }
 #endif
+#ifdef ADRENO830_MACOS
+/* UniXNU-piano: the global non-render wired reservation goes back (allocBoInner's every failure and a tier BO's success; only exact
+ * reserved amounts are ever subtracted, so it never underflows). */
+static void refundWired(uint64_t bytes)
+{
+    if(!bytes)return;
+    __atomic_fetch_sub(&native_adreno_gpu_non_render_wired_bytes,bytes,__ATOMIC_RELAXED);
+}
+/* UniXNU-piano: the BoAlloc wired soft caps of every client but the render server (the caller checks keep_spans_): this process's
+ * wired bytes (pool + outside it, as usage()'s figures) plus the request against piano-gpu-mem-alloc-cap-mib (0: off), then the
+ * machine's non-render wired bytes against the global cap, reserved atomically. *reserved takes the reservation on success. */
+IOReturn NativeAdrenoUserClient::reserveWired(uint64_t bytes,uint64_t *reserved)
+{
+    const uint32_t alloc_cap_mib=__atomic_load_n(&native_adreno_gpu_mem_alloc_cap_mib,__ATOMIC_RELAXED);
+    if(!alloc_cap_mib) {if(reserved)*reserved=0;return kIOReturnSuccess;}
+    const uint64_t proc_cap=uint64_t(alloc_cap_mib)<<20;
+    const uint64_t mine_wired=__atomic_load_n(&pool_bytes_,__ATOMIC_RELAXED)+__atomic_load_n(&other_bytes_,__ATOMIC_RELAXED);
+    if(mine_wired>proc_cap || bytes>proc_cap-mine_wired)
+        return refuseAlloc(NativeAdrenoAllocWhyAllocCap,NativeAdrenoMethodBoAlloc,kIOReturnNoMemory,bytes,mine_wired,proc_cap,0);
+    const uint64_t global_cap=uint64_t(NativeAdrenoGlobalAllocCapDefault);
+    uint64_t cur=__atomic_load_n(&native_adreno_gpu_non_render_wired_bytes,__ATOMIC_RELAXED);
+    for(;;) {
+        if(cur>global_cap || bytes>global_cap-cur)
+            return refuseAlloc(NativeAdrenoAllocWhyAllocCap,NativeAdrenoMethodBoAlloc,kIOReturnNoMemory,bytes,cur,global_cap,1);
+        if(__atomic_compare_exchange_n(&native_adreno_gpu_non_render_wired_bytes,&cur,cur+bytes,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))break;
+    }
+    if(reserved)*reserved=bytes;
+    return kIOReturnSuccess;
+}
+#endif
 IOReturn NativeAdrenoUserClient::allocBo(const NativeAdrenoAbiBoAlloc *request,
     NativeAdrenoAbiBoAllocReply *reply,const NativeAdrenoRingClock *clock)
 {
@@ -434,10 +468,25 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
         (request->contiguous>1 && !gpuPrivate))
         return ALLOC_REFUSE(Request,BoAlloc,kIOReturnBadArgument,request->bytes,request->align_log2,request->contiguous);
     if(request->bytes>limit)return ALLOC_REFUSE(Limit,BoAlloc,kIOReturnBadArgument,request->bytes,limit,window_bytes_);
+#ifdef ADRENO830_MACOS
+    /* UniXNU-piano: the wired soft caps of every client but the render server (keep_spans_), before any allocation and before the slot
+     * is taken: this process's wired bytes (pool + outside it) plus the request against piano-gpu-mem-alloc-cap-mib (0: off), then the
+     * machine's non-render wired bytes against the global cap, reserved atomically (returned on failure or a tier BO, kept otherwise). */
+    uint64_t reserved_global=0;
+    if(keep_spans_) {
+        const IOReturn capped=reserveWired(request->bytes,&reserved_global);
+        if(capped)return capped;
+    }
+#endif
     NativeAdrenoMemory::noteTierRequest(gpuPrivate?NativeAdrenoTierPrivate:contiguous?NativeAdrenoTierContiguous:
         request->bytes>=a830tier::kSlab?NativeAdrenoTierLegacyLarge:NativeAdrenoTierLegacySmall);
     Entry *entry=free();
-    if(!entry)return ALLOC_REFUSE(Objects,BoAlloc,kIOReturnNoResources,live_,entry_count_,0);
+    if(!entry) {
+#ifdef ADRENO830_MACOS
+        refundWired(reserved_global);   /* the reservation goes back: no slot was taken */
+#endif
+        return ALLOC_REFUSE(Objects,BoAlloc,kIOReturnNoResources,live_,entry_count_,0);
+    }
     IOReturn status=kIOReturnNoResources;
     const bool zero_outside=NativeAdrenoKoptOn(NativeAdrenoKoptPoolZero);
     /* UniXNU-piano (2026-11-22, GPU-PAGED P0b, NativeAdrenoPoolBypass.h): with the pool bypass on, a new BO never tries the pool (nor
@@ -504,6 +553,9 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     if(!status && native_adreno_wc_enabled)status=entry->memory.makeWriteCombined();
     if(!status && allocation_cancel_ && __atomic_load_n(allocation_cancel_,__ATOMIC_ACQUIRE))status=kIOReturnAborted;
     if(status) {
+#ifdef ADRENO830_MACOS
+        refundWired(reserved_global);   /* the reservation goes back: the BO never came to be */
+#endif
         NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][2],1);
         NativeAdrenoP0bAdd(&native_adreno_p0b_alloc[p0b_path][3],request->bytes);
 #ifdef ADRENO830_MACOS
@@ -534,6 +586,12 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
     }
     publish(*entry);
     entry->mapped=0;entry->iova=0;entry->mapped_state=false;
+#ifdef ADRENO830_MACOS
+    /* UniXNU-piano: the reservation's home: a Region1 tier BO holds no XNU RAM (the reservation goes back), any other BO holds it
+     * for the entry's life (freeBo's release gives it back, clear() zeroes it). */
+    if(entry->memory.tier()) {refundWired(reserved_global);entry->wired_reserved_bytes=0;}
+    else entry->wired_reserved_bytes=reserved_global;
+#endif
     reply->handle=entry->handle;
     /* GPU-PAGED P0b: the path that backed it (a pooled BO says so itself; the attempt before it may have been another path's). */
     if (!entry->memory.tier()) {
@@ -660,8 +718,15 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     if(keep_spans_) {
         const uint32_t mib=__atomic_load_n(&native_adreno_gpu_mem_proc_cap_mib,__ATOMIC_RELAXED);
         const uint64_t cap=mib?uint64_t(mib)<<20:uint64_t(NativeAdrenoProcCapDefault);
-        const uint64_t mine=__atomic_load_n(&mapped_bytes_,__ATOMIC_RELAXED),want=entry->memory.bytes();
-        if(mine+want>cap) {
+        /* UniXNU-piano (unique physical surfaces): with piano-gpu-mem-unique-surface on the shared VM counts a physical page once
+         * (unique_bytes_), so an import's pages cost nothing of this process's cap and its own BOs are tested against
+         * owned_mapped_bytes_ alone. Off: mapped_bytes_, as before. */
+        const bool unique=__atomic_load_n(&native_adreno_gpu_mem_unique_surface,__ATOMIC_RELAXED)!=0;
+        const uint64_t want=entry->memory.bytes();
+        const uint64_t mine=unique&&!entry->imported?__atomic_load_n(&owned_mapped_bytes_,__ATOMIC_RELAXED)
+                                                   :!unique?__atomic_load_n(&mapped_bytes_,__ATOMIC_RELAXED):0;
+        const bool skip=unique&&entry->imported;
+        if(!skip && mine+want>cap) {
             vm.why=NativeAdrenoVmWhyProcCap;vm.a=mine;vm.b=want;vm.c=cap;vm.memory=&entry->memory;vm.bytes=vm_->mappedBytes();
             map_refusal_={NativeAdrenoMapWhyVm,request->iova,want,entry->memory.spanCount(),0,vm,true};
             return kIOReturnNoResources;
@@ -724,6 +789,13 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
         release=entry->memory.release();
     }
     if(release) {account(*entry,true);noteFreeRefused(entry->imported,entry->handle,release);return release;}
+#ifdef ADRENO830_MACOS
+    /* UniXNU-piano: the wired reservation goes back with the pages (allocBoInner's reserveWired); exact, never an underflow. */
+    if(entry->wired_reserved_bytes) {
+        __atomic_fetch_sub(&native_adreno_gpu_non_render_wired_bytes,entry->wired_reserved_bytes,__ATOMIC_RELAXED);
+        entry->wired_reserved_bytes=0;
+    }
+#endif
     if(entry->imported) {native_adreno_import_live[0]=native_adreno_import_live[0]-1;noteImportState(entry->handle,2);}
     clear(*entry);
     noteLive(queue_base_,window_bytes_,liveObjects());

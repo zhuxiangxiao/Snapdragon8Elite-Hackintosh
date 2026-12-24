@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# The desk-dev image's boot-job step (tooling/k27/build-desktop-images.sh desk-dev, docs/attended-desktop.md section 3): the ways in
+# The desk-dev image's boot-job step (staged via tooling/userland/stage.py, docs/attended-desktop.md section 3): the ways in
 # from the Mac besides typing into Terminal, each said on the kernel console (/dev/console, "desk-dev: " lines):
 #   - the root shell over the cable: pianousb-shell (the userland stage's, piano-usb-shell=1): `tooling/native/usb-console.py --port 1`;
 #     here only whether its job runs;

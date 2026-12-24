@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Snapdragon8Elite-Hackintosh <noreply@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:53:42 +0800
+Subject: [PATCH] kc-keep: de-space driverkit.serial, keep the TopCase/actuator/
+ HID-BT/ACM/FairPlay kexts piano needs
+
+0001 appended the driverkit.serial keep line with a stray leading space, and
+the 27.3 userland the piano boot needs is not covered by the keep list 0001
+leaves. This re-cut de-spaces that line and adds the seven root kexts the keep
+list was missing: AppleCredentialManager, AppleTopCaseDriverV2,
+AppleTopCaseHIDEventDriver, AppleActuatorDriver, AppleBluetoothMultitouch,
+IOBluetoothHIDDriver and FairPlayIOKit. AppleUSBTopCaseDriver and
+AppleHIDKeyboard are deliberately not listed: kc-build.py pulls them in
+through the dependency closure of the TopCase/HID kexts above.
+
+Verified against a fetched tree: base abcbc18 + 0001-0003, then this patch,
+gives tree 5b65418d8360b5f56ff19c146a83b95fd567f096 that configs/unixnu.lock [pin."k27"] tree now pins.
+---
+ configs/kc-keep.txt | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/configs/kc-keep.txt b/configs/kc-keep.txt
+index 625aaa3..02732c0 100644
+--- a/configs/kc-keep.txt
++++ b/configs/kc-keep.txt
+@@ -13,4 +13,11 @@ com.apple.plugin.IOgPTPPlugin
+ com.apple.driver.AppleDiskImages2
+ com.apple.filesystems.hfs.kext
+ com.apple.driver.AppleMultitouchDriver
+- com.apple.driver.driverkit.serial
++com.apple.driver.driverkit.serial
++com.apple.driver.AppleCredentialManager
++com.apple.driver.AppleTopCaseDriverV2
++com.apple.driver.AppleTopCaseHIDEventDriver
++com.apple.driver.AppleActuatorDriver
++com.apple.driver.AppleBluetoothMultitouch
++com.apple.driver.IOBluetoothHIDDriver
++com.apple.driver.FairPlayIOKit

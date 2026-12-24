@@ -276,7 +276,7 @@ class PatchGuards(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn('0077 is already present', result.stderr)
 
-        ci_build = (ROOT / 'tooling/ci/k27-kernel.sh').read_text(encoding='utf-8')
+        ci_build = (ROOT / 'tooling/linux/bootstrap-k27-linux.sh').read_text(encoding='utf-8')
         default = re.search(r'\bTOP=\$\{K27_TREE_TOP:-([0-9]{4})\}', ci_build)
         self.assertIsNotNone(default, 'CI needs an explicit default patch level')
         self.assertLess(int(default[1]), 77, 'the default CI kernel must omit 0077')

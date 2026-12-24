@@ -98,13 +98,13 @@ static int failed(int step,int status)
     std::fprintf(stderr,"exposed: step %d returned %d\n",step,status);
     return status?status:kIOReturnBadArgument;
 }
-static int exposed(Path &p,uint32_t output_bits=36)
+static int exposed(Path &p,uint32_t output_bits=36,uint64_t arena_bytes=ArenaBytes)
 {
     smmuReset();cp=CpPeer{};clock_us=0;
     std::memset(ringmem,0xef,sizeof(ringmem));std::memset(fencemem,0,sizeof(fencemem));
     int status=p.tables.allocate(32*4096,40,true,32*4096);
     if(status)return failed(1,status);
-    status=NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,Base,ArenaBytes,0,16,&p.arena,&p.state,&p.visibility);
+    status=NativeAdrenoPrepareSmmuMemory(&p.tables,32,40,Base,arena_bytes,0,size_t(arena_bytes/4096),&p.arena,&p.state,&p.visibility);
     if(status)return failed(2,status);
     context=(ArmSmmu4KContextConfig){.lower=&p.arena.config,.upper=nullptr,.lower_tables=&p.state.tables,.upper_tables=nullptr,
         .id0=mmio[0x20/4],.id2=mmio[0x28/4],.asid=1,.coherent_walk=1,
@@ -1639,6 +1639,87 @@ int main()
         CHECK(p.execbuf.attachLocks(nullptr)==kIOReturnSuccess);
         ++blocks;
     }
+#ifdef ADRENO830_MACOS
+    /* UniXNU-piano: the BoAlloc wired soft caps of every client but the render server (setReserve's keep_spans) — the per-process
+     * piano-gpu-mem-alloc-cap-mib and the global non-render cap, the exact reservation accounting (returned on every failure, a tier
+     * BO and freeBo's release, never an underflow), the =0 fallback — and the unique physical surface accounting's per-process cap:
+     * an import's pages cost nothing of it, own BOs past it are refused (NativeAdrenoVmWhyProcCap). */
+    {
+        Path p;CHECK(exposed(p,36,12u<<20)==kIOReturnSuccess);
+        const uint32_t alloc0=native_adreno_gpu_mem_alloc_cap_mib,unique0=native_adreno_gpu_mem_unique_surface,
+                       proccap0=native_adreno_gpu_mem_proc_cap_mib;
+        fixture.allocation_fail=false;fixture.allocation_fail_count=0;fixture.write_protected_imports=false;fixture.prepare_fail=false;
+        native_adreno_gpu_non_render_wired_bytes=0;
+        CHECK(p.client.setReserve(1,1,0)==kIOReturnSuccess);   /* every client but the render server */
+        /* 1: the per-process cap (1 MiB here): the first BO fills it, the next is refused (d=0), the release returns the
+         * reservation exactly, and the reallocation succeeds. */
+        native_adreno_gpu_mem_alloc_cap_mib=1;
+        NativeAdrenoAbiBoAlloc one{1u<<20,12,0};NativeAdrenoAbiBoAllocReply made{};
+        CHECK(p.client.allocBo(&one,&made)==kIOReturnSuccess && made.handle);
+        CHECK(native_adreno_gpu_non_render_wired_bytes==(1u<<20));
+        NativeAdrenoAbiBoAlloc over{4096,12,0};NativeAdrenoAbiBoAllocReply none{};
+        CHECK(p.client.allocBo(&over,&none)==kIOReturnNoMemory && !none.handle);
+        const NativeAdrenoAllocRefusal why=p.client.lastAllocRefusal();
+        CHECK(why.why==NativeAdrenoAllocWhyAllocCap && why.method==NativeAdrenoMethodBoAlloc && why.a==4096 && why.b==(1u<<20) &&
+              why.c==(1u<<20) && !why.d);
+        CHECK(native_adreno_gpu_non_render_wired_bytes==(1u<<20));   /* the refusal reserved nothing */
+        NativeAdrenoAbiBoFree drop{made.handle};
+        CHECK(p.client.freeBo(&drop)==kIOReturnSuccess);
+        CHECK(native_adreno_gpu_non_render_wired_bytes==0);   /* exact, never an underflow */
+        CHECK(p.client.allocBo(&one,&made)==kIOReturnSuccess && made.handle);   /* the reallocation succeeds */
+        NativeAdrenoAbiBoFree drop2{made.handle};
+        CHECK(p.client.freeBo(&drop2)==kIOReturnSuccess);
+        CHECK(native_adreno_gpu_non_render_wired_bytes==0);
+        /* 2: the global cap: a counter at the 8 GiB default refuses the next BO (d=1), and the reset lets it through again. */
+        native_adreno_gpu_mem_alloc_cap_mib=NativeAdrenoAllocCapDefaultMib;
+        native_adreno_gpu_non_render_wired_bytes=NativeAdrenoGlobalAllocCapDefault;
+        NativeAdrenoAbiBoAlloc page{4096,12,0};NativeAdrenoAbiBoAllocReply past{};
+        CHECK(p.client.allocBo(&page,&past)==kIOReturnNoMemory && !past.handle);
+        const NativeAdrenoAllocRefusal gwhy=p.client.lastAllocRefusal();
+        CHECK(gwhy.why==NativeAdrenoAllocWhyAllocCap && gwhy.a==4096 && gwhy.b==NativeAdrenoGlobalAllocCapDefault &&
+              gwhy.c==NativeAdrenoGlobalAllocCapDefault && gwhy.d==1);
+        native_adreno_gpu_non_render_wired_bytes=0;
+        CHECK(p.client.allocBo(&page,&past)==kIOReturnSuccess && past.handle);
+        CHECK(native_adreno_gpu_non_render_wired_bytes==4096);
+        NativeAdrenoAbiBoFree dropPage{past.handle};
+        CHECK(p.client.freeBo(&dropPage)==kIOReturnSuccess);
+        CHECK(native_adreno_gpu_non_render_wired_bytes==0);
+        /* 3: the =0 fallback: the per-process cap off lets the BO through and reserves nothing. */
+        native_adreno_gpu_mem_alloc_cap_mib=0;
+        CHECK(p.client.allocBo(&one,&made)==kIOReturnSuccess && made.handle);
+        CHECK(native_adreno_gpu_non_render_wired_bytes==0);
+        NativeAdrenoAbiBoFree drop3{made.handle};
+        CHECK(p.client.freeBo(&drop3)==kIOReturnSuccess);
+        /* 4: the unique physical surface accounting's per-process cap (1 MiB): three 512 KiB imports (1.5 MiB, past the cap) cost
+         * nothing of it, the first own BO fills it, and the next own BO is refused (NativeAdrenoVmWhyProcCap). */
+        native_adreno_gpu_mem_alloc_cap_mib=NativeAdrenoAllocCapDefaultMib;
+        native_adreno_gpu_mem_unique_surface=1;
+        native_adreno_gpu_mem_proc_cap_mib=1;
+        void *task=reinterpret_cast<void *>(0x77);
+        for(unsigned i=0;i<3;++i) {
+            NativeAdrenoAbiBoImport request{0x7f000000,512u<<10};NativeAdrenoAbiBoAllocReply imported{};
+            CHECK(p.client.importBo(&request,task,&imported)==kIOReturnSuccess && imported.handle);
+            NativeAdrenoAbiBoMap map{imported.handle,Base+0x20000+uint64_t(i)*0x100000,3,0,2,0};NativeAdrenoAbiBoMapReply mapped{};
+            CHECK(p.client.mapBo(&map,&mapped)==kIOReturnSuccess && mapped.iova==Base+0x20000+uint64_t(i)*0x100000);
+        }
+        NativeAdrenoAbiBoAlloc own{1u<<20,12,0};NativeAdrenoAbiBoAllocReply ownMade{};
+        CHECK(p.client.allocBo(&own,&ownMade)==kIOReturnSuccess && ownMade.handle);
+        NativeAdrenoAbiBoMap ownMap{ownMade.handle,Base+0x800000,3,0,2,0};NativeAdrenoAbiBoMapReply ownMapped{};
+        CHECK(p.client.mapBo(&ownMap,&ownMapped)==kIOReturnSuccess && ownMapped.iova==Base+0x800000);
+        NativeAdrenoAbiBoAlloc more{8192,12,0};NativeAdrenoAbiBoAllocReply moreMade{};
+        CHECK(p.client.allocBo(&more,&moreMade)==kIOReturnSuccess && moreMade.handle);
+        NativeAdrenoAbiBoMap moreMap{moreMade.handle,Base+0x900000,3,0,2,0};NativeAdrenoAbiBoMapReply moreMapped{};
+        CHECK(p.client.mapBo(&moreMap,&moreMapped)==kIOReturnNoResources && !moreMapped.iova);
+        const NativeAdrenoMapRefusal mwhy=p.client.lastMapRefusal();
+        CHECK(mwhy.why==NativeAdrenoMapWhyVm && mwhy.vm.why==NativeAdrenoVmWhyProcCap && mwhy.vm.a==(1u<<20) && mwhy.vm.b==8192 &&
+              mwhy.vm.c==(1u<<20) && mwhy.vm_captured);
+        CHECK(p.client.releaseAll(&ringclock,1000)==kIOReturnSuccess);
+        CHECK(native_adreno_gpu_non_render_wired_bytes==0);   /* every reservation returned */
+        native_adreno_gpu_mem_alloc_cap_mib=alloc0;
+        native_adreno_gpu_mem_unique_surface=unique0;
+        native_adreno_gpu_mem_proc_cap_mib=proccap0;
+    }
+#endif
     /* M14 P0 (ARCHITECTURE 4.12.3, 4.13.5): the publish shell names the render server's connections, whose jobs then reach the ring's
      * stamp as the render server's (every other connection's as external; only while open, and open starts external); a CB0 page
      * fault is charged to the connection whose window holds FAR, as before, whatever was in flight, and the jobs in flight when the top

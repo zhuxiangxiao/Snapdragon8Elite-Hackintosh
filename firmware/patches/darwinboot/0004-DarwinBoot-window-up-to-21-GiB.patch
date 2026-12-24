@@ -22,5 +22,5 @@
 - const unsigned long long no[]={0,0xfffffffULL,0x10000001ULL,0x130001000ULL,0x340200000ULL,0x33fe01000ULL,~0ULL};
 + const unsigned long long yes[]={0x10000000ULL,0xe0000000ULL,0x100000000ULL,0x130000000ULL,0x200000000ULL,0x33fe00000ULL,0x340000000ULL,0x23fe00000ULL,0x53fe00000ULL,0x540000000ULL};
 + const unsigned long long no[]={0,0xfffffffULL,0x10000001ULL,0x130001000ULL,0x540200000ULL,0x33fe01000ULL,~0ULL};
- for(unsigned i=0;i<sizeof(yes)/sizeof(yes[0]);++i)assert(DarwinWindowSizeValid(yes[i]));
- for(unsigned i=0;i<sizeof(no)/sizeof(no[0]);++i)assert(!DarwinWindowSizeValid(no[i]));
+  for(unsigned i=0;i<sizeof(yes)/sizeof(yes[0]);++i)assert(DarwinWindowSizeValid(yes[i]));
+  for(unsigned i=0;i<sizeof(no)/sizeof(no[0]);++i)assert(!DarwinWindowSizeValid(no[i]));

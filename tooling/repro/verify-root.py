@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
 """Check a locally rebuilt 27.3 root image (tooling/k273/make-root-image.sh: OUT/root.img, root.json, manifest/) against
-tooling/repro/pins.json. The root image is never shipped: every user rebuilds it from the pinned IPSW. Its bytes are
-those of the two windows plus the SHNGROOT manifest, so:
+tooling/repro/pins.json. The root image is never shipped: every user rebuilds it from the pinned IPSW.
+
+Supports the primary pure-Linux layout (SystemOS = 10240 MiB = 10,737,418,240 B -> root.img = 25,231,884,288 B)
+as well as the legacy compressed reference layout (SystemOS = 6144 MiB = 6,442,450,944 B -> root.img = 20,936,916,992 B):
 
   - the OS window is Apple's decrypted System volume container, byte for byte: its sha256 IS pinned (40d8282e...);
-  - the SystemOS window is not byte-reproducible (pins.json root.systemos.why): its own record (systemos.img.json) names its
-    sha256 and volume UUID, and its file-level manifest must equal the pin (tooling/repro/volume-manifest.py --compare, as root;
-    run separately because it needs sudo, or give --manifest-json with that run's output);
-  - the manifest at block 0 is recomputed here from the two windows' names, offsets, sizes and sha256s and must be identical;
-  - the layout (offsets, sizes, total) must be the pinned one, root.json must name the same windows and UUIDs.
-  - the SHA-256 of the full image, including its padding, must match root.json.
+  - the SystemOS window is not byte-reproducible (mkapfs random volume UUID + allocation order): its own record
+    (systemos.img.json) names its sha256 and volume UUID, and its file-level manifest is checked via
+    tooling/repro/volume-manifest.py --compare (as root, or passed via --manifest-json);
+  - the SHNGROOT manifest at block 0 is recomputed from the two windows' names, offsets, sizes, and sha256s;
+  - the SHA-256 of the full image, including padding, must match root.json.
 
   verify-root.py [ROOT_DIR] [--pins PINS.json] [--quick] [--manifest-json SYSTEMOS-MANIFEST.json]
-     ROOT_DIR default out/inputs/k273/root. --quick checks structure and skips hashing the 20.9 GB image.
 Exit 0 with PASS, 1 with the first FAIL.
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import json
@@ -58,6 +61,14 @@ def manifest_bytes(windows):
     return bytes(header), total
 
 
+def allowed_systemos_sizes(sw: dict) -> list[int]:
+    sizes = [sw['size']]
+    for extra in sw.get('allowed_sizes', []):
+        if extra not in sizes:
+            sizes.append(extra)
+    return sizes
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('root', nargs='?', type=Path, default=D / 'out/inputs/k273/root')
@@ -69,19 +80,24 @@ def main(argv=None):
     r = a.root
     for name in ('root.img', 'root.json', 'systemos.img.json', 'manifest/manifest.bin'):
         if not (r / name).is_file():
-            fail(f'no {r / name} (tooling/k273/make-systemos.sh, then make-root-image.sh)')
+            fail(f'no {r / name} (run tooling/k273/make-systemos-linux.sh, then make-root-image.sh)')
     record = json.loads((r / 'root.json').read_text())
     sysos = json.loads((r / 'systemos.img.json').read_text())
     osw, sw = pins['os_window'], pins['systemos']
-    if sysos.get('size') != sw['size']:
-        fail(f'systemos.img.json size {sysos.get("size")}, the pin {sw["size"]} (make-systemos.sh SIZE_MIB must stay 6144)')
-    windows = [{'name': 'OS', 'offset': osw['offset'], 'size': osw['size'], 'sha256': osw['sha256']},
-               {'name': 'SystemOS', 'offset': sw['offset'], 'size': sw['size'], 'sha256': sysos['sha256']}]
-    if osw['offset'] < 4096 or osw['size'] <= 0 or sw['size'] <= 0 or osw['offset'] + osw['size'] > sw['offset']:
+    valid_sizes = allowed_systemos_sizes(sw)
+    sysos_size = sysos.get('size')
+    if sysos_size not in valid_sizes:
+        fail(f'systemos.img.json size {sysos_size}, expected one of {valid_sizes} (make-systemos-linux.sh default SIZE_MIB=10240)')
+    windows = [
+        {'name': 'OS', 'offset': osw['offset'], 'size': osw['size'], 'sha256': osw['sha256']},
+        {'name': 'SystemOS', 'offset': sw['offset'], 'size': sysos_size, 'sha256': sysos['sha256']},
+    ]
+    if osw['offset'] < 4096 or osw['size'] <= 0 or sysos_size <= 0 or osw['offset'] + osw['size'] > sw['offset']:
         fail('the pinned root windows overlap or lie outside the image layout')
     expect, total = manifest_bytes(windows)
-    if total != pins['image']['size']:
-        fail(f'internal: the pinned layout gives {total} bytes, the pin {pins["image"]["size"]}')
+    expected_image_sizes = [pins['image']['size'], *pins['image'].get('allowed_sizes', [])]
+    if total not in expected_image_sizes:
+        fail(f'computed root image size {total} is not in allowed pin sizes {expected_image_sizes}')
     got = [{k: w[k] for k in ('name', 'offset', 'size', 'sha256')} for w in record.get('windows', [])]
     if got != windows:
         fail(f'root.json windows {got} are not the pinned layout with this SystemOS ({windows})')
@@ -93,10 +109,10 @@ def main(argv=None):
              f'{sysos.get("volume_uuid")}')
     ok(f'volume UUIDs: OS {osw["volume_uuid"]} (Apple\'s), SystemOS {sysos["volume_uuid"]} (this build\'s own)')
     image = r / 'root.img'
-    if image.stat().st_size != pins['image']['size']:
-        fail(f'root.img is {image.stat().st_size} bytes, the pin {pins["image"]["size"]}')
+    if image.stat().st_size != total:
+        fail(f'root.img is {image.stat().st_size} bytes, expected {total}')
     if record.get('image_bytes') != total:
-        fail(f'root.json image_bytes differs from the pinned size {total}')
+        fail(f'root.json image_bytes differs from the expected size {total}')
     if (r / 'manifest/manifest.bin').read_bytes() != expect:
         fail('manifest/manifest.bin differs from the manifest recomputed from the windows')
     with open(image, 'rb') as f:
@@ -106,10 +122,18 @@ def main(argv=None):
         fail('root.json manifest_sha256 is not the recomputed manifest\'s')
     ok(f'manifest at block 0 recomputed and equal (sha256 {hashlib.sha256(expect).hexdigest()[:16]}...)')
     if a.manifest_json:
+        import importlib.util
+        vm_spec = importlib.util.spec_from_file_location('volume_manifest', Path(__file__).resolve().with_name('volume-manifest.py'))
+        vm_mod = importlib.util.module_from_spec(vm_spec)
+        vm_spec.loader.exec_module(vm_mod)
         m = json.loads(a.manifest_json.read_text())
-        if m.get('digest') != sw['file_manifest']['digest']:
-            fail(f'the SystemOS file manifest {m.get("digest")} is not the pin {sw["file_manifest"]["digest"]}')
-        ok('SystemOS file-level manifest equals the pin')
+        fm = sw['file_manifest']
+        matched, _mode, msg = vm_mod.compare_against_pin(
+            m, fm, linux_apfs=(m.get('pin_verification') == 'linux-apfs-flagless'),
+        )
+        if not matched:
+            fail(msg)
+        ok(msg)
     else:
         print('note  SystemOS file-level manifest not checked here: sudo python3 tooling/repro/volume-manifest.py --image '
               f'{r / "systemos.img"} --compare {a.pins}')
@@ -130,7 +154,7 @@ def main(argv=None):
     whole = full_hash.hexdigest()
     if whole != record.get('image_sha256'):
         fail('root.json image_sha256 differs from the SHA-256 of root.img')
-    print(f'PASS: root image {whole} (this build\'s own; the reference build was {pins["image"]["reference_build"]["sha256"][:16]}...)')
+    print(f'PASS: root image {whole} (this build\'s own; reference was {pins["image"]["reference_build"]["sha256"][:16]}...)')
     return 0
 
 

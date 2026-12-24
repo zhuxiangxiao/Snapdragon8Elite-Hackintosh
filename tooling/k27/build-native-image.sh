@@ -121,27 +121,21 @@ if [ "${PIANO_IDENTITY:-vma2}" != vma2 ]; then
   ADT_OUT=$ID_ADT
 fi
 # The software Metal path (docs/drivers/soft-metal.md): when NativeSoftGpu is linked (the list or PIANO_EXTRA_KEXTS; PIANO_SOFT_METAL=0
-# leaves this out, =1 forces it), the NativeSoftMetal plugin is built and staged into a copy of the Data seed and the trust cache
-# (tooling/k27/stage-soft-metal.py, out/soft-metal), which the image then takes unless PIANO_SEED / PIANO_TRUST name others. The staging
-# is redone only when its inputs change (out/soft-metal/stamp): a new seed is a new seed identity, which the installed Data store was not
-# made for (docs/data-store.md: the store guard keeps that store and runs Data volatile; build-ram-images.py gives such an image
-# data-persist=0 unless PIANO_DATA_PERSIST says otherwise). PIANO_SOFT_METAL_LOG=PREDICATE adds the error/fault log loop
-# (stage-soft-metal.py --log-errors) to the seed's boot job.
-# Reduce transparency is staged too (--reduce-transparency: clients draw no backdrop layers, which Core Animation's software renderer
-# asserts on); PIANO_REDUCE_TRANSPARENCY=0 leaves it out.
+# leaves this out, =1 forces it), NativeSoftMetal.bundle is built and staged into a copy of the Data seed and the trust cache via
+# tooling/userland/stage.py --gpu-bundle (out/soft-metal), which the image then takes unless PIANO_SEED / PIANO_TRUST name others.
 SOFT_METAL=${PIANO_SOFT_METAL:-}
 if [ -z "$SOFT_METAL" ]; then
   case " $LIST ${PIANO_EXTRA_KEXTS:-} " in *NativeSoftGpu*) SOFT_METAL=1 ;; *) SOFT_METAL=0 ;; esac
 fi
 if [ "$SOFT_METAL" = 1 ]; then
   tooling/k27/build-soft-metal-plugin.sh > out/k27/build-soft-metal-plugin.log 2>&1 || { grep -E "error" out/k27/build-soft-metal-plugin.log | head; exit 1; }
-  STAMP=$( { piano_sha256_lines "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py
+  STAMP=$( { piano_sha256_lines "$BASE_SEED" "$BASE_TRUST" tooling/userland/stage.py tooling/k27/trust_helpers.py
              while IFS= read -r f; do piano_sha256_lines "$f"; done < <(find out/soft-metal/NativeSoftMetal.bundle -type f | sort)
-             echo "log ${PIANO_SOFT_METAL_LOG:-} rt ${PIANO_REDUCE_TRANSPARENCY:-1}"; } | piano_sha256_stdin | cut -c1-16)
+             echo "rt ${PIANO_REDUCE_TRANSPARENCY:-1}"; } | piano_sha256_stdin | cut -c1-16)
   if [ "$(cat out/soft-metal/stamp 2>/dev/null)" != "$STAMP" ] || [ ! -f out/soft-metal/scratch-data.img ]; then
-    RT=; [ "${PIANO_REDUCE_TRANSPARENCY:-1}" = 1 ] && RT=--reduce-transparency
-    python3 tooling/k27/stage-soft-metal.py --seed "$BASE_SEED" --trust "$BASE_TRUST" ${PIANO_SOFT_METAL_LOG:+--log-errors "$PIANO_SOFT_METAL_LOG"} $RT > out/k27/stage-soft-metal.log 2>&1 \
-      || { tail -5 out/k27/stage-soft-metal.log; exit 1; }
+    python3 tooling/userland/stage.py --seed "$BASE_SEED" --trust "$BASE_TRUST" --out out/soft-metal \
+      --gpu-bundle out/soft-metal/NativeSoftMetal.bundle > out/k27/stage-soft-metal.log 2>&1 \
+      || { tail -10 out/k27/stage-soft-metal.log; exit 1; }
     echo "$STAMP" > out/soft-metal/stamp
   fi
   PIANO_SEED=${PIANO_SEED:-out/soft-metal/scratch-data.img}
@@ -198,23 +192,14 @@ if [ "$A830_METAL" = 1 ]; then
   fi
   mkdir -p out/turnip-a830
   A830_TU_DEBUG=${PIANO_A830_TU_DEBUG-sysmem}
-  # PIANO_A830_LOG=PREDICATE: the seed's boot job also prints the os_log errors and faults of the processes PREDICATE names
-  # (stage-soft-metal.py --log-errors, as PIANO_SOFT_METAL_LOG): a WindowServer, Dock or Finder that aborts after the login says why
-  # there (SkyLight, Core Animation, Metal), not on stderr. Off by default; a changed predicate is a new seed.
-  STAMP=$( { piano_sha256_lines "$BASE_SEED" "$BASE_TRUST" tooling/k27/stage-soft-metal.py
+  STAMP=$( { piano_sha256_lines "$BASE_SEED" "$BASE_TRUST" tooling/userland/stage.py tooling/k27/trust_helpers.py
              echo "bundle $A830_BUNDLE"
              while IFS= read -r f; do piano_sha256_lines "$f"; done < <(find "$A830_BUNDLE" -type f | sort)
-             echo "tu-debug $A830_TU_DEBUG"
-             if [ -n "${PIANO_A830_LOG:-}" ]; then echo "log $PIANO_A830_LOG"; fi; } | piano_sha256_stdin | cut -c1-16)
+             echo "tu-debug $A830_TU_DEBUG"; } | piano_sha256_stdin | cut -c1-16)
   if [ "$(cat out/turnip-a830/stage/stamp 2>/dev/null)" != "$STAMP" ] || [ ! -f out/turnip-a830/stage/scratch-data.img ]; then
-    FILES=()
-    if [ -n "$A830_TU_DEBUG" ]; then
-      printf '%s\n' "$A830_TU_DEBUG" > out/turnip-a830/tu-debug
-      FILES=(--file out/turnip-a830/tu-debug:private/var/ngpu/debug/tu-debug)
-    fi
-    python3 tooling/k27/stage-soft-metal.py --seed "$BASE_SEED" --trust "$BASE_TRUST" --out out/turnip-a830/stage ${PIANO_A830_LOG:+--log-errors "$PIANO_A830_LOG"} \
-      ${FILES[@]+"${FILES[@]}"} "$A830_BUNDLE" \
-      > out/k27/stage-turnip-a830.log 2>&1 || { tail -5 out/k27/stage-turnip-a830.log; exit 1; }
+    python3 tooling/userland/stage.py --seed "$BASE_SEED" --trust "$BASE_TRUST" --out out/turnip-a830/stage \
+      --gpu-bundle "$A830_BUNDLE" \
+      > out/k27/stage-turnip-a830.log 2>&1 || { tail -10 out/k27/stage-turnip-a830.log; exit 1; }
     echo "$STAMP" > out/turnip-a830/stage/stamp
   fi
   PIANO_SEED=${PIANO_SEED:-out/turnip-a830/stage/scratch-data.img}
@@ -264,7 +249,7 @@ if [ "${PIANO_USBHOST_STACK:-0}" = 1 ]; then
   python3 tooling/k27/check-usbhost-stack.py out/k27/kc-k27-native.bin $([ "${PIANO_USBHOST_A2:-0}" = 1 ] && echo --a2) >&2 || { rm -f out/k27/kc-k27-native.bin; exit 1; }
 fi
 if [ "$KC_ONLY" = 1 ]; then echo "PIANO_KC_ONLY=1: out/k27/kc-k27-native.bin ($(wc -c < out/k27/kc-k27-native.bin | tr -d ' ') bytes), no image" >&2; exit 0; fi
-# PIANO_TRUST / PIANO_SEED: another trust cache and Data seed for a test (e.g. tooling/k27/stage-soft-metal.py's, with a staged plugin).
+# PIANO_TRUST / PIANO_SEED: another trust cache and Data seed for a test (e.g. tooling/userland/stage.py's, with a staged plugin).
 # The Data store (docs/data-store.md): out/ram opens it (data-persist=2) only when its seed is the installed one (PIANO_INSTALLED_SEED in
 # ~/.config/piano/env), else Data is volatile; build-ram-images.py prints which on stderr. PIANO_DATA_PERSIST=0|1|2 overrides it,
 # PIANO_DATA_STORE_REPLACE=1|<8 hex> and PIANO_DATA_STORE_FLATTEN=1 add data-store-replace / data-store-flatten=1.

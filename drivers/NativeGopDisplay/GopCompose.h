@@ -637,7 +637,6 @@ struct Busy {   // the job the copy thread is drawing (under the caller's lock)
   uint64_t serial = 0;   // 0: none
   const void *base = nullptr, *overlay = nullptr;
   bool refresh = false;  // a refresh copy: it may stop at the next row (abortBusy)
-  bool cursorMove = false;  // in-flight DMA4 move, no GPU or hold dependency
 };
 // Whether completing the swap now would hand a surface back to WindowServer that the copy thread is reading.
 inline bool readsReleased(const Busy &busy, const LayerChange &change)
@@ -688,16 +687,8 @@ inline Admission admitSwap(Slot &slot, const Busy &busy, const Job &job, const L
   }
   slot.coalescing = false;
   if (defer == kDeferNever) return a;
-  // A high-rate pointer can otherwise occupy kCurrentSwap every VBlank, starving a
-  // ready main frame. While the worker moves the same glyph over the same base,
-  // leave only the newest coordinates in the slot. A main job may absorb that move.
-  const bool sameMove = busy.cursorMove && !busyHazard && !busy.refresh &&
-                        job.flip && !job.refresh && !job.fenced && !job.holdWatermark &&
-                        !change.other && !change.taken[1] && !change.released[1] &&
-                        job.overlay && job.overlay == busy.overlay && job.base == busy.base &&
-                        job.base && job.base == flippedSurface;
   const bool cursorFast = asyncHwCursor && job.kind == Job::kCursor && !change.base && !change.baseOff &&
-                          (!busy.serial || sameMove) && !hadPendingFull;
+                          !busy.serial && !hadPendingFull;
   if (defer == kDeferAlways && a.hadJob && !cursorFast) a.waitSerial = job.serial;
   if (busyHazard && busy.serial > a.waitSerial) a.waitSerial = busy.serial;
   a.abortBusy = busy.refresh && a.waitSerial && a.waitSerial >= busy.serial;
@@ -714,8 +705,6 @@ inline bool takeJob(Slot &slot, Busy &busy, Job *job)
   busy.base = job->base;
   busy.overlay = job->overlay;
   busy.refresh = job->refresh;
-  busy.cursorMove = job->kind == Job::kCursor && job->flip && !job->refresh &&
-                    !job->fenced && !job->holdWatermark && job->overlay && job->base;
   return true;
 }
 // The job is done (under the lock): *done is its serial; true when a swap waits for it (or for an earlier one).

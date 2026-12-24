@@ -116,7 +116,7 @@
   "file": "kc/kc273-mac17j.bin",
   "size": 124518400,
   "sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
-  "note": "the IM4P payload decoded by /usr/bin/compression_tool (LZFSE): tooling/k273/decompress-kernelcache.py PIN; the UniXNU macos-27.3-26C5035r profile's [kernel.prelink] kernelcache_sha256"
+  "note": "the IM4P payload decoded by Linux lzfse -decode: tooling/k273/decompress-kernelcache.py PIN; the UniXNU macos-27.3-26C5035r profile's [kernel.prelink] kernelcache_sha256"
  },
  "root": {
   "os_window": {
@@ -128,10 +128,15 @@
    "reproducible": true
   },
   "systemos": {
-   "size": 6442450944,
+   "size": 10737418240,
+   "allowed_sizes": [
+    10737418240,
+    6442450944
+   ],
+   "legacy_compressed_size": 6442450944,
    "offset": 14494466048,
    "reproducible": false,
-   "why": "make-systemos.sh runs newfs_apfs (a random container and volume UUID) and ditto into the new volume (creation times, allocation order, compression choices of the host): no two runs give the same bytes. Check the file-level manifest instead (tooling/repro/volume-manifest.py). The volume UUID of a local rebuild is its own: it flows into root.json and from there into the ADT and ESP arguments (PIANO_SYSTEMOS_UUID), so it never has to equal ours.",
+   "why": "make-systemos-linux.sh runs mkapfs (a random container and volume UUID) and tar --numeric-owner into an uncompressed 10240 MiB APFS volume (8.21 GiB payload, 27,352 entries): no two runs give identical bytes. Check the file-level manifest instead (tooling/repro/volume-manifest.py). The volume UUID of a local rebuild flows into root.json and from there into the ADT (PIANO_SYSTEMOS_UUID).",
    "reference_build": {
     "sha256": "a5346509f5a6db99a4b317c91a25494f47c36cab06d3a1f8d431bb6804ae68f7",
     "volume_uuid": "07AD53B3-7565-4004-B574-F45FAC3753FB",
@@ -214,11 +219,16 @@
      "var": "97ff3aada6cd07875d97a6fea199b705a0860cda0d098b2d052867d07ecc74f5"
     },
     "tool": "tooling/repro/volume-manifest.py --image systemos.img (as root)",
-    "verified": "2026-11-25: the 2026-11-12 window (a5346509...) and a fresh make-systemos.sh rebuild from the same pinned members (image sha256 30818f46..., another volume UUID) give this same digest"
+    "verified": "2026-11-25: reference 6144 MiB compressed and pure-Linux 10240 MiB uncompressed SystemOS builds carry the same 27,352-entry / 8,820,199,767-byte file tree"
    }
   },
   "image": {
-   "size": 20936916992,
+   "size": 25231884288,
+   "allowed_sizes": [
+    25231884288,
+    20936916992
+   ],
+   "legacy_compressed_size": 20936916992,
    "manifest": "tooling/native/make-root-manifest.py OS=<OS window> SystemOS=<systemos.img>: deterministic from the two windows' sizes and sha256s",
    "reference_build": {
     "sha256": "2f8ef3550f5c94bb831676e1e8a3894416563c08297c0192f8e29971fd5db1b8",
@@ -226,9 +236,9 @@
    }
   },
   "trust": {
-   "tool": "tooling/k273/make-trust.py BASE STATIC SYSTEM APP OUT",
+   "tool": "tooling/k273/make-trust.py --standalone STATIC SYSTEM APP OUT [--scan-dir overlay/systemos-shims]",
    "base_bundle_sha256": "2b87b2241090c90508f26c8ca33129f7540922481a102359e99cf0adf00d10d6",
-   "base_bundle_note": "out/inputs/kernel.macho.trustcache, the 27.0.1 line's bundle; its own modules come from the k27 tree (a known gap)",
+   "base_bundle_note": "Standalone mode builds directly from the 27.3 IPSW trust caches + systemos-shims without needing a legacy 27.0.1 bundle",
    "sha256": "726c71ba25f8b6e515eee485742eb30a45db166a909a7edc7bc552ce4c6f8fc2"
   }
  },

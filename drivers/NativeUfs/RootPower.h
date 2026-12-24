@@ -54,6 +54,17 @@ static UfsPowerStatus gPower;
 // A power child's refusal (NativeRamBlock: its store did not sync): the next suspend leaves the link up and logs it.
 static const char *volatile gPowerVeto = nullptr;
 
+// The power contract's UFS-side hooks (the driver defines the real ones; the host harness defines empty ones in
+// tests/UfsModel.h): the Data store's sync on the sleep's way down and its release on the wake, the CPU QoS
+// hold's quiesce and release around the sleep, the engine's manual-Hibern8 notice around a manual UIC hibernate
+// command, and the WriteBooster flags re-applied on the wake.
+static bool hostPowerStoreSuspend (void);
+static void hostPowerStoreResume (void);
+static void hostCpuQosQuiesce (void);
+static void hostCpuQosResume (void);
+static void hostManualHibern8Notify (bool on);
+static void hostRestoreWriteBooster (void);
+
 static constexpr uint32_t kDrainMs = 1000;           // commands admitted before the hold: they finish, or the suspend is aborted
 static constexpr unsigned kResumeAttempts = 5;
 static constexpr uint32_t kResumeBackoffMs[kResumeAttempts] = { 0, 10, 50, 200, 1000 };   // before each attempt
@@ -222,6 +233,7 @@ static bool hostSuspend (void)
   const uint64_t t0 = mach_absolute_time ();
   const char *step = "preconditions", *why = nullptr;
   bool linkTouched = false;
+  bool storeSuspended = false, qosQuiesced = false;   // the sleep's first two steps, undone in reverse on abort
   uint32_t drained = 0, tx = 0xffffffff;
   UfsAbort kind = UfsAbort::Precondition;
   gPower.abortKind = UfsAbort::None;
@@ -237,12 +249,19 @@ static bool hostSuspend (void)
                                                                                           : "the transport is not up";
   }
   if (why) goto aborted;
+  step = "store suspend";
+  if (!hostPowerStoreSuspend ()) { why = "the Data store refused the suspend sync"; kind = UfsAbort::Veto; goto aborted; }
+  storeSuspended = true;
+  step = "cpu qos";
+  hostCpuQosQuiesce ();
+  qosQuiesced = true;
   step = "queue hold";
   hostHoldSet (true);
   step = "drain";
   kind = UfsAbort::InFlight;
   if (!hostDrain (kDrainMs, &drained)) { why = "commands still running after 1000 ms"; goto release; }
   gPower.drainUs = drained * 1000ULL;
+  hostAsyncDisarmTimeout ();   // the engine's lazy watchdog off for the sleep; the wake's first command re-arms it
   if (read32 (gHost.hc, 0x58) || read32 (gHost.hc, 0x78)) { why = "a doorbell is set with the queue drained"; goto release; }
   kind = UfsAbort::Link;
   if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) { why = "the controller reports a fatal error"; goto release; }
@@ -271,15 +290,17 @@ static bool hostSuspend (void)
   if (!hostTxState (&tx, &why)) { IOLockUnlock (gHost.lock); goto restoreAhit; }
   gPower.txBefore = tx;
   if (tx != kTxHibern8) {
+    hostManualHibern8Notify (true);
     const uint64_t e0 = mach_absolute_time ();
     step = "Hibern8 enter";
     linkTouched = true;
     gPower.entered = true;
-    if (!hostLinkCommand (0x17, 0, &why)) { IOLockUnlock (gHost.lock); goto relink; }
+    if (!hostLinkCommand (0x17, 0, &why)) { hostManualHibern8Notify (false); IOLockUnlock (gHost.lock); goto relink; }
     step = "link state after the enter";
-    if (!hostTxState (&tx, &why)) { IOLockUnlock (gHost.lock); goto relink; }
-    if (tx != kTxHibern8) { why = "TX lane 0 is not in HIBERN8 after the enter"; IOLockUnlock (gHost.lock); goto relink; }
+    if (!hostTxState (&tx, &why)) { hostManualHibern8Notify (false); IOLockUnlock (gHost.lock); goto relink; }
+    if (tx != kTxHibern8) { why = "TX lane 0 is not in HIBERN8 after the enter"; hostManualHibern8Notify (false); IOLockUnlock (gHost.lock); goto relink; }
     gPower.enterUs = hostPowerMicros (mach_absolute_time () - e0);
+    hostManualHibern8Notify (false);
   } else {
     gPower.enterUs = 0;
   }
@@ -295,20 +316,30 @@ static bool hostSuspend (void)
   return true;
 
 relink:
-  // The link may be in Hibern8 (or between): bring it back as a wake does before the queue is released.
+  // The link may be in Hibern8 (or between): bring it back as a wake does before the queue is released, the
+  // exit's UHXS masked as a manual Hibern8's so it is not mistaken for an auto-hibernate error.
   gPower.lastStep = step;
   gPower.lastWhy = why;
   hostPowerLog ("suspend %u: %s FAILED: %s (IS %08x HCS %08x TX %x): bringing the link back", number, step, why,
                 read32 (gHost.hc, 0x20), read32 (gHost.hc, 0x30), tx);
+  hostManualHibern8Notify (true);
   if (!hostLinkRestore (number, "suspend undo")) {
+    hostManualHibern8Notify (false);
+    if (qosQuiesced) hostCpuQosResume ();
+    if (storeSuspended) hostPowerStoreResume ();
     hostLinkLost (number, "suspend undo");
     return false;
   }
+  hostManualHibern8Notify (false);
   goto release;
 restoreAhit:
   if (gPower.ahitSaved) hostWrite (0x18, gPower.ahitSaved);
 release:
   hostHoldSet (false);
+  // Undo the sleep's first two steps in reverse (the queue is released first): the QoS hold and the store's
+  // freeze come back, so an abort leaves neither stuck.
+  if (qosQuiesced) hostCpuQosResume ();
+  if (storeSuspended) hostPowerStoreResume ();
 aborted:
   ++gPower.aborts;
   gPower.abortKind = kind;
@@ -329,13 +360,21 @@ static bool hostResume (void)
   if (gPower.state != UfsPower::Suspended) return gPower.state == UfsPower::On;
   const unsigned number = gPower.suspends;
   const uint64_t t0 = mach_absolute_time ();
-  if (!hostLinkRestore (number, "resume")) {
+  // The wake's Hibern8 exit sets IS.UHXS: masked as a manual Hibern8's (and cleared on the way out) so the
+  // engine does not mistake it for an auto-hibernate error and start a fatal recovery mid-resume.
+  hostManualHibern8Notify (true);
+  const bool linkBack = hostLinkRestore (number, "resume");
+  hostManualHibern8Notify (false);
+  if (!linkBack) {
     hostLinkLost (number, "resume");
     return false;
   }
+  hostRestoreWriteBooster ();
   ++gPower.resumes;
   gPower.state = UfsPower::On;
   hostHoldSet (false);
+  hostCpuQosResume ();
+  hostPowerStoreResume ();
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "
                 "commands had waited) in %llu us", number, gPower.txBefore, gPower.txAfter, gPower.ahitSaved ? "on again" : "off",
                 (unsigned long long) (gHoldWaits - gPower.held), (unsigned long long) hostPowerMicros (mach_absolute_time () - t0));

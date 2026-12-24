@@ -206,20 +206,43 @@ if [ "${SKIP_MESA:-0}" != "1" ]; then
     local_mesa_tmp="${MESA_SRC}.tmp.$$"
     rm -rf "$local_mesa_tmp"
     mkdir -p "$local_mesa_tmp"
-    git init -q "$local_mesa_tmp"
-    git -C "$local_mesa_tmp" remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
-    git -C "$local_mesa_tmp" fetch -q --depth 1 origin "$MESA_PIN" || git -C "$local_mesa_tmp" fetch -q origin
-    git -C "$local_mesa_tmp" checkout -q --detach "$MESA_PIN"
-    git -C "$local_mesa_tmp" apply "$MESA_PATCH"
+    # Prefer the GitLab single-commit archive (one tarball, no clone negotiation); fall back to
+    # the git shallow fetch when the archive is unavailable. Both write the .mesa-pin marker the
+    # pin check below accepts when the tree has no git HEAD (the archive route).
+    if curl -fSL -o "$local_mesa_tmp/mesa.tar.gz" \
+         "https://gitlab.freedesktop.org/mesa/mesa/-/archive/$MESA_PIN/mesa-$MESA_PIN.tar.gz" &&
+       tar -xzf "$local_mesa_tmp/mesa.tar.gz" -C "$local_mesa_tmp" &&
+       [ -d "$local_mesa_tmp/mesa-$MESA_PIN" ]; then
+      mv "$local_mesa_tmp/mesa-$MESA_PIN" "$local_mesa_tmp/tree"
+      rm -f "$local_mesa_tmp/mesa.tar.gz"
+      ( cd "$local_mesa_tmp/tree" && patch -p1 -i "$MESA_PATCH" )
+    else
+      rm -rf "$local_mesa_tmp"
+      mkdir -p "$local_mesa_tmp/tree"
+      git init -q "$local_mesa_tmp/tree"
+      git -C "$local_mesa_tmp/tree" remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+      git -C "$local_mesa_tmp/tree" fetch -q --depth 1 origin "$MESA_PIN" || git -C "$local_mesa_tmp/tree" fetch -q origin
+      git -C "$local_mesa_tmp/tree" checkout -q --detach "$MESA_PIN"
+      git -C "$local_mesa_tmp/tree" apply "$MESA_PATCH"
+    fi
+    printf '%s\n' "$MESA_PIN" > "$local_mesa_tmp/tree/.mesa-pin"
     rm -rf "$MESA_SRC"
-    mv "$local_mesa_tmp" "$MESA_SRC"
+    mv "$local_mesa_tmp/tree" "$MESA_SRC"
+    rm -rf "$local_mesa_tmp"
   fi
   if [ ! -f "$MESA_SRC/src/meson.build" ]; then
     echo "[ERR] Missing patched Mesa source tree at MESA_SRC=$MESA_SRC (see metal-v2/MESA-PIN.md, or set AUTO_FETCH_MESA=1)." >&2
     exit 2
   fi
-  if [ "$(git -C "$MESA_SRC" rev-parse HEAD 2>/dev/null || true)" != "$MESA_PIN" ] ||
-     ! git -C "$MESA_SRC" apply --reverse --check "$MESA_PATCH"; then
+  mesa_pin_ok=false
+  if [ "$(git -C "$MESA_SRC" rev-parse HEAD 2>/dev/null || true)" = "$MESA_PIN" ]; then
+    mesa_pin_ok=true
+  elif [ "$(cat "$MESA_SRC/.mesa-pin" 2>/dev/null || true)" = "$MESA_PIN" ]; then
+    mesa_pin_ok=true
+  fi
+  if [ "$mesa_pin_ok" != true ] ||
+     ! { git -C "$MESA_SRC" apply --reverse --check "$MESA_PATCH" 2>/dev/null ||
+         patch -p1 --dry-run -R -d "$MESA_SRC" -i "$MESA_PATCH" >/dev/null 2>&1; }; then
     echo "[ERR] Expected the exact pinned checkout plus the F1 Mesa patch. See metal-v2/MESA-PIN.md." >&2
     exit 2
   fi

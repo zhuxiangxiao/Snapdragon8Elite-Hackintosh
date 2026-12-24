@@ -18,7 +18,15 @@ typedef BOOL (^PianoCameraSetter)(id camera, NSString *domain);
 
 static NSArray<NSString *> *targetDomains(void)
 {
-  return @[@"com.apple.PhotoBooth", @"com.apple.QuickTimePlayerX"];
+  return @[
+    @"com.apple.PhotoBooth",
+    @"com.apple.QuickTimePlayerX",
+    @"ryo.RecognizeMe",
+    @"com.apple.FaceTime",
+    @"com.apple.Safari",
+    @"com.google.Chrome",
+    @"us.zoom.xos",
+  ];
 }
 
 static NSString *historyKey(NSString *domain)
@@ -195,10 +203,18 @@ static NSString *receiptPath(void)
       @"Library/Application Support/PianoCamera/camera-default.plist"];
 }
 
+static BOOL receiptSchemaValid(id value)
+{
+  if (![value isKindOfClass:NSDictionary.class] || ![value[@"format"] isEqual:@1] ||
+      ![value[@"frontUID"] isEqual:PIANO_FRONT_ID] || ![value[@"targets"] isKindOfClass:NSArray.class]) return NO;
+  for (id entry in value[@"targets"])
+    if (![entry isKindOfClass:NSString.class]) return NO;
+  return YES;
+}
+
 static BOOL receiptValid(id value)
 {
-  return [value isKindOfClass:NSDictionary.class] && [value[@"format"] isEqual:@1] &&
-      [value[@"frontUID"] isEqual:PIANO_FRONT_ID] && [value[@"targets"] isEqual:targetDomains()];
+  return receiptSchemaValid(value) && [value[@"targets"] isEqual:targetDomains()];
 }
 
 static BOOL saveReceipt(NSString *path)
@@ -230,8 +246,8 @@ int main(int argc, const char **argv)
       // The descriptor deliberately remains open until exit, including through readback.
       if (!explicitSelection && [NSFileManager.defaultManager fileExistsAtPath:path]) {
         id receipt = [NSDictionary dictionaryWithContentsOfURL:[NSURL fileURLWithPath:path] error:NULL];
-        if (!receiptValid(receipt)) { puts("CMIO_CAMERA_DEFAULT_BAD_RECEIPT"); return 1; }
-        puts("CMIO_CAMERA_DEFAULT_ALREADY_APPLIED"); return 0;
+        if (!receiptSchemaValid(receipt)) { puts("CMIO_CAMERA_DEFAULT_BAD_RECEIPT"); return 1; }
+        if (receiptValid(receipt)) { puts("CMIO_CAMERA_DEFAULT_ALREADY_APPLIED"); return 0; }
       }
     }
     Class preferences = NSClassFromString(@"AVCaptureProprietaryDefaultsSingleton");

@@ -220,6 +220,8 @@ typedef struct {
     uint64_t fail;   /* the first leaf not written when the commit stopped */
     size_t leaves;
     uint64_t l2_blocks;
+    size_t tables_new;      /* table pages this map linked (a promotion may hand one back, so the total is not a counter delta) */
+    uint64_t l2_promotions; /* kept-empty L3 tables this map promoted to L2 2 MiB blocks */
 } Commit;
 static int refill_run(Commit *x)
 {
@@ -246,10 +248,12 @@ static void give_back(Commit *x,volatile uint64_t *table,uint64_t physical,unsig
     if(level<3)for(unsigned i=0;i<512;++i)if(table[i]) {
         if(is_l2_block(s,level,table[i]))continue;
         volatile uint64_t *child=table_at(s,table[i]);
-        if(child)give_back(x,child,table[i]&PA_MASK,level+1);
+        if(child) {if(x->tables_new)--x->tables_new;give_back(x,child,table[i]&PA_MASK,level+1);}
     }
     count_drop(s,level);reservation_push_front(x->r,physical,table);
 }
+static int table_empty(Space *s,const volatile uint64_t *table);   /* defined below; the promotion check needs it */
+
 /* Bottom up: a new table is filled and published (at the end of its own walk) before the descriptor linking it is written; each
  * changed table page is published once, after its last store. */
 static ArmSmmu4KStatus commit_walk(Commit *x,volatile uint64_t *table,unsigned level,uint64_t lo,uint64_t hi)
@@ -273,8 +277,29 @@ static ArmSmmu4KStatus commit_walk(Commit *x,volatile uint64_t *table,unsigned l
             if(entry) {
                 volatile uint64_t *child=table_at(s,entry);
                 if(!child) {x->fail=va;status=ArmSmmu4KStateMismatch;break;}
-                status=commit_walk(x,child,level+1,va,end);
-                if(status)break;
+                if(level==2 && s->allow_2m_blocks && s->bbm_sync && (va&(BLOCK-1))==0 && (end-va)==BLOCK) {
+                    if(refill_run(x)) {x->fail=va;status=ArmSmmu4KBadRange;break;}
+                    if(x->run_left>=BLOCK && (x->run_physical&(BLOCK-1))==0 && table_empty(s,child)) {
+                        /* Kept-empty L3 -> L2 2 MiB block, ARMv8 Break-Before-Make: break (clear the
+                         * table descriptor and publish it), sync the walk caches, hand the empty L3
+                         * page back, then make the block (published at the end of this walk). */
+                        const uint64_t old_l3_pa=entry&PA_MASK;
+                        table[index]=0;++s->counters.descriptor_writes;
+                        if(publish(s,table))return ArmSmmu4KIoError;
+                        if(s->bbm_sync(s->bbm_cookie,va)) {s->poisoned=1;return ArmSmmu4KIoError;}
+                        count_drop(s,3);s->pages.release(s->pages.cookie,old_l3_pa,child);++s->counters.released;
+                        table[index]=(x->run_physical&BLOCK_PA_MASK)|x->block_bits;
+                        ++s->counters.descriptor_writes;
+                        x->run_physical+=BLOCK;x->run_left-=BLOCK;x->offset+=BLOCK;x->remaining-=BLOCK;
+                        x->leaves+=BLOCK_PAGES;++x->l2_blocks;++x->l2_promotions;wrote=1;
+                    } else {
+                        status=commit_walk(x,child,level+1,va,end);
+                        if(status)break;
+                    }
+                } else {
+                    status=commit_walk(x,child,level+1,va,end);
+                    if(status)break;
+                }
             } else if(level==2 && s->allow_2m_blocks && (va&(BLOCK-1))==0 && (end-va)==BLOCK) {
                 if(refill_run(x)) {x->fail=va;status=ArmSmmu4KBadRange;break;}
                 if(x->run_left>=BLOCK && (x->run_physical&(BLOCK-1))==0) {
@@ -289,7 +314,7 @@ static ArmSmmu4KStatus commit_walk(Commit *x,volatile uint64_t *table,unsigned l
                     zero_page(child);count_take(s,level+1);
                     status=commit_walk(x,child,level+1,va,end);
                     if(status) {give_back(x,child,physical,level+1);break;}
-                    table[index]=physical|3u;++s->counters.descriptor_writes;wrote=1;
+                    table[index]=physical|3u;++s->counters.descriptor_writes;++x->tables_new;wrote=1;
                 }
             } else {
                 uint64_t physical;
@@ -298,7 +323,7 @@ static ArmSmmu4KStatus commit_walk(Commit *x,volatile uint64_t *table,unsigned l
                 zero_page(child);count_take(s,level+1);
                 status=commit_walk(x,child,level+1,va,end);
                 if(status) {give_back(x,child,physical,level+1);break;}
-                table[index]=physical|3u;++s->counters.descriptor_writes;wrote=1;
+                table[index]=physical|3u;++s->counters.descriptor_writes;++x->tables_new;wrote=1;
             }
             va=end;
         }
@@ -349,11 +374,10 @@ ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t
     status=need_walk(s,s->root,s->start_level,iova,iova+bytes,&need,&s->counters.descriptor_reads);
     if(status) {++s->counters.refusals;return status;}
     if(need>r->pages) {++s->counters.refusals;return ArmSmmu4KCapacity;}
-    const uint64_t tables_before=s->counters.table_pages;
-    Commit x={s,r,runs,ArmSmmu4KPagedLeaf(attrs,0),ArmSmmu4KPagedBlock(attrs,0),0,0,0,bytes,UINT64_C(1)<<s->config.output_bits,iova,0,0};
+    Commit x={s,r,runs,ArmSmmu4KPagedLeaf(attrs,0),ArmSmmu4KPagedBlock(attrs,0),0,0,0,bytes,UINT64_C(1)<<s->config.output_bits,iova,0,0,0,0};
     status=commit_walk(&x,s->root,s->start_level,iova,iova+bytes);
     ++s->generation;
-    plan->tables_new=(size_t)(s->counters.table_pages-tables_before);
+    plan->tables_new=x.tables_new;
     if(status==ArmSmmu4KIoError)return status;
     if(status) {
         if(x.fail>iova) {
@@ -367,6 +391,7 @@ ArmSmmu4KStatus ArmSmmu4KPagedMap(Space *s,Reservation *r,uint64_t iova,uint64_t
     ArmSmmu4KPagedCounters *c=&s->counters;
     c->leaves+=x.leaves;if(c->leaves>c->leaves_peak)c->leaves_peak=c->leaves;
     c->l2_blocks+=x.l2_blocks;if(c->l2_blocks>c->l2_blocks_peak)c->l2_blocks_peak=c->l2_blocks;
+    c->l2_promotions+=x.l2_promotions;
     ++c->maps;
     plan->kind=ArmSmmu4KPagedTlbNone;plan->leaves=x.leaves;plan->iova=iova;plan->pages=bytes/PAGE;
     return ArmSmmu4KSuccess;

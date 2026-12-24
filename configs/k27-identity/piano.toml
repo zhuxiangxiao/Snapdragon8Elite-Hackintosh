@@ -1,6 +1,6 @@
 # Identity A (docs/identity.md section 4): an identity of this hardware's own, no Apple model identifier. Applied to a built ADT by
 # tooling/adt/set-identity.py (PIANO_IDENTITY=piano in tooling/k27/build-native-image.sh, DESK_IDENTITY=piano in
-# tooling/k27/build-desktop-images.sh); RAM test images only until a boot has passed docs/identity.md section 6.
+# tooling/k27/build-native-image.sh); RAM test images only until a boot has passed docs/identity.md section 6.
 #
 # Only the values userland reads as the model (docs/identity.md section 2): no kext in the native collection matches on them, and the
 # kernel-side values (chip-id, /chosen, /defaults vmm-present, serial-number) stay configs/k27-adt.toml's. product-name,

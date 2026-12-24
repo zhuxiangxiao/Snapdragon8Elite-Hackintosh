@@ -702,7 +702,7 @@ def main():
         for name in too_big:
             (a.out / name).unlink()
         raise SystemExit(f'{", ".join(f"{n} ({b} bytes)" for n, b in too_big.items())}: larger than {IMAGE_MAX_BYTES} bytes '
-                         '(PIANO_IMAGE_MAX_BYTES), which does not leave ABL; removed. A smaller seed (tooling/k27/compact-seed.py), '
+                         '(PIANO_IMAGE_MAX_BYTES), which does not leave ABL; removed. A smaller seed (PIANO_USERLAND_COMPACT=1 in tooling/userland/stage.py), '
                          'kernel collection or firmware addon.')
 
 

@@ -62,7 +62,8 @@ static IOReturn recordTransport (IOReturn result, uint32_t ocs)
 }
 // Polling port: no completion interrupt.
 static uint32_t hostCompletionCount (unsigned) { return 0; }
-static bool hostInterruptMode () { return false; }
+static bool gTestIrqMode = false;
+static bool hostInterruptMode () { return gTestIrqMode; }
 static void hostWaitCompletion (unsigned, uint32_t, uint64_t) { IODelay (2); }
 // Map a test stage when requested. The default tests still use the slot bounce area.
 static const void *gTestDmaStage;

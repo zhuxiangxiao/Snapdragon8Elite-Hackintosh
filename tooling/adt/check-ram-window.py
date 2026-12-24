@@ -16,6 +16,20 @@ from pathlib import Path
 
 DEVICE = Path(__file__).resolve().parents[2]
 RUN = (0x8c0000000, 0xe00000000)           # 9/13/21 GiB tiers on the 24 GiB board
+RUN_ADOPTED = (0x880000000, 0xe00000000)          # the 22 GiB adopted window on the 24 GiB board
+ADOPTED_WINDOW_MAX = 0x580000000                  # DARWIN_WINDOW_MAX after darwinboot 0005
+REGION0_BASE, REGION0_END = 0x80000000, 0x100000000
+# Region1's three hard-coded holes (not 2 MiB aligned; the adopted window is
+# allocated around them and XNU excludes them).
+REGION1_HOLES = ((0x8af6fd000, 0x8b0000000), (0x8b5500000, 0x8b5700000),
+                 (0x8b7500000, 0x8c0000000))
+# Region0's static black list (mirrors MemoryAdoption.h's DarwinPianoRegion0Blacklist):
+# the boot artifacts and firmware carves never adopted.
+REGION0_BLACKLIST = (
+    (0x80000000, 0x89e00000), (0x9b000000, 0x9ee00000), (0xa3400000, 0xa7000000),
+    (0xb8000000, 0xbd980000), (0xd4e00000, 0xd4f00000), (0xd7f00000, 0xd8000000),
+    (0xd8000000, 0xe3800000), (0xf3800000, 0x100000000),
+)
 BLOCK = 0x200000
 WINDOW_TIERS = (0x240000000, 0x340000000, 0x540000000)
 DARWIN_WINDOW_MAX, OLD_MAX = WINDOW_TIERS[-1], 0x200000000
@@ -25,8 +39,30 @@ VALID_ADT_TIERS = tuple(value - BLOCK for value in WINDOW_TIERS)
 
 def valid_window(request, bound=DARWIN_WINDOW_MAX):
     """True when an ADT request fits the FD bound and the supported aligned size range."""
-    return (request % BLOCK == 0 and 0x10000000 <= request <= DARWIN_WINDOW_MAX and
+    return (request % BLOCK == 0 and 0x10000000 <= request <= bound and
             request <= bound)
+
+
+
+def validate_region0_outside_runs(runs, reserved_envelope=()):
+    """True when every (base, size) candidate run is 4 KiB aligned, inside
+    [REGION0_BASE, REGION0_END), and overlaps neither the static black list nor the
+    optional live DT /reserved-memory envelope (0 bytes)."""
+    for base, size in runs:
+        if size == 0:
+            continue
+        if base % 0x1000 or size % 0x1000:
+            return False
+        if base < REGION0_BASE or base + size > REGION0_END:
+            return False
+        end = base + size
+        for lo, hi in REGION0_BLACKLIST:
+            if lo < end and base < hi:
+                return False
+        for lo, hi in reserved_envelope:
+            if lo < end and base < hi:
+                return False
+    return True
 
 
 def load(name, path):
@@ -46,7 +82,13 @@ def chosen(adt_path):
             values = {k: named[k] for k in keys if k in named}
             if not all(k in values for k in keys[:2]) or any(len(v) != 8 for v in values.values()):
                 raise ValueError(f'{adt_path}: missing or invalid /chosen DRAM window properties')
-            return {k: struct.unpack('<Q', v)[0] for k, v in values.items()}
+            out = {k: struct.unpack('<Q', v)[0] for k, v in values.items()}
+            excluded = named.get('darwinboot-memory-excluded')
+            if excluded is not None:
+                if len(excluded) != 256:
+                    raise ValueError(f'{adt_path}: /chosen darwinboot-memory-excluded is not 256 bytes')
+                out['adopted'] = True
+            return out
     raise ValueError(f'{adt_path}: no /chosen')
 
 
@@ -100,8 +142,11 @@ def main():
         sys.exit(str(error))
     request = c.get('darwinboot-memory-size', 0x10000000)
     dram = (c['dram-base'], c['dram-base'] + c['dram-size'])
-    start = (RUN[0] + BLOCK - 1) // BLOCK * BLOCK + (base & (BLOCK - 1))
-    avail = RUN[1] - start
+    adopted = c.get('adopted', False)
+    run = RUN_ADOPTED if adopted else RUN
+    window_max = ADOPTED_WINDOW_MAX if adopted else DARWIN_WINDOW_MAX
+    start = (run[0] + BLOCK - 1) // BLOCK * BLOCK + (base & (BLOCK - 1))
+    avail = run[1] - start
     if avail >= request:
         window = request
     elif request > OLD_MAX and avail // BLOCK * BLOCK >= OLD_MAX:
@@ -113,7 +158,7 @@ def main():
         bound = load('persist_common', DEVICE / 'tooling/persist/common.py').fd_ram_window(a.fd)
     regions = (start + window - 1) // (1 << 30) - start // (1 << 30) + 1 if window else 0
     problems = []
-    if not valid_window(request, DARWIN_WINDOW_MAX):
+    if not valid_window(request, window_max):
         problems.append(f'request {request:#x} is outside DarwinBoot\'s bound or not in 2 MiB steps')
     if request > bound:
         problems.append(f'request {request:#x} is past the FD\'s DarwinBoot bound {bound:#x}: that DarwinBoot refuses the ADT')

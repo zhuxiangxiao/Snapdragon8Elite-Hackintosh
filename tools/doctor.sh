@@ -1,5 +1,5 @@
 #!/bin/sh
-# doctor.sh — read-only pre-flight checker for TASK-REPRO-001.
+# doctor.sh — read-only pre-flight checker for pure-Linux builds and flashing.
 #
 # Verifies host OS/arch, Python 3, adb, fastboot, Docker/Podman, git, free
 # disk space, and the presence of the reproducibility inputs, then runs
@@ -73,13 +73,13 @@ if [ "$MODE" = all ] || [ "$MODE" = flash ]; then
     done
 fi
 
-# --- Linux/macOS build toolchain (--mode build) ---------------------------
+# --- Pure-Linux build toolchain (--mode build) ----------------------------
 if [ "$MODE" = build ]; then
-    for tool in clang meson ninja bison flex dtc mcopy; do
+    for tool in clang meson ninja bison flex dtc mcopy nasm iasl 7z sgdisk losetup; do
         if command -v "$tool" >/dev/null 2>&1; then
             pass "$tool: $(command -v "$tool")"
         else
-            warn "$tool not found — needed for full Linux builds (or use container/Containerfile)"
+            warn "$tool not found — needed for full pure-Linux builds (run tooling/linux/install-host-deps.sh)"
         fi
     done
     lld_path=$(piano_find_darwin_lld 2>/dev/null || true)
@@ -89,10 +89,42 @@ if [ "$MODE" = build ]; then
         warn "ld64.lld not found — install lld (needed for Metal V2 arm64e bundle)"
     fi
     TOOLCHAIN="${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}"
-    if [ -x "$TOOLCHAIN/llvm/bin/clang" ] && [ -x "$TOOLCHAIN/CommandLineTools/usr/bin/ld" ]; then
-        pass "UNIXNU_TOOLCHAIN: $TOOLCHAIN"
+    for bin_name in ipsw lzfse; do
+        found=""
+        for cand in "$(command -v "$bin_name" 2>/dev/null || true)" "$TOOLCHAIN/bin/$bin_name" "/usr/local/bin/$bin_name"; do
+            if [ -n "$cand" ] && [ -x "$cand" ]; then found="$cand"; break; fi
+        done
+        if [ -n "$found" ]; then
+            pass "$bin_name: $found"
+        else
+            warn "$bin_name not found — needed for pure-Linux IPSW AEA / kernelcache unpack"
+        fi
+    done
+    mkapfs_found=""
+    for cand in "$(command -v mkapfs 2>/dev/null || true)" /sbin/mkapfs /usr/sbin/mkapfs /usr/local/sbin/mkapfs; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then mkapfs_found="$cand"; break; fi
+    done
+    if [ -n "$mkapfs_found" ]; then
+        pass "mkapfs: $mkapfs_found"
     else
-        warn "UNIXNU_TOOLCHAIN not initialized at $TOOLCHAIN — run UniXNU setup-toolchain.py or use container/Containerfile"
+        warn "mkapfs not found — install apfsprogs for pure-Linux APFS SystemOS / Data seed creation"
+    fi
+    if [ "$OS" = Linux ]; then
+        if grep -q '^apfs ' /proc/modules 2>/dev/null || modinfo apfs >/dev/null 2>&1; then
+            pass "apfs kernel module: available (apfs-dkms)"
+        else
+            warn "apfs kernel module not found — install apfs-dkms + linux-headers-\$(uname -r)"
+        fi
+    fi
+    if [ -x "$TOOLCHAIN/llvm/bin/clang" ] && [ -x "$TOOLCHAIN/CommandLineTools/usr/bin/ld" ]; then
+        ld_ver=$("$TOOLCHAIN/CommandLineTools/usr/bin/ld" -v 2>&1 | head -n 3 || true)
+        if printf '%s\n' "$ld_ver" | grep -q 'ld64-609'; then
+            fail "UNIXNU_TOOLCHAIN ld is legacy ld64-609 (must be ld64-956.6 from UniXNU setup-toolchain.py)"
+        else
+            pass "UNIXNU_TOOLCHAIN: $TOOLCHAIN"
+        fi
+    else
+        warn "UNIXNU_TOOLCHAIN not initialized at $TOOLCHAIN — run tooling/linux/install-host-deps.sh or use container/Containerfile"
     fi
 fi
 

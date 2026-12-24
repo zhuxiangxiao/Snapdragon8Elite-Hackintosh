@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# On the tablet, from the seed's boot job (tooling/k27/stage-boot-run.py --file / --boot-run; docs/power.md 1.2): for an unattended
+# On the tablet, from the seed's boot job (staged via tooling/userland/stage.py; docs/power.md 1.2): for an unattended
 # native run, print to the kernel console (/dev/console: console_write, so the pstore mailbox and the USB console get it without
 # stderr-log) what the idle CPU load is made of:
 #   - the launchd jobs and overrides whose labels match PATTERN (which jobs run, under which label, and which are disabled);

@@ -34,6 +34,8 @@ struct Model {
   std::function<void (uintptr_t)> onSleep;     // a thread would sleep on this event: the test plays the other thread
   // Optional backing media for READ(10), WRITE(10) and SYNCHRONIZE CACHE. Data uses the slot's bounce buffer.
   std::function<void (uint8_t lun, const uint8_t *cdb, uint8_t *data)> onBlockCommand;
+  // The async engine's zero-copy batch submit hook (hostAsyncStoreSubmit): null keeps the poll-only default.
+  std::function<bool (const UfsSlot &, uint8_t, bool, uint64_t, uint32_t, unsigned, void (*) (void *, int, bool), void *, bool)> onAsyncStoreSubmit;
   // UniXNU-piano 2026-11-25 (RootDevice.h): the device's query state. Flags and attributes by IDN (index 0); a set bit of
   // queryRefused answers that IDN with response code 0xF5 (invalid IDN); flagSticky: SET FLAG answers success but the flag stays 0.
   std::array<uint32_t, 64> flags {}, attrs {};
@@ -263,6 +265,8 @@ static void reset (Fault f = Fault::None)
 {
   m = Model {};
   m.fault = f;
+  gTestIrqMode = false;
+  m.onAsyncStoreSubmit = nullptr;
   m.attrs[2] = 0x11;                 // bCurrentPowerMode: active
   reg (0x00) = (1U << 23) | 0x1f;   // CAP: auto-hibernate, 32 request slots
   reg (0x34) = 1;                    // HCE
@@ -285,3 +289,26 @@ static void assertQuarantined ()
   assert (m.writes == oldWrites && m.releases == oldReleases);
   assert (!memcmp (old.data (), memory, sizeof (memory)));
 }
+
+// The async engine and power hooks (RootCommands.h and RootPower.h declare them; the driver defines the real
+// ones): empty here (hostAsyncStoreSubmit forwards to the model's optional onAsyncStoreSubmit when set), so the
+// harness's poll path and the suspend/resume run exactly as before by default -- the hooks are never reached
+// unless a test sets gTestIrqMode and the model's callback.
+static bool hostAsyncSubmitDirect (const UfsSlot &, uint64_t) { return false; }
+static bool hostAsyncWaitDirect (const UfsSlot &, uint64_t, uint32_t *, IOReturn *, bool *) { return false; }
+static void hostCpuQosBegin () {}
+static void hostCpuQosEnd () {}
+static bool hostAsyncStoreSubmit (const UfsSlot &slot, uint8_t opcode, bool fua, uint64_t lba, uint32_t blocks, unsigned prds,
+                                  const void *, void (*done) (void *, int, bool), void *ctx, bool interrupt)
+{
+  return m.onAsyncStoreSubmit ? m.onAsyncStoreSubmit (slot, opcode, fua, lba, blocks, prds, done, ctx, interrupt) : false;
+}
+static bool hostRecoverOwner () { return false; }   // the harness is never the error handler's thread
+static bool hostAsyncOwned () { return false; }     // the harness runs the poll ring only
+static bool hostPowerStoreSuspend () { return true; }
+static void hostPowerStoreResume () {}
+static void hostCpuQosQuiesce () {}
+static void hostCpuQosResume () {}
+static void hostAsyncDisarmTimeout () {}   // the engine's lazy watchdog (the harness has none)
+static void hostManualHibern8Notify (bool) {}
+static void hostRestoreWriteBooster () {}

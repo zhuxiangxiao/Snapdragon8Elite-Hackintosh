@@ -230,6 +230,10 @@ static inline void NativeAdrenoAllocRefusalLine(char *line,size_t size,const Nat
                  u64(r.b),code?" ":"",code?code:"",u64(r.c));
         break;
     }
+    case NativeAdrenoAllocWhyAllocCap:
+        snprintf(line,size,"%s refused: %s wired cap, %llu MiB held + %llu MiB > %llu MiB",what,r.d?"global":"process",mib(r.b),mib(r.a),
+                 mib(r.c));
+        break;
     default: snprintf(line,size,"%s refused: no reason recorded",what);break;
     }
 }

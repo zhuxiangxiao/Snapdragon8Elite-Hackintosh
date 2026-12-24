@@ -121,14 +121,14 @@ PROFILES = {
         'args': ['piano-gpu=2', 'piano-gpu-delay=20', 'panic_on_crash_disabled=1', 'piano-usb=2', 'piano-usb-hid=1',
                  # docs/drivers/gpu-userspace.md: a long full-panel pass at the login transition is no hang (2 s was too short)
                  'piano-gpu-hang-ms=10000',
-                 # the desk images' input drivers (tooling/k27/build-desktop-images.sh PROFILE), each a level that ran on the tablet
+                 # the desk images' input drivers, each a level that ran on the tablet
                  'piano-keyboard=2', 'piano-keyboard-gestures=1', 'piano-backlight=2', 'piano-backlight-keys=1', 'piano-touch=2',
                  'piano-wifi-native-boot=1'],
         'vmm_present': 0,
         'kexts': ['com.unixnu.driver.PianoA830', 'com.unixnu.driver.PianoPower', 'com.unixnu.driver.PianoDwc3',
                   'com.unixnu.driver.PianoKeyboard', 'com.unixnu.driver.PianoTouch', 'com.unixnu.driver.PianoBacklight'],
         'kexts_absent': ['com.unixnu.driver.NativeSoftGpu'],
-        # the fixes those drivers need on the desktop (the desk images' own checks, build-desktop-images.sh): a collection without
+        # the fixes those drivers need on the desktop: a collection without
         # one is refused, since its driver is on in this profile
         'kc_markers': [
             (b'a frame read only when the controller announces it', 'PianoTouch\'s announced-frame rule (the watchdog loop of desk1, '
@@ -206,7 +206,7 @@ def check_trust(a, trust, base=None, resumes=False):
     if missing:
         loud(f'{len(missing)} CDHash(es) of the installed trust cache ({installed.name}) are NOT in this ESP\'s trust cache. If the '
              'store is self-contained (flattened), it keeps the installed /Library/GPUBundles plugin, which would then no longer load '
-             '(WindowServer crash loop). Stage this seed\'s plugin with tooling/k27/stage-soft-metal.py --trust <the installed trust '
+             '(WindowServer crash loop). Stage this seed\'s plugin with tooling/userland/stage.py --trust <the installed trust '
              'cache> (its modules are kept), or build this ESP with --trust <the installed trust cache>')
     return {'installed_trust': str(installed), 'missing_cdhashes': len(missing)}
 

@@ -9,7 +9,7 @@ Scans every 4 KiB block for file-system B-tree leaf nodes (APFS object type btre
 directory entries whose name starts with PREFIX: the inode's BSD flags (UF_COMPRESSED 0x20), its com.apple.decmpfs header
 (compression type, uncompressed size) and the size of its com.apple.ResourceFork stream (where the compressed bytes of the even
 types live). Prints one line per file (--all; else the first 8 and the totals) and the totals: what the kernel reads (compressed)
-and what it decompresses. Stale copy-on-write nodes are read too: fine for a freshly made image (make-systemos.sh's output).
+and what it decompresses. Stale copy-on-write nodes are read too: fine for a freshly made image (make-systemos-linux.sh's output).
 decmpfs types: 3/4 zlib, 7/8 LZVN, 9/10 uncompressed, 11/12 LZFSE, 13/14 LZBITMAP (odd: data in the xattr, even: in the resource fork).
 """
 import argparse
