@@ -2670,7 +2670,7 @@
     {
       "path": "pins/installer.lock.toml",
       "old_sha256": null,
-      "new_sha256": "b3f22c7f9f6ad140d771c076842f4c12a999d84ddfc16dab32351254badcbe25",
+      "new_sha256": "18b45d56a38788fd8782189eefb09b13b7526391429819aed09942045b851b60",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -3838,7 +3838,7 @@
     {
       "path": "tools/tests/test_installer_m0_firmware.py",
       "old_sha256": null,
-      "new_sha256": "b122c4f5249c1e8a54ed4a1b31e23f85eb9c1659bfd8481b20eca4384d01423e",
+      "new_sha256": "b8908a32bddc212bb96d9740d6822d5203ce22c22513622b9f27b4be9782bea5",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"

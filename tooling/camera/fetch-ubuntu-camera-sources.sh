@@ -54,7 +54,7 @@ while read -r path want; do
     if [ -n "${PIANO_UBUNTU_KERNEL:-}" ]; then
       cp "$PIANO_UBUNTU_KERNEL/$path" "$dest.part"
     else
-      curl -fsS -m 120 -o "$dest.part" "https://raw.githubusercontent.com/$REPO/$COMMIT/$path"
+      curl -fsS --retry 5 --retry-delay 2 --retry-all-errors -m 120 -o "$dest.part" "https://raw.githubusercontent.com/$REPO/$COMMIT/$path"
     fi
     mv "$dest.part" "$dest"
   fi

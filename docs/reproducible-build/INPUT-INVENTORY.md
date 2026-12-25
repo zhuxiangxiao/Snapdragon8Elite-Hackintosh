@@ -999,7 +999,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - **Class A/B Installer Initramfs External Pins (`pins/installer.lock.toml`, zero binaries in Git; Ubuntu `noble` arm64 `.deb`s, `ipsw` `v3.1.763`, `avbtool` `1.3.0`, and `xiaomipad-8pro-mainline` `v1.6.7` boot zip SHA-256 digests populated; remaining compiled/extracted binary hashes filled on Linux build host)**:
   - `xiaomipad-8pro-mainline` Linux `7.4` (`ref = v1.6.7`, commit `804841bd64b24bd43413d79a8b53fa06c73eb6ca`, `piano-ubuntu-v1.6.7-boot.zip` SHA-256 `1e14b0afbe35e693fcd7921c4de5e1f63a5232c2b692fc7fbe182a1931a9d679`): `Image`, `boot/piano-boot.dtb`, `linux-headers-7.4-piano.tar.zst`, `piano-thp`, `socinfo.ko`
   - `linux-apfs/linux-apfs-rw` (commit `9b5630a00531b96db73a3fee9dcae1011ed24ff6`, `apfs.ko`) & `linux-apfs/apfsprogs` (commit `b9c4cb404f88ffab6c4f260bbab29a8fb4784907`, `mkfs.apfs`, `apfsck`)
-  - Native `linux/arm64` ELF/Python tools: `blacktop/ipsw` (`v3.1.763`, SHA-256 `86565e70f600e0dd198ef7249896cf114259f2e6b8267f406356ec96fdd2124d`), `lzfse` (commit `e634ca58b4821f9f3d560cdc8df7f0277e17f700`), `avbtool.py` (`1.3.0`, SHA-256 `e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b`)
+  - Native `linux/arm64` ELF/Python tools: `blacktop/ipsw` (`v3.1.763`, SHA-256 `86565e70f600e0dd198ef7249896cf114259f2e6b8267f406356ec96fdd2124d`), `lzfse` (commit `e634ca58b4821d9f3d560cdc6df5dec02ffc93fd`), `avbtool.py` (`1.3.0`, SHA-256 `e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b`)
   - Ubuntu `24.04` (`noble`, `arm64`) `.deb`s (all 15 SHA-256 digests pinned): `busybox-static`, `gdisk`, `e2fsprogs`, `dosfstools`, `util-linux`, `device-tree-compiler`, `wpasupplicant`, `zstd`, `tar`, `cpio`, `ca-certificates`, `python3.12-minimal`, `libpython3.12-minimal`, `libpython3.12-stdlib`, `python3-cryptography`
 
 #### Updated & Added Source Files (`oss_audit_source_changes`, Class A, `committed`)
@@ -1134,7 +1134,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `metal-v2/patches/mesa/0001-mesa-85fda3b-darwin-a830-gen8.patch` | `0d684997e653510d6e32d2c436df189f3af1941c27fa65936b152a0094ed72ca` | `433cfec15d466ff035c483a012ac6160e8069001033e29a9d5109ca4f3472080` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `metal-v2/unixnu-nativemetal/linux-busybox/README.md` | `9cc1a560413fc503454b12d7a6297140aa9348e205db5ec8afa42bfab832120c` | `3eb2866d01e9b17c19b721333153a24e4265d1837cfc7e873d4dc0d1cf2a1abd` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `pins/installer-ui.lock.toml` | `null` (new) | `2dfb96eb93e6e5e310bd1750b14999d510cb587ba94e5e64bb0c7d246fef4b86` | `installer_img_feasibility` | A | committed |
-| `pins/installer.lock.toml` | `null` (new) | `b3f22c7f9f6ad140d771c076842f4c12a999d84ddfc16dab32351254badcbe25` | `installer_img_feasibility` | A | committed |
+| `pins/installer.lock.toml` | `null` (new) | `18b45d56a38788fd8782189eefb09b13b7526391429819aed09942045b851b60` | `installer_img_feasibility` | A | committed |
 | `scripts/fetch-pins.py` | `2634fac4c2ca19b26d9184ab93f2c538bdb9bf99c58143ecc9ea565bfe7138d2` | `a84c3b157fc6589f34535d51f733aaf109be4ea1a6ae963a4248a8013fbc20bc` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `tooling/adt/adt_extra_ram.py` | `0ffbd797dc59790824d7014d9b59c61a95c08bc36d5ceff61f5f7cc9f0616a02` | `622b70f758ca49efa21b0e2217996cbc3e7b7db20125c178e901d3cdfdd3234c` | `public-main` | A | committed |
 | `tooling/adt/check-ram-window.py` | `a5c20753231baf5964766476d1d4525424dc88b68ecf5a3cbb984c8ea5c77bc6` | `552ae61cd4193a805df8f33c711b27710763de3d53285c79732f4a0397e51069` | `public-main` | A | committed |
@@ -1280,7 +1280,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `tools/tests/test_installer_boot_slot.py` | `null` (new) | `08628fe993f9f81c773637343cbe47f306b15b494967fa79c5a1815dd9f7f1b3` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_installer_extract.py` | `null` (new) | `c1703793b7a861a6d67262a95368cec25d9c8a78c25d47cdc281cb3ad935fe43` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_installer_layout.py` | `null` (new) | `d407e1c869bed78ff4268c538fe2f479cc959a5edd6c50a9481a7ece488c9781` | `installer_img_feasibility` | A | committed |
-| `tools/tests/test_installer_m0_firmware.py` | `null` (new) | `b122c4f5249c1e8a54ed4a1b31e23f85eb9c1659bfd8481b20eca4384d01423e` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_installer_m0_firmware.py` | `null` (new) | `b8908a32bddc212bb96d9740d6822d5203ce22c22513622b9f27b4be9782bea5` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_installer_m1_apfs.py` | `null` (new) | `355e4d7c7d609ee4ed3a48fff53cb69f6b2af390409b0c9a779d8b2bd3289dae` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_installer_ui.py` | `null` (new) | `8426dd89049cbc84db5ffe2ced4d2564299df5235f494ac18064ce8e0e92979f` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_kc_gates.py` | `1c4ce38ed4854b30def038032de34aa9688664d61fd2f5b421007938078436dc` | `1ef1d9b11841d9c75186cb6653ac140a777927b8b29763cf6edd1c41221fa7ec` | `installer_img_feasibility` | A | committed |

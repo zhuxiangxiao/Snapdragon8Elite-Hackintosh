@@ -64,7 +64,7 @@ sha256 = "86565e70f600e0dd198ef7249896cf114259f2e6b8267f406356ec96fdd2124d"
 
 [tools.lzfse]
 repo = "https://github.com/lzfse/lzfse.git"
-commit = "e634ca58b4821f9f3d560cdc8df7f0277e17f700"
+commit = "e634ca58b4821d9f3d560cdc6df5dec02ffc93fd"
 arch = "linux/arm64"
 binary = "lzfse"
 sha256 = ""

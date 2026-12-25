@@ -251,7 +251,18 @@ class AdrenoRuntimeAndPinTests(unittest.TestCase):
             self.skipTest('no C++ compiler found')
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            host_inc = REPO / 'drivers/PianoA830/adreno830/tests/host-include'
+            host_inc = root / 'host-include'
+            (host_inc / 'IOKit').mkdir(parents=True)
+            (host_inc / 'IOKit/IOTypes.h').write_text(
+                '#pragma once\n'
+                '#include <stdint.h>\n'
+                'typedef int IOReturn;\n'
+                'enum {\n'
+                '    kIOReturnSuccess = 0,\n'
+                '    kIOReturnBadArgument = -536870206,\n'
+                '    kIOReturnIOError = -536870186,\n'
+                '};\n'
+            )
             test_cpp = root / 'test_validate_any.cpp'
             test_cpp.write_text(r'''
 #include "NativeAdrenoFirmware.h"
