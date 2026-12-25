@@ -36,20 +36,81 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang lld libssl-dev mtools zlib1g-dev ffmpeg device-tree-compiler zstd
 
-      - name: Repository Python unit tests & hygiene gates
+      - name: Python unit tests (core)
         run: |
-          python3 -m unittest discover -s tools/tests -v
+          LOG="$RUNNER_TEMP/unit-core.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
+          CORE_TESTS=$(ls -1 tools/tests/test_*.py | grep -vE 'test_installer_|test_release_assets')
+          python3 -m unittest $CORE_TESTS -v
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
+
+      - name: Python unit tests (installer & release)
+        run: |
+          LOG="$RUNNER_TEMP/unit-installer.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
+          python3 -m unittest tools/tests/test_installer_*.py tools/tests/test_release_assets.py -v
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
+
+      - name: OSS parity & KB sync
+        run: |
+          LOG="$RUNNER_TEMP/oss-parity-kb.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           python3 tools/check-oss-parity.py
           python3 tools/check-kb-sync.py
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
+
+      - name: Reproducible-build & clean-export buildability
+        run: |
+          LOG="$RUNNER_TEMP/repro-buildability.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           python3 tools/repro-check.py --public
           python3 tools/check-oss-buildability.py --ref HEAD
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
+
+      - name: Privacy scan & installer check-only gates
+        run: |
+          LOG="$RUNNER_TEMP/privacy-checkonly.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           BASE="$(git merge-base HEAD v0.7.4 2>/dev/null || git rev-parse HEAD~1)"
           python3 scripts/ci/privacy-scan.py --diff "$BASE"
           python3 tools/installer-build --check-only
           python3 tools/installer-pack --check-only
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: Driver & M0/M1 C/C++ host suites
         run: |
+          LOG="$RUNNER_TEMP/host-suites.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           python3 drivers/common/tests/run-firmware-tests.py
           "$CXX" -std=c++20 -fsanitize=address,undefined -Wall -Wextra -Werror \
             -I drivers/PianoTouch drivers/PianoTouch/tests/touch_host.cpp -o "$RUNNER_TEMP/touch_host"
@@ -61,11 +122,27 @@ jobs:
           bash drivers/NativeUfs/tests/run-tests.sh
           python3 -IB tooling/switch/test-switch-safety.py
           python3 tooling/persist/test-partition-safety.py
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: LVGL UI host build & headless screenshot regression
         run: |
+          LOG="$RUNNER_TEMP/lvgl-host.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           ./boot/installer/ui/build --host
           ls -la out/installer-ui/host/regression/screenshots
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: Upload headless LVGL UI screenshots
         uses: actions/upload-artifact@v4
@@ -91,6 +168,8 @@ jobs:
 
       - name: Build apfsprogs (host + arm64) & verify offline APFS Volume Group
         run: |
+          LOG="$RUNNER_TEMP/apfs-vg.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           APFS_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/installer.lock.toml","rb"))["tools"]["apfsprogs"]["commit"])')
           MOD_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/installer.lock.toml","rb"))["kernel"]["modules"]["apfs"]["commit"])')
 
@@ -123,10 +202,17 @@ jobs:
           git -C "$RUNNER_TEMP/linux-apfs-rw-src" fetch -q --depth 1 origin "$MOD_COMMIT"
           git -C "$RUNNER_TEMP/linux-apfs-rw-src" checkout -q --detach FETCH_HEAD
           for p in tooling/apfs-tools/patches/linux-apfs-rw/*.patch; do
-            git -C "$RUNNER_TEMP/linux-apfs-rw-src" apply --check "$p"
-            git -C "$RUNNER_TEMP/linux-apfs-rw-src" apply "$p"
+            git -C "$RUNNER_TEMP/linux-apfs-rw-src" apply --check "$PWD/$p"
+            git -C "$RUNNER_TEMP/linux-apfs-rw-src" apply "$PWD/$p"
           done
           bash tooling/apfs-tools/build-linux-apfs-rw.sh --kdir /tmp/kdir --src "$RUNNER_TEMP/linux-apfs-rw-src" --out "$RUNNER_TEMP/apfs-mod" --cross-compile aarch64-linux-gnu- --dry-run
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: Upload arm64 apfsprogs binaries
         uses: actions/upload-artifact@v4
@@ -162,11 +248,22 @@ jobs:
 
       - name: Cross-compile static ARM64 LVGL piano-installer-ui
         run: |
+          LOG="$RUNNER_TEMP/ui-arm64.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           python3 boot/installer/ui/build --arch arm64
           file out/installer-ui/arm64/piano-installer-ui
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: Fetch pinned upstream binaries, Ubuntu noble debs, and xiaomipad-8pro-mainline kernel/DTB
         run: |
+          LOG="$RUNNER_TEMP/fetch-installer-inputs.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           python3 - <<'PY'
           import hashlib, json, os, shutil, struct, subprocess, tarfile, tomllib, urllib.request, zipfile
           from pathlib import Path
@@ -403,9 +500,18 @@ jobs:
               print(f"=== modinfo {ko_name} ===\n{info_out.strip()}")
           PY
           fi
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: Pack and verify installer.img (<= 96 MiB + binary probe gate)
         run: |
+          LOG="$RUNNER_TEMP/pack-installer.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           mkdir -p "$RUNNER_TEMP/out"
           python3 tools/installer-build \
             --rootfs-dir "$RUNNER_TEMP/rootfs" \
@@ -415,6 +521,13 @@ jobs:
             --out "$RUNNER_TEMP/out/installer.img" \
             --allow-unpinned | tee "$RUNNER_TEMP/out/installer-build-report.json"
           (cd "$RUNNER_TEMP/out" && sha256sum installer.img > SHA256SUMS && cat SHA256SUMS)
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: Upload installer.img artifact
         uses: actions/upload-artifact@v4
@@ -448,39 +561,81 @@ jobs:
           python3 tooling/linux/extract-macos-sdk.py --fetch-apple-cdn --out /opt/unixnu-linux/sdks
           ls -la /opt/unixnu-linux/sdks/MacOSX.sdk
 
-      - name: Build XNU k27 native kernel, UEFI FD, selector.bin, and 29 decoupled kexts
+      - name: Configure release build environment
         run: |
-          export UNIXNU_RESEARCH="$RUNNER_TEMP/unixnu-research"
-          export WORK="$RUNNER_TEMP/ci"
-          export OUT="$WORK/out"
-          export K27_DIR="$UNIXNU_RESEARCH/k27-tree"
-          export MACOS_SDK="/opt/unixnu-linux/sdks/MacOSX.sdk"
-          export JOBS="$(nproc)"
-          mkdir -p "$OUT"
+          cat >>"$GITHUB_ENV" <<EOF
+          UNIXNU_RESEARCH=$RUNNER_TEMP/unixnu-research
+          WORK=$RUNNER_TEMP/ci
+          OUT=$RUNNER_TEMP/ci/out
+          K27_DIR=$RUNNER_TEMP/unixnu-research/k27-tree
+          PIANO_K27_TREE=$RUNNER_TEMP/unixnu-research/k27-tree
+          MACOS_SDK=/opt/unixnu-linux/sdks/MacOSX.sdk
+          JOBS=$(nproc)
+          ALLOW_HIGH_JOBS=1
+          EOF
+          mkdir -p "$RUNNER_TEMP/ci/out" "$RUNNER_TEMP/unixnu-research"
 
-          # 1. Camera sensor tables (generated from OSS script, never tracked in Git)
+      - name: Extract camera sensor tables
+        run: |
+          LOG="$RUNNER_TEMP/oss-camera-tables.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           bash tooling/camera/fetch-ubuntu-camera-sources.sh
           python3 tooling/camera/sensor-tables.py extract out/upstream/k data/camera
           python3 tooling/camera/sensor-tables.py manifest data/camera > data/camera/MANIFEST
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
-          # 2. XNU k27 native kernel
+      - name: Build XNU k27 native kernel
+        run: |
+          LOG="$RUNNER_TEMP/oss-k27-kernel.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           bash tooling/linux/bootstrap-k27-linux.sh
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
-          # 3. UEFI FD + selector.bin
+      - name: Fetch UEFI pins & build UEFI FD + selector.bin
+        run: |
+          LOG="$RUNNER_TEMP/oss-uefi-fd.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
+          python3 scripts/fetch-pins.py --only UniXNU,UniXNU-sm8750-common,Mu-Silicium,Device-Binaries,piano-uefi,uefi-sheng,DarwinBoot
           bash tooling/firmware/build-fd.sh
           LLVM_BIN="${LLVM_BIN:-/opt/unixnu-linux/llvm/bin}"
           make -C firmware/selector LLVM="$LLVM_BIN"
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
-          # 4. 29 decoupled native kexts (zero NativeRamBlock, runtime firmware mode)
+      - name: Build 29 decoupled native kexts
+        run: |
+          LOG="$RUNNER_TEMP/oss-kexts.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           PIANO_KEXT_PROFILE=usbhost-a2 PIANO_CI_NO_FIRMWARE=1 bash tooling/ci/build-kexts.sh
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: Build precompiled 4K-signed OSS userland (Metal V2, Status, Camera, CDSP/NPU, BT/DI)
         run: |
-          export UNIXNU_RESEARCH="$RUNNER_TEMP/unixnu-research"
-          export MACOS_SDK="/opt/unixnu-linux/sdks/MacOSX.sdk"
-          export ALLOW_HIGH_JOBS=1
-          export JOBS="$(nproc)"
-
+          LOG="$RUNNER_TEMP/oss-userland.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           bash metal-v2/build-bundle-f1-a830-debian.sh
           bash tooling/native/piano-status/build-piano-status.sh
           bash tooling/cdsp-npu/build.sh out/cdsp-npu
@@ -522,9 +677,18 @@ jobs:
               "--cmdline", "", "--kernel", str(kpath), "--output", str(out_uefi),
           ], check=True)
           PY
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: Package & verify pure-OSS Release bundle (tools/installer-pack)
         run: |
+          LOG="$RUNNER_TEMP/oss-pack.log"
+          cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           mkdir -p "$RUNNER_TEMP/release"
           python3 tools/installer-pack \
             --k273-tree "$RUNNER_TEMP/ci/k273-tree" \
@@ -550,6 +714,13 @@ jobs:
             exit 1
           fi
           (cd "$RUNNER_TEMP/release" && sha256sum piano-macos-release.tar.zst bundle/manifest.json bundle/release.json > SHA256SUMS && cat SHA256SUMS)
+          EOF
+          if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
+            cat "$LOG"
+            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            exit 1
+          fi
+          cat "$LOG"
 
       - name: Upload pure-OSS release bundle artifact
         uses: actions/upload-artifact@v4
