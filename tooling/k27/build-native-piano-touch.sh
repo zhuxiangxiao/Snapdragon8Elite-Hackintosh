@@ -81,11 +81,22 @@ if [ "$PRESERVE_FW_OBJ" != 1 ]; then
   cmp -s "$GEN.tmp" "$GEN" && rm -f "$GEN.tmp" || mv "$GEN.tmp" "$GEN"
 fi
 # The calibration: PIANO_TOUCH_CALIBRATION set (even empty) in the environment wins over ~/.config/piano/env.
+# If neither the environment nor ~/.config/piano/env sets PIANO_TOUCH_CALIBRATION and an existing unit calibration
+# header (kUnitCalibrationPresent = true) is already staged in $O/gen/PianoTouchCalibration.h, preserve it rather
+# than clobbering it with the linear-map fallback.
 CAL_ARGS=()
+SKIP_CAL_GEN=0
 if [ "${PIANO_TOUCH_CALIBRATION+set}" = set ]; then
   [ -n "$PIANO_TOUCH_CALIBRATION" ] && CAL_ARGS=("$PIANO_TOUCH_CALIBRATION") || CAL_ARGS=(--none)
+elif [ -f "$O/gen/PianoTouchCalibration.h" ] && grep -q 'kUnitCalibrationPresent = true;' "$O/gen/PianoTouchCalibration.h"; then
+  if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?PIANO_TOUCH_CALIBRATION=.+' "$HOME/.config/piano/env" 2>/dev/null; then
+    SKIP_CAL_GEN=1
+    echo "calibration: preserving existing unit calibration header at $O/gen/PianoTouchCalibration.h" >&2
+  fi
 fi
-python3 "$D/tooling/k27/gen-touch-calibration.py" --out "$O/gen/PianoTouchCalibration.h" ${CAL_ARGS[@]+"${CAL_ARGS[@]}"} >&2
+if [ "$SKIP_CAL_GEN" != 1 ]; then
+  python3 "$D/tooling/k27/gen-touch-calibration.py" --out "$O/gen/PianoTouchCalibration.h" ${CAL_ARGS[@]+"${CAL_ARGS[@]}"} >&2
+fi
 python3 "$P/tests/calibration_gen_test.py" >&2 || { echo "Error: calibration generator tests failed" >&2; exit 1; }
 python3 "$D/tooling/k27/gen-touch-calibration.py" --out "$O/host-tests/SyntheticCalibration.h" --name kSynthetic --invert-y none \
   "$P/tests/synthetic-calibration.json" 2> /dev/null

@@ -71,7 +71,15 @@ install_tree() {
   # An already-restricted bundle on the live root cannot be rm -rf'd: clear SF_RESTRICTED first (Darwin only).
   if [[ $ROOT == / && "$(uname)" == Darwin && -e $dst ]]; then chflags -R norestricted "$dst" 2>/dev/null || true; fi
   rm -rf "$dst"; cp -R "$src" "$dst"; chmod -R go-w "$dst"
-  if [[ $ROOT == / && "$(uname)" == Darwin ]]; then chown -R "root:$OWNER_GROUP" "$dst"; chflags -R restricted "$dst" 2>/dev/null || true; fi
+  if [[ $ROOT == / && "$(uname)" == Darwin ]]; then
+    chown -R "root:$OWNER_GROUP" "$dst"
+    chflags -R restricted "$dst" 2>/dev/null || true
+    # XNU 0078 (native_macos_gpu_bundle_vnode_allowed) requires /Library/GPUBundles itself to carry root:wheel + SF_RESTRICTED.
+    if [[ $dst == /Library/GPUBundles/* ]]; then
+      chown "root:$OWNER_GROUP" /Library/GPUBundles && chmod 755 /Library/GPUBundles
+      chflags restricted /Library/GPUBundles 2>/dev/null || true
+    fi
+  fi
   printf '%s\t%s\t%s\n' "$STAMP" "$label" "$(find "$dst" -type f -exec "${HASH_CMD[@]}" {} \; | "${HASH_CMD[@]}" | awk '{print $1}')" >> "$RECEIPT"
 }
 # Repo-checkout invocation: install the four base files from the tree beside the script.

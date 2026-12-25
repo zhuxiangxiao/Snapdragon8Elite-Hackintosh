@@ -123,6 +123,63 @@ for p in "$D"/k27/patches/k27/0*.patch; do
   KTAG=$num
 done
 cd "$T"
+# Ensure libArmDTPlatform.a linked into the 27.3 kernel carries k27/patches/platform/*.patch
+# (ArmDTPlatform::excludeList() returning "('options')", required by k273/0030 & check-kc-gates Gate 4).
+DT_LIB="$T/out/x12377/un/build/platform-12377-arm64e/ArmDTPlatform/libArmDTPlatform.a"
+if [ ! -f "$DT_LIB" ] || ! python3 -c 'import pathlib,sys; sys.exit(0 if b"(\x27options\x27)" in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "$DT_LIB" 2>/dev/null; then
+  DT_SRC=""
+  for cand_root in "${UNIXNU_RESEARCH:-}" "$D/unixnu-research" "$D/out/ci/src" "$T/sources" "$SRC/sources"; do
+    [ -n "$cand_root" ] && [ -d "$cand_root/ArmDTPlatform" ] || continue
+    found=$(find "$cand_root/ArmDTPlatform" -name ArmDTPlatform.cpp 2>/dev/null | head -1 || true)
+    if [ -n "$found" ] && [ -f "$found" ]; then DT_SRC=$found; break; fi
+  done
+  RECIPE_TREE=""
+  for rtree in "$T" "$SRC"; do
+    if [ -f "$rtree/out/x12377/build/xnu/k27-native-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json" ]; then
+      RECIPE_TREE=$rtree; break
+    fi
+  done
+  [ -n "$DT_SRC" ] && [ -n "$RECIPE_TREE" ] || {
+    echo "Error: $DT_LIB lacks ('options') exclusion (k27/patches/platform) and ArmDTPlatform.cpp or compile recipe was not found (set UNIXNU_RESEARCH)" >&2
+    exit 1
+  }
+  DT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/armdt-k273.XXXXXX")
+  mkdir -p "$DT_TMP/src"
+  cp -a "$(dirname "$DT_SRC")"/. "$DT_TMP/src/"
+  rm -rf "$DT_TMP/src/.git"
+  git -C "$DT_TMP/src" init -q
+  for pfile in "$D"/k27/patches/platform/*.patch; do
+    [ -f "$pfile" ] || continue
+    if git -C "$DT_TMP/src" apply --check "$pfile" 2>/dev/null; then
+      git -C "$DT_TMP/src" apply "$pfile"
+    elif ! git -C "$DT_TMP/src" apply --reverse --check "$pfile" 2>/dev/null; then
+      rm -rf "$DT_TMP"
+      echo "Error: failed to apply $(basename "$pfile") to ArmDTPlatform" >&2
+      exit 1
+    fi
+  done
+  python3 - "$DT_TMP/src/ArmDTPlatform.cpp" <<'PYEOF' || { rm -rf "$DT_TMP"; echo "Error: patched ArmDTPlatform.cpp missing ('options') in excludeList()" >&2; exit 1; }
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"ArmDTPlatform::excludeList\s*\(\s*void\s*\)\s*\{([^}]*)\}", text, re.S)
+if not m or "\"('options')\"" not in m.group(1) or '"()"' in m.group(1):
+    sys.exit(1)
+PYEOF
+  PIANO_K27_TREE="$RECIPE_TREE" python3 "$D/tooling/k27/build-native-kext.py" ArmDTPlatform "$DT_TMP/src/ArmDTPlatform.cpp" \
+    --out "$DT_TMP/out" -I "$DT_TMP/src"
+  mkdir -p "$(dirname "$DT_LIB")"
+  if command -v xcrun >/dev/null 2>&1; then
+    xcrun libtool -static -o "$DT_LIB" "$DT_TMP/out"/*.o
+  else
+    libtool -static -o "$DT_LIB" "$DT_TMP/out"/*.o
+  fi
+  rm -rf "$DT_TMP"
+  python3 -c 'import pathlib,sys; sys.exit(0 if b"(\x27options\x27)" in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "$DT_LIB" || {
+    echo "Error: rebuilt $DT_LIB still missing ('options')" >&2
+    exit 1
+  }
+  echo "rebuilt libArmDTPlatform.a with k27/patches/platform (('options') exclusion active)"
+fi
 python3 k27/kc27-layout.py "$KC" "out/k27/kernel-k27-$TAG-native.macho" --natives "$D/tooling/k27/kext" --write k27/segaddrs.sh
 OBJ=out/x12377/build/xnu/k27-native-obj/DEVELOPMENT_ARM64_BCM2837
 rm -rf "$OBJ"/mach.development.bcm2837 "$OBJ"/mach.development.bcm2837.ctf "$OBJ"/mach.development.bcm2837.unstripped \

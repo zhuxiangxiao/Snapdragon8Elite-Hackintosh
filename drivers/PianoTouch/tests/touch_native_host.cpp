@@ -666,7 +666,7 @@ static void testRecoveryTimers()
   CHECK(unmuteNeedsBaselineReset(true, true, true, 1000, 6000, &elapsed) && elapsed == 5000);
   CHECK(unmuteNeedsBaselineReset(true, true, true, 1000, 12500, &elapsed) && elapsed == 11500);
 
-  // 3000 ms sticky palm / native blocked lockout recovery boundaries.
+  // 3000 ms sticky palm / native blocked lockout recovery boundaries (convenience overload).
   uint64_t since = 0;
   elapsed = 0;
   CHECK(!stepPalmLockout(false, true, since, 1000, &elapsed) && since == 0);   // muted/not reporting
@@ -682,6 +682,61 @@ static void testRecoveryTimers()
   CHECK(!stepPalmLockout(true, false, since, 7500, &elapsed) && since == 0);
   CHECK(!stepPalmLockout(true, true, since, 8000, &elapsed) && since == 8000);
   CHECK(!stepPalmLockout(false, true, since, 11500, &elapsed) && since == 0);
+
+  // 1) Genuine resting palm alongside an active non-palm finger (!nativeBlocked && hasActiveFinger)
+  // must NEVER reset the baseline even if held completely still for > 10 s.
+  {
+    PalmLockoutState st{};
+    const PalmLockoutContact palmAndFinger[2] = {
+      {1, true, 2400, 1800},
+      {2, false, 1000, 1000},
+    };
+    for (uint64_t t = 1000; t <= 15000; t += 100) {
+      CHECK(!stepPalmLockout(true, false, palmAndFinger, 2, st, t, &elapsed));
+      CHECK(st.sinceMs == 0);
+    }
+  }
+
+  // 2) Moving palm (> 24 px centroid shift) re-anchors and never resets baseline while moving;
+  // once stationary (<= 24 px jitter), recovers after 3000 ms.
+  {
+    PalmLockoutState st{};
+    uint64_t outElapsed = 0;
+    for (int step = 0; step < 15; ++step) {
+      const PalmLockoutContact movingPalm[1] = {{3, true, 500 + step * 30, 1200}};
+      CHECK(!stepPalmLockout(true, false, movingPalm, 1, st, uint64_t(1000 + step * 500), &outElapsed));
+    }
+    // Last move at t = 8000 ms, x = 920. Sub-threshold jitter (<= 24 px) does NOT re-anchor.
+    const PalmLockoutContact jitterPalm[1] = {{3, true, 944, 1176}};
+    CHECK(!stepPalmLockout(true, false, jitterPalm, 1, st, 10999, &outElapsed) && st.sinceMs == 8000);
+    CHECK(stepPalmLockout(true, false, jitterPalm, 1, st, 11000, &outElapsed) && st.sinceMs == 0 && outElapsed == 3000);
+  }
+
+  // 3) Symmetric two-contact spread while nativeBlocked (centroid constant, bounding-box span changes > 24 px)
+  // re-anchors while moving, and recovers once frozen for 3000 ms. Also checks track-ID/palm transitions.
+  {
+    PalmLockoutState st{};
+    uint64_t outElapsed = 0;
+    const PalmLockoutContact blocked0[2] = {{4, true, 1500, 1000}, {5, false, 1700, 1000}};   // cx=1600, spanX=200
+    CHECK(!stepPalmLockout(true, true, blocked0, 2, st, 1000, &outElapsed) && st.sinceMs == 1000);
+    const PalmLockoutContact blockedSpread[2] = {{4, true, 1480, 1000}, {5, false, 1720, 1000}}; // cx=1600, spanX=240 (+40 > 24)
+    CHECK(!stepPalmLockout(true, true, blockedSpread, 2, st, 3500, &outElapsed) && st.sinceMs == 3500);
+    // Changing track ID re-anchors even at identical coordinates, while permuting contact order does NOT.
+    const PalmLockoutContact newId[2] = {{6, true, 1480, 1000}, {5, false, 1720, 1000}};
+    const PalmLockoutContact newIdPermuted[2] = {{5, false, 1720, 1000}, {6, true, 1480, 1000}};
+    CHECK(!stepPalmLockout(true, true, newId, 2, st, 5000, &outElapsed) && st.sinceMs == 5000);
+    CHECK(!stepPalmLockout(true, true, newIdPermuted, 2, st, 7999, &outElapsed) && st.sinceMs == 5000);
+    CHECK(stepPalmLockout(true, true, newIdPermuted, 2, st, 8000, &outElapsed) && st.sinceMs == 0 && outElapsed == 3000);
+  }
+
+  // 4) Extreme int32 coordinates (UBSan signed-overflow guard).
+  {
+    PalmLockoutState st{};
+    const PalmLockoutContact extA[2] = {{7, true, -2147483647 - 1, -2147483647 - 1}, {8, true, 2147483647, 2147483647}};
+    const PalmLockoutContact extB[1] = {{7, true, 2147483647, -2147483647 - 1}};
+    CHECK(!stepPalmLockout(true, true, extA, 2, st, 1000, nullptr));
+    CHECK(!stepPalmLockout(true, true, extB, 1, st, 2000, nullptr) && st.sinceMs == 2000);
+  }
 }
 
 int main()

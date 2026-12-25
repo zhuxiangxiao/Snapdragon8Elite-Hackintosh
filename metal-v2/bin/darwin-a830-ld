@@ -1,10 +1,26 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Portable ld64.lld launcher for arm64e Darwin linking on Linux and macOS.
+# Portable ld64.lld / Darwin ld launcher for arm64e Darwin linking on Linux and macOS.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=tooling/lib/portable.sh
 . "$REPO_ROOT/tooling/lib/portable.sh"
+
+# Upstream Homebrew ld64.lld on macOS rejects arm64e authenticated pointer relocations
+# (__DATA,__const / __DATA,__cfstring); delegate to Xcode's native ld when DARWIN_LLD is unset.
+if [ -z "${DARWIN_LLD:-}" ] && [ "$(uname -s)" = Darwin ] && command -v xcrun >/dev/null 2>&1; then
+  APPLE_LD="$(xcrun -f ld 2>/dev/null || true)"
+  if [ -n "$APPLE_LD" ] && [ -x "$APPLE_LD" ]; then
+    args=()
+    for a in "$@"; do
+      case "$a" in
+        --icf=none) args+=(-no_deduplicate) ;;
+        *) args+=("$a") ;;
+      esac
+    done
+    exec "$APPLE_LD" "${args[@]}"
+  fi
+fi
 
 LLD="$(piano_find_darwin_lld || true)"
 if [ -z "$LLD" ]; then

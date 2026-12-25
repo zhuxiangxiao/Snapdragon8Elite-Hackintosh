@@ -670,7 +670,8 @@ class PianoTouch : public IOService {
   // serving statistics
   uint64_t fStartMs = 0, fLastReadMs = 0, fLastStatsMs = 0;
   uint64_t fLastDecodedMs = 0;
-  uint64_t fPalmLockSinceMs = 0, fMutedSinceMs = 0;
+  PalmLockoutState fPalmLock = {};
+  uint64_t fMutedSinceMs = 0;
   uint32_t fPalmLockResets = 0;
   bool fLastReadDecoded = false;
   uint32_t fEdges = 0, fReads = 0, fData = 0, fGood = 0, fBad = 0, fInconsistent = 0, fHand = 0, fWdt = 0, fReadErrors = 0;
@@ -1960,7 +1961,7 @@ void PianoTouch::nativeStatus(char *out, size_t size)
 // Frames lost (a read error, the watchdog): every contact ends, a held button or modifier is released.
 void PianoTouch::lost(uint64_t now)
 {
-  fPalmLockSinceMs = 0;
+  fPalmLock = {};
   trackerCancel(fTracker);
   contacts(now);
   if (fScreen) {
@@ -2122,7 +2123,7 @@ bool PianoTouch::restart(bool fromSuspend, const MatrixConfig &mc)
   if (tried && plan == Restart::relearn) fStart.started(nowMs());   // a download and start: the first frame's edge first
   trackerReset(fTracker, trackConfig());
   gestureReset(fGesture, gestureConfig());
-  fPalmLockSinceMs = 0;
+  fPalmLock = {};
   fWdtRun = fConsecutive = 0;
   // The latch is kept: an edge latched meanwhile is a frame the controller announced and waits with (a download cleared it).
   return !fFramesStopped;
@@ -2444,13 +2445,16 @@ void PianoTouch::serve()
       fEdgeByIrq = false;
     }
     const uint64_t pass = nowMs();
-    // Recover from a sticky baseline/ghost contact that keeps native touch blocked in palm lockout.
-    bool hasPalm = false;
+    // Recover from a stationary sticky baseline/ghost contact that keeps touch in palm/blocked lockout,
+    // without resetting the baseline onto an active non-palm finger or a genuinely moving hand.
+    PalmLockoutContact palmContacts[kMaxTracks];
+    unsigned palmContactCount = 0;
     for (const Track &t : fTracker.t)
-      if (t.state == TrackState::active && t.palm) { hasPalm = true; break; }
+      if (t.state == TrackState::active)
+        palmContacts[palmContactCount++] = PalmLockoutContact{t.id, t.palm, t.x, t.y};
     uint64_t palmLockElapsedMs = 0;
-    if (stepPalmLockout(fPower.reporting(), fNative.blocked || hasPalm,
-                        fPalmLockSinceMs, pass, &palmLockElapsedMs)) {
+    if (stepPalmLockout(fPower.reporting(), fNative.blocked, palmContacts, palmContactCount,
+                        fPalmLock, pass, &palmLockElapsedMs)) {
       ++fPalmLockResets;
       if (fPalmLockResets <= 10 || fPalmLockResets % 20 == 0) {
         note("native: palm/blocked lockout for %llu ms (blocked=%u, downs=%u/%u, reset=%u): resetting baseline and unblocking",

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import os
 import plistlib
 import struct
 import sys
@@ -54,6 +55,14 @@ def load_packed_ramdisk():
         candidates.append(k27_tree() / 'sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py')
     except SystemExit:
         pass
+    env_ur = os.environ.get('UNIXNU_RESEARCH')
+    if env_ur:
+        ur = Path(env_ur).expanduser()
+        candidates.extend([
+            ur / 'DarwinBoot/Test/packed_ramdisk.py',
+            ur / 'k27-tree/sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py',
+            ur / 'UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py',
+        ])
     candidates.extend([
         D / 'unixnu-research/DarwinBoot/Test/packed_ramdisk.py',
         D / 'unixnu-research/k27-tree/sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py',

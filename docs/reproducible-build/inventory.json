@@ -1635,7 +1635,7 @@
     {
       "path": "drivers/PianoTouch/tests/touch_native_host.cpp",
       "old_sha256": "51ee8165cb596a96250da71f078b03a9bc35d98b2857ca50668c89820f82724b",
-      "new_sha256": "6ecedf937aa7b0d23d65e9da1d024c20de81148b7abaff3ea9103be0bb9f42a7",
+      "new_sha256": "e000cd0f2885ee7975a254575fb13fb132afd6f8f86b3f5e2b327879d8a9f4ba",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1675,7 +1675,7 @@
     {
       "path": "metal-v2/bin/darwin-a830-ld",
       "old_sha256": "39dfe5f06d56894a69aff09d50f21751ad0b73e8335b466e3c15986a89796196",
-      "new_sha256": "333cddab1f5a508a7821fb611989abb8980725bf01a15383a9bbecd54584d133",
+      "new_sha256": "890229efb185fa82cebcbd8fb59c5d3a2f848a1e1d025ac9dc91c9ebc17f112f",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1915,7 +1915,7 @@
     {
       "path": "tooling/k27/build-native-piano-touch.sh",
       "old_sha256": "b48b482c8634443f61a89b1a063a7ce5965c594dd269d590f93ebdd1d3c3900c",
-      "new_sha256": "187f67385271f0c251dd4a6ffdc8a807785f7978aac401e4b967f21ecba70cec",
+      "new_sha256": "388e2c85ade04855ded883e7b26239a1f5a0b69eb54cee2eb97bf58b7182ea8f",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -2075,7 +2075,7 @@
     {
       "path": "tooling/k273/prepare-k27-tree.sh",
       "old_sha256": "be2dfb45b902cb509bb5b381d031945b02a2982234755b055eaf89eb03058968",
-      "new_sha256": "1351866a9cdbb278999a4619839d81d05c5ce1cd8c6e7bb8a583ba22fd64e04c",
+      "new_sha256": "e4bc50cbb53794eefc76a4f386c84a454dea367fbe212dea503811d9c2b92d84",
       "source": "fix/oss-linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -2363,7 +2363,7 @@
     {
       "path": "tooling/userland/sync-runtime.sh",
       "old_sha256": "41634a8a0d4058db9159222157faf83cc0c579c183bdbc76d03a3e3f6c361359",
-      "new_sha256": "352805cd8773ba5c6408cb2e79c72d0889f61a20b5c6e4c08644bed3f5680f35",
+      "new_sha256": "268cb82e43117b573ce5cdd127fb714fbf245b1a49fc3f0432150a8366df16a6",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2947,7 +2947,7 @@
     {
       "path": "tooling/k27/trust_helpers.py",
       "old_sha256": null,
-      "new_sha256": "dfaa1b16e945e2ca333afb4a8c3f855bc7fc9eafc3c63615b821a85377639bcb",
+      "new_sha256": "bd618c12a98e5d0229023f2e20ae68173db6c96dcbac7ab7d5d032f18dd78a98",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3107,7 +3107,7 @@
     {
       "path": "tooling/userland/stage.py",
       "old_sha256": "02630d8e9cf29feb98ca7dddaa930cb34e70f40400c1180cab47cf5250ffe3ac",
-      "new_sha256": "82bfb035e4940507ad2bccd75855ac1c6066d97c000bf70717290dd3e5fe3330",
+      "new_sha256": "1f429952436de0779d30c48c4d5297be9a2447c9dc87e8d36a6f932cc15378f1",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3115,7 +3115,7 @@
     {
       "path": "tooling/userland/test-stage.py",
       "old_sha256": "81e503ba688416c1f8d2a867d7cbb310a6f25e6f2494b50f8df0cbcd4b4432fd",
-      "new_sha256": "e2bab08ec869a888a6deaf295d08742f86b9f94d7bd85364e04421923422a52f",
+      "new_sha256": "a14c8375e5550408a3507ce1e1f7dc542c92c75c196b1232a6163c1a908f6587",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3723,7 +3723,7 @@
     {
       "path": "drivers/PianoTouch/PianoTouch.cpp",
       "old_sha256": "af748758c2abc9d77deb859a9e76830999a1ac43f1d7bbbfc182740d7b0e9d16",
-      "new_sha256": "84335f0484e84e09f9b4aadba3222e20a1e32c791f61764ff3c319fbb7c88362",
+      "new_sha256": "50bf0bef7dea4d7990f306c11fd95930b4b18c50e6a9aedb5a6907326321b744",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3731,7 +3731,7 @@
     {
       "path": "drivers/PianoTouch/PianoTouchRecovery.h",
       "old_sha256": null,
-      "new_sha256": "13b613248266ee71611f7d14bbfaaaab1816c4077c40dfe72e39322519f0311c",
+      "new_sha256": "6b109cf1cd22a58243d7d2e5e1daadbab736d9f08a81a560b0a07a41cbab2dd1",
       "source": "public-main",
       "class": "A",
       "status": "committed"

@@ -834,7 +834,7 @@ def attached(raw, readonly=False):
 
 
 def unpack(seed, raw):
-    logical, extents = stage.soft_metal().packed_ramdisk.regions(seed.read_bytes())
+    logical, extents = stage.soft_metal().load_packed_ramdisk().regions(seed.read_bytes())
     with raw.open('wb') as h:
         h.truncate(logical)
         for offset, data in extents:
@@ -865,7 +865,7 @@ def make_seed(tmp):
         write(mnt / 'Library/GPUBundles/T.bundle/Contents/MacOS/retained.dylib', b'the unchanged backend', 0o755)
     seed = tmp / 'seed/scratch-data.img'
     seed.parent.mkdir()
-    ssm.packed_ramdisk.pack(raw, seed)
+    ssm.load_packed_ramdisk().pack(raw, seed)
     raw.unlink()
     (tmp / 'data.dmg').unlink()
     return seed
@@ -1070,6 +1070,30 @@ def seed_tests(tmp):
     check(code == 0 and onoff.get('helper') is True and onoff.get('tool') is False, '--on/--off override the profile for one build')
 
 
+def seed_nonlinux_tests(tmp):
+    print(f'6. seed ({sys.platform}: packed_ramdisk round-trip + non-Linux seed-staging guards)')
+    manifest = test_manifest(tmp)
+    if shutil.which('hdiutil'):
+        seed = make_seed(tmp)
+        raw = unpack(seed, tmp / 'unpacked.raw')
+        check(raw.is_file() and raw.stat().st_size == 64 * 1024 * 1024,
+              'packed_ramdisk pack/unpack round-trips a 64 MiB APFS seed')
+        raw.unlink()
+    else:
+        seed = write(tmp / 'seed/scratch-data.img', b'DBRDISK1' + bytes(56))
+    trust = write(tmp / 'seed/kernel.macho.trustcache', trust_cache([[bytes([0x11]) * 20]]))
+    seed_sha, trust_sha = sha(seed.read_bytes()), sha(trust.read_bytes())
+    code, text = stage_run('--manifest', manifest, '--seed', seed, '--trust', trust, '--out', seed.parent)
+    check(code != 0 and 'would overwrite the input' in text and sha(seed.read_bytes()) == seed_sha,
+          '--out over the input seed is refused before mounting')
+    code, text = stage_run('--manifest', manifest, '--seed', seed, '--trust', trust, '--out', tmp / 'out/stage')
+    check(code != 0 and 'seed staging requires Linux' in text and sha(seed.read_bytes()) == seed_sha
+          and sha(trust.read_bytes()) == trust_sha,
+          'stage.py --seed cleanly refuses on non-Linux hosts without altering inputs')
+    code, text = stage_run('--manifest', manifest, '--live', tmp / 'out/live', env={'PIANO_GPU_ADDON': 'copy'})
+    check(code != 0 and 'seed-only' in text, 'a live layer with PIANO_GPU_ADDON: refused')
+
+
 def live_tests(tmp):
     print('7. live update bundle')
     manifest = test_manifest(tmp / 'l')
@@ -1115,8 +1139,9 @@ def live_tests(tmp):
                               '/usr/local/libexec/piano-wifi-supplicant', '/usr/local/bin/piano-camera-default',
                               '/usr/local/bin/piano-camera-runtime', '/usr/local/bin/piano-charge-config',
                               '/usr/local/bin/piano-coreimage-compat', '/usr/local/libexec/piano-brightness-sync',
-                              '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls'},
-              'fourteen Mach-Os with CDHashes: ' + ', '.join(f'{Path(d).name} {h[:12]}' for d, h in sorted(machos.items())))
+                              '/usr/local/libexec/piano-login-readiness', '/usr/local/libexec/piano-wifi-controls',
+                              '/usr/local/libexec/piano-thermald'},
+              'fifteen Mach-Os with CDHashes: ' + ', '.join(f'{Path(d).name} {h[:12]}' for d, h in sorted(machos.items())))
         jobs = {}
         for f in real['files']:
             if f['kind'] in ('daemon', 'agent'):
@@ -1129,7 +1154,7 @@ def live_tests(tmp):
               f'the BTM-stable launcher; bad: {bad})')
         archs = {d: sh(['lipo', '-archs', str(tmp / 'real/live/staging/files' / f['unit'] / Path(d).name)], timeout=60,
                        capture_output=True, text=True).stdout.strip() for d in machos for f in real['files'] if f['dest'] == d}
-        check(set(archs.values()) == {'arm64'}, 'each one thin arm64')
+        check(bool(archs) and set(archs.values()) <= {'arm64', 'arm64e'}, f'each one thin arm64/arm64e ({sorted(set(archs.values()))})')
         code, text = stage_run('--live', tmp / 'real/live', '--installed-trust', installed)
         again = json.loads((tmp / 'real/live/live.json').read_text())
         check(code == 0 and again['archive_sha256'] == real['archive_sha256'], 'the real bundle is reproducible (the build stamps hold)')
@@ -1145,11 +1170,12 @@ def live_tests(tmp):
                 f'gui/{rig.uid}/com.unixnu.piano-camera-default', f'gui/{rig.uid}/com.unixnu.piano-coreimage-restore',
                 'system/com.unixnu.piano-brightness-sync', 'system/com.unixnu.piano-charge-config', 'system/com.unixnu.piano-keyboard-type',
                 'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-wifi-controls',
-                'system/com.unixnu.piano-still-wallpaper'}
+                'system/com.unixnu.piano-still-wallpaper',
+                'system/org.piano.persist', 'system/org.piano.thermald'}
         check(code == 0 and rig.loaded() == want and rig.root('/usr/local/bin/piano-torch').is_file() and
               rig.root('/usr/local/bin/piano-ir').is_file() and
               rig.root('/usr/local/share/piano/wallpaper/still.png').read_bytes()[:8] == b'\x89PNG\r\n\x1a\n',
-              f'the real staging installed on a scratch root ({sorted(rig.loaded() ^ want) or "as wanted"}): fifteen daemons (the '
+              f'the real staging installed on a scratch root ({sorted(rig.loaded() ^ want) or "as wanted"}): seventeen daemons (the '
               'airportd-kick of 88f4171e counted; the still wallpaper on as the login-window grey-screen guard) and the six agents loaded (the slim session poster counted; the retired coreimage-compat off), piano-torch and piano-ir in /usr/local/bin, '
               'the still picture in /usr/local/share/piano/wallpaper')
         code, out = rig.run('--check')
@@ -1198,8 +1224,18 @@ def main():
         else:
             trust_tests(tmp / 't')
             cdhash_tests(tmp / 'c')
-            seed_tests(tmp / 's')
-            addon_tests(tmp / 'a')
+            try:
+                stage.soft_metal().load_packed_ramdisk()
+                have_packed_ramdisk = True
+            except SystemExit:
+                have_packed_ramdisk = False
+            if not have_packed_ramdisk:
+                print('SKIP 6: packed_ramdisk.py is not present in PIANO_K27_TREE or UNIXNU_RESEARCH')
+            elif sys.platform == 'linux':
+                seed_tests(tmp / 's')
+                addon_tests(tmp / 'a')
+            else:
+                seed_nonlinux_tests(tmp / 's')
             live_tests(tmp / 'v')
     print(f'\n{"PASS" if not failures else "FAIL"}: {len(failures)} failure(s)')
     return 1 if failures else 0

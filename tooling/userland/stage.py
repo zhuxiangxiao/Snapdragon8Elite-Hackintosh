@@ -746,10 +746,12 @@ _TOOLCHAIN = None
 
 
 def _resolve_cc_wrapper() -> list[str]:
-    """Return the pure-Linux Darwin cross-compiler command (metal-v2/bin/darwin-a830-cc or $CC)."""
+    """Return the Darwin compiler command (xcrun clang on macOS, darwin-a830-cc on Linux, or $PIANO_USERLAND_CC/$CC)."""
     cc_env = os.environ.get('PIANO_USERLAND_CC') or os.environ.get('CC')
     if cc_env:
         return shlex.split(cc_env)
+    if sys.platform == 'darwin' and shutil.which('xcrun'):
+        return ['xcrun', 'clang']
     wrapper = D / 'metal-v2/bin/darwin-a830-cc'
     if wrapper.is_file() and os.access(wrapper, os.X_OK):
         return [str(wrapper)]
