@@ -376,7 +376,243 @@ class TestD18LinuxBuildScriptFixes(unittest.TestCase):
         text = (REPO / "scripts/ci/self-tests.py").read_text()
         self.assertIn("_LINUX_CLANG = sys.platform.startswith('linux')", text)
         self.assertIn("+-Wno-error=missing-designated-field-initializers", text)
-        self.assertIn(r"re.sub(r'^(cc)(?=\s)', r'clang', line, count=1)", text)
+        self.assertIn("+-Wno-error=misleading-indentation", text)
+        self.assertIn(r"re.sub(r'(^|[;&|(]\s*)c\+\+(?=\s)', r'\1clang++', line)", text)
+        self.assertIn(r"re.sub(r'(^|[;&|(]\s*)cc(?=\s)', r'\1clang', line)", text)
+
+
+class TestStepImageAutomation(unittest.TestCase):
+    """step_image() zero-manual-arg safeguards in tooling/linux/build-all-linux.sh."""
+
+    SCRIPT = REPO / "tooling/linux/build-all-linux.sh"
+
+    def _make_tmp_repo(self, tmp: Path) -> Path:
+        dst = tmp / "tooling/linux/build-all-linux.sh"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(self.SCRIPT.read_bytes())
+        dst.chmod(0o755)
+        return tmp
+
+    def _run_dry_image(self, repo: Path, extra_env=None, path_prefix=None):
+        import os
+        import subprocess
+        env = os.environ.copy()
+        for key in (
+            "K273_TREE", "PIANO_K27_TREE", "CC", "CXX",
+            "PIANO_BOOTARGS_LIVE_DIR", "PIANO_MACOS_PART_LAST",
+            "PIANO_DATA_PERSIST", "PIANO_K27_GPU_TIER_WC",
+            "UNIXNU_RESEARCH", "PARITY_OUT", "MACOS_SDK",
+            "PIANO_SEED", "PIANO_DUMP_SEED", "PIANO_INSTALLED_SEED", "PIANO_BASE_DIR",
+            "PIANO_GPU_FW", "PIANO_KEYBOARD_FW", "PIANO_TOUCH_FW_DIR",
+            "PIANO_VIDEO_FW", "PIANO_AUDIO_PRESET",
+        ):
+            env.pop(key, None)
+        if path_prefix is not None:
+            env["PATH"] = f"{path_prefix}:{env.get('PATH', '')}"
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(repo / "tooling/linux/build-all-linux.sh"), "--dry-run", "image"],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+
+    def test_image_falls_back_to_ci_k273_tree(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._make_tmp_repo(Path(td))
+            ci_script = repo / "out/ci/k273-tree/k27/kc-build273-piano.py"
+            ci_script.parent.mkdir(parents=True)
+            ci_script.write_text("# stub\n")
+            proc = self._run_dry_image(repo)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(f"K273_TREE={repo / 'out/ci/k273-tree'}", proc.stdout)
+
+            # When the default tree exists, the CI fallback is not injected.
+            default_script = repo / "out/k273/k27-tree-gpu-tier-wc/k27/kc-build273-piano.py"
+            default_script.parent.mkdir(parents=True)
+            default_script.write_text("# stub\n")
+            proc2 = self._run_dry_image(repo)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertNotIn("K273_TREE=", proc2.stdout)
+
+    def test_image_passes_sdk_tree_and_scoped_clang(self):
+        import tempfile
+        src = self.SCRIPT.read_text()
+        self.assertNotIn("export CC=", src)
+        self.assertNotIn("export CXX=", src)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = self._make_tmp_repo(base / "repo")
+            (repo / "unixnu-research/k27-tree").mkdir(parents=True)
+            stub_bin = base / "bin"
+            stub_bin.mkdir()
+            for tool in ("clang", "clang++"):
+                p = stub_bin / tool
+                p.write_text("#!/bin/sh\nexit 0\n")
+                p.chmod(0o755)
+            fake_sdk = base / "MacOSX.sdk"
+            proc = self._run_dry_image(repo, {"MACOS_SDK": str(fake_sdk)}, path_prefix=stub_bin)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(f"MACOS_SDK={fake_sdk}", proc.stdout)
+            self.assertIn(f"PIANO_K27_TREE={repo / 'unixnu-research/k27-tree'}", proc.stdout)
+            self.assertIn("CC=clang", proc.stdout)
+            self.assertIn("CXX=clang++", proc.stdout)
+
+    def test_image_checks_unixnu_patches_and_firmware_env(self):
+        import subprocess
+        import tempfile
+        src = self.SCRIPT.read_text()
+        self.assertIn("piano_fw_env()", src)
+        for var in (
+            "PIANO_GPU_FW=/lib/firmware",
+            "PIANO_KEYBOARD_FW=/lib/firmware/nanosic/piano/MCU_Upgrade.bin",
+            "PIANO_TOUCH_FW_DIR=/lib/firmware/novatek/piano",
+            "PIANO_VIDEO_FW=/lib/firmware/qcom/sm8750/vpu35_4v.mbn",
+            "PIANO_AUDIO_PRESET=/lib/firmware/foursemi/piano/fs19xx.fsm",
+        ):
+            self.assertIn(var, src)
+        helper_body = src.split("piano_fw_env()", 1)[1].split("\n}\n", 1)[0]
+        self.assertNotIn("export ", helper_body)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._make_tmp_repo(Path(td))
+            unixnu = repo / "unixnu-research/UniXNU"
+            unixnu.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(unixnu)], check=True)
+            (unixnu / "hello.txt").write_text("base\n")
+            subprocess.run(["git", "-C", str(unixnu), "add", "hello.txt"], check=True)
+            subprocess.run(
+                ["git", "-C", str(unixnu), "-c", "user.name=t", "-c", "user.email=t@t",
+                 "commit", "-q", "-m", "base"],
+                check=True,
+            )
+            patch_dir = repo / "firmware/patches/unixnu"
+            patch_dir.mkdir(parents=True)
+            patch_file = patch_dir / "0001-test.patch"
+            (unixnu / "hello.txt").write_text("patched\n")
+            diff = subprocess.check_output(["git", "-C", str(unixnu), "diff"], text=True)
+            patch_file.write_text(diff)
+            subprocess.run(["git", "-C", str(unixnu), "checkout", "--", "hello.txt"], check=True)
+
+            # Unapplied patch triggers fetch-pins.py --only UniXNU in dry-run output.
+            proc = self._run_dry_image(repo)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("fetch-pins.py --only UniXNU", proc.stdout)
+
+            # Once applied, fetch-pins.py is not invoked.
+            subprocess.run(["git", "-C", str(unixnu), "apply", str(patch_file)], check=True)
+            proc2 = self._run_dry_image(repo)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertNotIn("fetch-pins.py --only UniXNU", proc2.stdout)
+
+    def test_image_persist2_live_dir_and_part_last_probe(self):
+        import tempfile
+        src = self.SCRIPT.read_text()
+        self.assertIn('"$K273_ROOT_PART" != windows', src)
+        self.assertIn("/sys/class/block/$part_name/start", src)
+        self.assertIn("/sys/class/block/$part_name/size", src)
+        self.assertIn("$disk_path/queue/logical_block_size", src)
+        self.assertIn("(start + size) * 512 / lbs - 1", src)
+        self.assertIn("PIANO_MACOS_PART_LAST=$last_lba", src)
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._make_tmp_repo(Path(td))
+            live_dir = repo / "out/userland/full-parity/live"
+            live_dir.mkdir(parents=True)
+            (live_dir / "live.json").write_text("{}\n")
+            (live_dir / "userland-update.tar").write_bytes(b"")
+
+            proc_v = self._run_dry_image(repo, {"PIANO_DATA_PERSIST": "0"})
+            self.assertEqual(proc_v.returncode, 0, proc_v.stderr)
+            self.assertNotIn("PIANO_BOOTARGS_LIVE_DIR=", proc_v.stdout)
+
+            proc_p = self._run_dry_image(repo, {"PIANO_DATA_PERSIST": "2"})
+            self.assertEqual(proc_p.returncode, 0, proc_p.stderr)
+            self.assertIn(f"PIANO_BOOTARGS_LIVE_DIR={live_dir}", proc_p.stdout)
+
+    def _make_dbrdisk1(self, path: Path, fill_byte: bytes) -> str:
+        import hashlib
+        import struct
+        page = fill_byte * 4096
+        data = b"DBRDISK1" + struct.pack("<IIQQQQ", 1, 4096, 4096, 1, 0, 4096) + page
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return hashlib.sha256(page).hexdigest()
+
+    def test_image_preserves_explicit_seed_prefers_pinned_base_and_guards_mismatch(self):
+        import json
+        import shutil
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = self._make_tmp_repo(base / "repo")
+            # Copy tooling/persist helpers so base-seed.py and common.seed_info() execute unmodified.
+            persist_dst = repo / "tooling/persist"
+            persist_dst.mkdir(parents=True)
+            for name in ("base-seed.py", "common.py"):
+                shutil.copy2(REPO / "tooling/persist" / name, persist_dst / name)
+
+            parity = repo / "out/userland/full-parity"
+            parity_seed = parity / "scratch-data.img"
+            parity_trust = parity / "kernel.macho.trustcache"
+            parity_id = self._make_dbrdisk1(parity_seed, b"\x11")
+            parity_trust.write_bytes(b"TRUST")
+
+            explicit_seed = base / "explicit.img"
+            explicit_id = self._make_dbrdisk1(explicit_seed, b"\x22")
+
+            # 1. Explicit PIANO_SEED is never overwritten by parity scratch-data.img, while PIANO_TRUST is still passed.
+            proc_exp = self._run_dry_image(repo, {"PIANO_SEED": str(explicit_seed)})
+            self.assertEqual(proc_exp.returncode, 0, proc_exp.stderr)
+            self.assertIn(f"PIANO_SEED={explicit_seed}", proc_exp.stdout)
+            self.assertNotIn(f"PIANO_SEED={parity_seed}", proc_exp.stdout)
+            self.assertIn(f"PIANO_TRUST={parity_trust}", proc_exp.stdout)
+
+            # 2. Under PIANO_DATA_PERSIST=2, a pinned base seed wins over parity scratch-data.img.
+            base_store = base / "pinned-bases" / "unit-a"
+            pinned_seed = base_store / "scratch-data.img"
+            pinned_trust = base_store / "kernel.macho.trustcache"
+            pinned_id = self._make_dbrdisk1(pinned_seed, b"\x33")
+            pinned_trust.write_bytes(b"PINTRUST")
+            import hashlib
+            (base_store / "base.json").write_text(json.dumps({
+                "identity_sha256": pinned_id,
+                "seed": {"file_sha256": hashlib.sha256(pinned_seed.read_bytes()).hexdigest()},
+                "trust": {"sha256": hashlib.sha256(pinned_trust.read_bytes()).hexdigest(), "cdhashes": 0},
+                "source": {"kind": "test", "name": "unit"},
+            }))
+            proc_pin = self._run_dry_image(repo, {
+                "PIANO_DATA_PERSIST": "2",
+                "PIANO_BASE_DIR": str(base / "pinned-bases"),
+                "PIANO_INSTALLED_SEED": pinned_id[:16],
+            })
+            self.assertEqual(proc_pin.returncode, 0, proc_pin.stderr)
+            self.assertIn(f"PIANO_SEED={pinned_seed}", proc_pin.stdout)
+            self.assertNotIn(f"PIANO_SEED={parity_seed}", proc_pin.stdout)
+            # Without parity userland.json, PIANO_DUMP_SEED is not injected.
+            self.assertNotIn("PIANO_DUMP_SEED=", proc_pin.stdout)
+
+            # With parity userland.json present, PIANO_DUMP_SEED is passed for out/ram-dump while PIANO_SEED stays pinned.
+            (parity / "userland.json").write_text("{}\n")
+            proc_pin_dump = self._run_dry_image(repo, {
+                "PIANO_DATA_PERSIST": "2",
+                "PIANO_BASE_DIR": str(base / "pinned-bases"),
+                "PIANO_INSTALLED_SEED": pinned_id[:16],
+            })
+            self.assertEqual(proc_pin_dump.returncode, 0, proc_pin_dump.stderr)
+            self.assertIn(f"PIANO_SEED={pinned_seed}", proc_pin_dump.stdout)
+            self.assertIn(f"PIANO_DUMP_SEED={parity_seed}", proc_pin_dump.stdout)
+
+            # 3. Fail-closed guard refuses mismatched PIANO_INSTALLED_SEED.
+            proc_bad = self._run_dry_image(repo, {
+                "PIANO_DATA_PERSIST": "2",
+                "PIANO_SEED": str(parity_seed),
+                "PIANO_INSTALLED_SEED": explicit_id[:16],
+            })
+            self.assertNotEqual(proc_bad.returncode, 0)
+            self.assertIn("seed identity mismatch", proc_bad.stderr)
+            self.assertIn(parity_id, proc_bad.stderr)
+            self.assertIn(explicit_id[:16], proc_bad.stderr)
 
 
 if __name__ == "__main__":

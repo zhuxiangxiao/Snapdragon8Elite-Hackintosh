@@ -105,6 +105,14 @@ class EcosystemK27ArgsAndProfile(unittest.TestCase):
             self.assertNotIn('com.apple.identityservicesd', token)
             self.assertNotIn('com.apple.bluetoothd', token)
 
+    def test_profile_sets_safe_volatile_reserve(self):
+        args = self.profile_values['args']
+        self.assertIn('data-volatile-reserve-mib=512', args)
+        src = (ROOT / 'drivers/NativeRamBlock/NativeRamBlock.cpp').read_text()
+        body = src.split('static uint64_t volatileReservePages(', 1)[1].split('\n  }\n', 1)[0]
+        self.assertIn('if (pages > 131072) pages = 131072;', body)
+        self.assertNotIn('524288', body)
+
     def test_default_build_points_at_the_public_profile(self):
         source = (ROOT / 'tooling/bootimg/build-ram-images.py').read_text()
         # A bare build defaults to the daily-driver profile; --legacy-k27-args is the
@@ -364,6 +372,18 @@ class UsbHostDefaultBuildWiring(unittest.TestCase):
         xhci_sh = (ROOT / 'tooling/k27/build-native-piano-xhcihost.sh').read_text()
         self.assertIn('gen-xhci-abi.py', xhci_sh)
         self.assertTrue((ROOT / 'tooling/k27/gen-xhci-abi.py').is_file())
+
+
+class FirmwareBdsSkipEspLoader(unittest.TestCase):
+    def test_patch_0003_and_bds_guid_gate(self):
+        patch = (ROOT / 'firmware/patches/0003-pianoPkg-bds-unixnu-skip-esp-loader.patch').read_text()
+        self.assertIn('DeviceBootManager.c', patch)
+        self.assertIn('-  StartEspLoader ();', patch)
+        self.assertIn('-  StartFvApp (&mAndroidBootFileGuid, L"Android");', patch)
+        build_fd = (ROOT / 'tooling/firmware/build-fd.sh').read_text()
+        self.assertIn('BdsDxe.efi', build_fd)
+        self.assertIn('28732ac11ff8d211ba4b00a0c93ec93b', build_fd)
+        self.assertIn('4e1a6c2f3d8b574ca1e96d0b7f3c5a21', build_fd)
 
 if __name__ == '__main__':
     unittest.main()

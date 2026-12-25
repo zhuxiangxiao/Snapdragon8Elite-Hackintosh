@@ -135,6 +135,11 @@ def main():
             if provider == 'IOResources':
                 if resource in STACK_RESOURCES:
                     continue
+                if pname == 'com.apple.filesystems.lifs' and resource == 'IOBSD':
+                    # Stock lifs personality: it stays on IOBSD (never gated behind the
+                    # USB host stack) so fskitd/storagekitd/diskutil never deadlock when
+                    # level 6 is inactive; only USB-specific kexts stay strictly gated.
+                    continue
                 problems.append(f'{name} "{pname}": IOResources personality not behind {GATE} (IOResourceMatch {resource!r})')
             elif provider in BOOT_PROVIDERS:
                 if p.get('IONameMatch') or p.get('IOPropertyMatch') or p.get('IOParentMatch'):

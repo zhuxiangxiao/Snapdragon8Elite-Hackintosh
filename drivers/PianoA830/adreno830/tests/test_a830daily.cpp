@@ -23,7 +23,7 @@ static void bootD(bool daily) {
     ops.qualificationGxOff=[](void *) {return true;};
     dcvs=A830Dcvs{};boot(ops);qual=A830Qualification{};qual.init(&power,&recovery,true,halt,false);
     if(daily)qual.daily();
-    A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;
+    A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;c.acd=true;
     c.initialLevel=1;c.initialBus=2;A830DcvsOps o=gDcvsOps;
     o.qualificationFault=voteFaultD;o.qualificationService=lease;o.qualificationSample=sample;o.qualificationThermal=snapshotD;
     CHECK(dcvs.init(c,kTable,gIo,gPowerEnv,o,&power,&recovery,&tsens)==0);CHECK(dcvs.start()==0);lowVotes=0;

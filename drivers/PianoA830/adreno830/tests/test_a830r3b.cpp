@@ -15,7 +15,7 @@ static void bootB(bool residency607=false) {
     A830RecoveryOps ops=gRecoveryOps;ops.qualificationLowVote=lowVote;ops.qualificationQuiesce=quiesce;
     ops.qualificationGxOff=[](void *) {return true;};
     dcvs=A830Dcvs{};boot(ops);qual=A830Qualification{};qual.init(&power,&recovery,true,halt,residency607);
-    A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;
+    A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;c.acd=true;
     if(residency607)c.minMhz=607;
     c.initialLevel=1;c.initialBus=2;A830DcvsOps o=gDcvsOps;
     o.qualificationFault=voteFault;o.qualificationService=lease;o.qualificationSample=sample;o.qualificationThermal=snapshot;
@@ -43,7 +43,7 @@ static void bootTop(uint8_t top,uint32_t mhz) {
     ops.qualificationGxOff=[](void *) {return true;};
     dcvs=A830Dcvs{};boot(ops);qual=A830Qualification{};qual.init(&power,&recovery,true,halt,false);
     CHECK(qual.setTop(top) && qual.top()==top);
-    A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=top;c.maxMhz=mhz;c.maxGiven=true;
+    A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=top;c.maxMhz=mhz;c.maxGiven=true;c.acd=true;
     c.initialLevel=1;c.initialBus=2;A830DcvsOps o=gDcvsOps;
     o.qualificationFault=voteFault;o.qualificationService=lease;o.qualificationSample=sample;o.qualificationThermal=snapshot;
     CHECK(dcvs.init(c,kTable,gIo,gPowerEnv,o,&power,&recovery,&tsens)==0);CHECK(dcvs.start()==0);

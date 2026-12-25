@@ -77,7 +77,7 @@ IMAGE_MAX_BYTES = int(os.environ.get('PIANO_IMAGE_MAX_BYTES', '250000000'))
 MIB = 1 << 20
 KERNEL_FIELD_ALLOWANCE = 4 * MIB   # BootShim + FD (3 MiB) + DTB + the v2 header pages, beside the payload
 MKBOOTIMG = Path(os.environ.get('PIANO_MKBOOTIMG', Path(__file__).with_name('mkbootimg.py')))
-MKBOOTIMG_SHA256 = '37d84b3d162e0bc62e36c1f4e1c63c85ea0caa9f29be023eb2f8efe006ad948c'   # the Ubuntu RAM set's (maintenance-manifest.json)
+MKBOOTIMG_SHA256 = '678d18c0f42f6ce2200730e8c439a89d9e0d875ef3238bc7891a6a9421cb2332'   # matches the tracked tooling/bootimg/mkbootimg.py
 V2 = ['--header_version', '2', '--pagesize', '4096', '--base', '0', '--kernel_offset', '0x00008000',
       '--ramdisk_offset', '0x01000000', '--tags_offset', '0x00000100', '--dtb_offset', '0x01f00000']
 # piano's keys reach UEFI but do not move UniXNU's menu (2026-11-10 22:37), so the macOS image boots its default on its own.
@@ -552,10 +552,10 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False, profile=None
         print(f'piano-boot-args: {len(tail)} argument(s), {boot_args["tail_bytes"]} bytes in /chosen/{boot_args["property"]}; lines '
               f'{len(one)}/{len(smp)} bytes, boot-args {len(merged)} bytes (8 CPUs)', file=sys.stderr)
     resumes = store_record['data_persist'] == 2
-    seed_reader_source = seed if not resumes or not store_record['same_seed'] else None
     # a scratch store (PIANO_SCRATCH_PLAN) holds only its own seed's userland: no installed layer is ever applied to it, so the
     # seed's record alone tells which boot-argument readers run (the owner store's live layer is not on this boot)
-    live = resumes and not store_record.get('scratch')
+    live = resumes and not store_record.get('replace') and not store_record.get('scratch')
+    seed_reader_source = seed if not live else None
     ba.check_userland({'macos-1cpu': one, 'macos-8cpu': smp}, adt_file.read_bytes(), kc, seed=seed_reader_source, live=live)
     entry = ('[[entry]]\nid = "{id}"\ntitle = "{title}"\ntype = "xnu"\npath = "Payloads/kernel.macho"\n'
              'initrd = "Payloads/scratch-data.img"\nargs = "{args}"\n')

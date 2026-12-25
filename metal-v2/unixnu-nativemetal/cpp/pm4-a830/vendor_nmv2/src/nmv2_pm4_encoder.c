@@ -4435,6 +4435,19 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)hw_dfmt);
         if (st != NMV2_OK) return st;
+    } else if (stencil_present) {
+        /* Adreno 830: DEPTH6_NONE disables the entire Z/S unit (including a separate
+         * stencil), so a stencil-only pass keeps the unit alive with DEPTH6_32|TILE6_3
+         * (Mesa Turnip tu_cmd_buffer.cc / pm4-a740 gmem_a740.cpp) or Liquid Glass
+         * stencil icons never render. */
+        uint32_t d_regs[6] = {
+            (uint32_t)NMV2_DEPTH6_32 | (((uint32_t)NMV2_TILE6_3 & 0x3u) << 5),
+            0u, 0u, 0u, 0u, 0u
+        };
+        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_DEPTH_BUFFER_INFO, d_regs, 6u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)NMV2_DEPTH6_32);
+        if (st != NMV2_OK) return st;
     } else {
         uint32_t dz[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
         st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_DEPTH_BUFFER_INFO, dz, 6u);

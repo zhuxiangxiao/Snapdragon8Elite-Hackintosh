@@ -140,9 +140,32 @@ static void testPiano21GiBValidSpan()
               (unsigned long long)(m->bytes() >> 20), n);
 }
 
+static void testAdoptedAppendValidSpan()
+{
+  auto m = std::make_unique<Map>();
+  collectValidSpan(*m, 0x8c0000000ull, 0x40000000ull, [](uint64_t) { return true; });
+  // Append adopted Region 1 (0x880000000..0x8b7500000) while leaving the hole 0x8b7500000..0x8c0000000 unmapped.
+  appendValidSpan(*m, 0x880000000ull, 0x40000000ull,
+                  [](uint64_t pa) { return pa >= 0x880000000ull && pa < 0x8b7500000ull; });
+  assert(!m->overflow && m->count == 2);
+  assert(m->covers(0x880000000ull, 64));
+  assert(!m->covers(0x8b7500000ull, 64));
+  assert(m->covers(0x8c0000000ull, 64));
+  const unsigned n = buildTables(*m, nullptr, 0, ~0u);
+  const uint64_t pa0 = 0x8c0000000ull;
+  std::vector<uint64_t> pages(512 * n, ~0ull);
+  assert(n && buildTables(*m, pages.data(), pa0, n) == n);
+  assert(walk(pages, pa0, 0x880000000ull) == 0x880000000ull);
+  assert(walk(pages, pa0, 0x8b74ff000ull) == 0x8b74ff000ull);
+  assert(walk(pages, pa0, 0x8b7500000ull) == ~0ull);
+  assert(walk(pages, pa0, 0x8bffff000ull) == ~0ull);
+  assert(walk(pages, pa0, 0x8c0000000ull) == 0x8c0000000ull);
+}
+
 int main()
 {
   testCollectModel();
   testPiano21GiBValidSpan();
+  testAdoptedAppendValidSpan();
   return 0;
 }

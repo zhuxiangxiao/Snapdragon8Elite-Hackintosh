@@ -1115,6 +1115,64 @@ static void testPoints()
   bool fingerListed = false;
   for (uint32_t i = 0; i < m.pointCount; ++i) fingerListed = fingerListed || (near(m.points[i].x, nodeX(50), kPx) && m.points[i].area < 30);
   CHECK(fingerListed && m.pointCount <= 1 + kBlobPoints);
+  // Heavy flat-top single press (area ~ 30, outer ring > neighbour / 2 defeats centroidWindow): connected-domain centroid
+  // keeps frame-to-frame X jitter <= 3 px on both linear and calibrated paths when the plateau peak flips cols 29 <-> 30.
+  {
+    auto feedGrid = [&](Matrix &mat, uint16_t &ctr, int32_t p29, int32_t p30) {
+      ChipModel model;
+      model.counter = ctr++;
+      model.produce(1, [&](uint32_t r, uint32_t cc) -> int32_t {
+        static constexpr int32_t kRing[3][3] = {{0, 1100, 800}, {1100, 900, 600}, {700, 500, 300}};
+        if (r < 18 || r > 22 || cc < 27 || cc > 32) return 0;
+        if (r == 20 && cc == 29) return p29;
+        if (r == 20 && cc == 30) return p30;
+        const uint32_t dr = r > 20 ? r - 20 : 20 - r;
+        const uint32_t dc = cc >= 30 ? cc - 30 : 29 - cc;
+        return kRing[dr][dc];
+      });
+      std::vector<uint8_t> pk(model.payload);
+      for (uint32_t i = 0; i < model.payload; ++i) pk[i] = model.get(model.eventBuf() + 256 + i);
+      return matrixFeed(mat, pk.data(), uint32_t(pk.size())) == Feed::decoded;
+    };
+    const Calibration cal = synthetic();
+    for (int mode = 0; mode < 2; ++mode) {
+      Pipeline hp;
+      if (mode == 1) {
+        MatrixConfig cfg;
+        cfg.cal = &cal;
+        matrixReset(*hp.m, cfg);
+        for (uint16_t no = 0; no < kProbeFrames + kRefFrames; ++no) {
+          const std::vector<uint8_t> pk = packet(1, no, nullptr);
+          matrixFeed(*hp.m, pk.data(), uint32_t(pk.size()));
+        }
+        CHECK(hp.m->calibrated);
+      }
+      CHECK(feedGrid(*hp.m, hp.counter, 1388, 1372));
+      CHECK(hp.m->pointCount == 1 && hp.m->points[0].blobPeaks == 1 && hp.m->points[0].area >= 25);
+      const int32_t xA = hp.m->points[0].x;
+      CHECK(feedGrid(*hp.m, hp.counter, 1372, 1388));
+      CHECK(hp.m->pointCount == 1 && hp.m->points[0].blobPeaks == 1 && hp.m->points[0].area >= 25);
+      const int32_t xB = hp.m->points[0].x;
+      CHECK((xB > xA ? xB - xA : xA - xB) <= 3);
+    }
+    // Two peaks inside one connected blob (blobPeaks == 2) still use local windows so neither pulls the other.
+    ChipModel model;
+    model.counter = p.counter++;
+    model.produce(1, [](uint32_t r, uint32_t cc) -> int32_t {
+      if (r != 20) return 0;
+      if (cc == 25) return 200;
+      if (cc == 26) return 900;
+      if (cc == 27 || cc == 28) return 300;
+      if (cc == 29) return 850;
+      if (cc == 30) return 200;
+      return 0;
+    });
+    std::vector<uint8_t> pk(model.payload);
+    for (uint32_t i = 0; i < model.payload; ++i) pk[i] = model.get(model.eventBuf() + 256 + i);
+    CHECK(matrixFeed(m, pk.data(), uint32_t(pk.size())) == Feed::decoded);
+    CHECK(m.pointCount == 2 && m.points[0].blobPeaks == 2 && m.points[1].blobPeaks == 2);
+    CHECK(near(m.points[0].x, nodeX(26), kPx) && near(m.points[1].x, nodeX(29), kPx));
+  }
 }
 
 // The tracker alone: stable IDs while fingers move and pass each other, a dropout under `hold` frames kept, the hysteresis, the
@@ -1229,6 +1287,42 @@ static void testTracker()
     Pipeline p(tc);
     p.hold({Spot{nodeX(20), nodeY(20), 450, 1.3}, Spot{nodeX(17), nodeY(20), 450, 1.0}, Spot{nodeX(23), nodeY(20), 450, 1.0}}, 5);
     CHECK(p.m->pointCount >= 1 && p.m->points[0].blobPeaks >= 3 && trackerActive(p.tr, true) == 0);
+  }
+  {   // velocity-adaptive integer EMA: suppresses slow micro-jitter while preserving fast-move responsiveness
+    Tracker tr;
+    TrackConfig cfg;
+    trackerReset(tr, cfg);
+    MatrixPoint pt{};
+    pt.x = 1000;
+    pt.y = 800;
+    pt.peak = 600;
+    pt.area = 4;
+    pt.strong = true;
+    trackerUpdate(tr, &pt, 1, 0);
+    trackerUpdate(tr, &pt, 1, 8);
+    CHECK(trackerActive(tr, true) == 1 && tr.t[0].x == 1000 && tr.t[0].frames >= 2);
+    int32_t lo = 1000, hi = 1000;
+    for (unsigned i = 0; i < 10; ++i) {
+      pt.x = (i % 2 == 0) ? 1004 : 996;
+      trackerUpdate(tr, &pt, 1, 16 + 8 * i);
+      lo = std::min(lo, tr.t[0].x);
+      hi = std::max(hi, tr.t[0].x);
+    }
+    CHECK(hi - lo <= 4);
+    const int32_t before = tr.t[0].x;
+    pt.x = before + 13;   // between smoothSlowPx (6) and smoothFastPx (20): linear ramp num=11/16
+    trackerUpdate(tr, &pt, 1, 100);
+    CHECK(tr.t[0].x == before + (13 * 11) / 16);
+    pt.x = tr.t[0].x + 20;   // at smoothFastPx (20): zero-lag direct follow
+    trackerUpdate(tr, &pt, 1, 108);
+    CHECK(tr.t[0].x == pt.x);
+    // Drop 1 frame (missed=1, steps=2) and move +24 px (rate=12 px/frame < 20): stays EMA-smoothed (num=10/16 -> +15 px).
+    const int32_t beforeMiss = tr.t[0].x;
+    trackerUpdate(tr, nullptr, 0, 116);
+    CHECK(trackerActive(tr, true) == 1 && tr.t[0].missed == 1);
+    pt.x = beforeMiss + 24;
+    trackerUpdate(tr, &pt, 1, 124);
+    CHECK(tr.t[0].x == beforeMiss + 15 && tr.t[0].x != pt.x);
   }
 }
 

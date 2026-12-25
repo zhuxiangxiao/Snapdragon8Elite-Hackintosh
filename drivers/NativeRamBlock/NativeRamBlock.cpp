@@ -188,13 +188,13 @@ class NativeRamBlock : public IOBlockStorageDevice {
   }
   // The boot reservation, taken by the refill thread as soon as the disk is set up, before the GPU and the desktop take memory and
   // the kernel's address ranges (2026-11-12: at 1080 MiB held no 2 MiB was left in the range IOMallocAligned uses). Default a sixth of
-  // the memory this kernel manages, at most 2 GiB and the budget: 2 GiB with the 13 GiB window, 1365 MiB with 8 GiB; the two desktop
-  // sessions of 2026-11-12 peaked at 1080 and 1552 MiB held. Its pages are wired for the whole boot. Past it the pool grows as Data
-  // is written, from kmem's private data range first (not the GPU's) and smaller chunks when 2 MiB fail.
+  // the memory this kernel manages, at most 512 MiB and the budget: reserving 2 GiB up front exhausts KMA_DATA (~1896 MiB) before the
+  // desktop boots. Its pages are wired for the whole boot. Past it the pool grows on demand as Data is written, from kmem's private
+  // data range first (not the GPU's) and smaller chunks when 2 MiB fail.
   // data-volatile-reserve-mib=N: N MiB (up to the budget; 0: none, the pool grows from the start).
   static uint64_t volatileReservePages(uint64_t budget) {
     uint64_t pages = gPhysSize / 6 / 4096;
-    if (pages > 524288) pages = 524288;
+    if (pages > 131072) pages = 131072;
     uint32_t mib = 0;
     if (PE_parse_boot_argn("data-volatile-reserve-mib", &mib, sizeof mib) && mib <= 65536) pages = mib * 256ULL;
     return pages < budget ? pages : budget;

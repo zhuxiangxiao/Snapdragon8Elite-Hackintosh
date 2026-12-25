@@ -47,6 +47,7 @@ extern "C" task_t kernel_task;
 extern "C" volatile int32_t piano_dpu_stage;
 extern "C" vm_offset_t phystokv_range(uint64_t pa, vm_size_t *length);
 extern "C" boolean_t pmap_valid_page(ppnum_t pn);
+extern "C" boolean_t pmap_valid_address(uint64_t pa);
 extern "C" unsigned pmap_cache_attributes(ppnum_t pn);
 
 #if PIANO_DPU_IOSURFACE_CACHE_MODE
@@ -56,6 +57,11 @@ uint32_t ioSurfaceMapCacheAttribute(const IOSurface *) __asm("__ZNK9IOSurface20g
 #endif
 
 namespace pianodpu {
+bool managedPage(uint64_t pa)
+{
+  return pa >= 0x80000000ull && pa < kXnuDramEnd && pmap_valid_address(pa) && pmap_valid_page(ppnum_t(pa >> 12));
+}
+
 namespace {
 
 using pianoirq::dsb;

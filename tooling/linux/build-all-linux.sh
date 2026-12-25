@@ -68,6 +68,9 @@ K273_ROOT_PART=${K273_ROOT_PART:-macos}
 PARITY_OUT=${PARITY_OUT:-$D/out/userland/full-parity}
 REMOVE_AEA=${REMOVE_AEA:-1}
 PIANO_RAM_GB=${PIANO_RAM_GB:-24}
+# PIANO_MEM_MODE=adopted|standard: the reference hardware runs the 22 GiB HOB-FDT adopted window
+# (build-native-image.sh passes --memory-adoption); standard keeps the legacy XNU window.
+PIANO_MEM_MODE=${PIANO_MEM_MODE:-adopted}
 PIANO_DATA_PERSIST=${PIANO_DATA_PERSIST:-0}
 SUDO=${SUDO:-sudo}
 JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
@@ -75,11 +78,19 @@ JOBS=${JOBS:-$(nproc 2>/dev/null || echo 4)}
 read -r -a SUDO_CMD <<< "$SUDO"
 
 case "$PIANO_RAM_GB" in
-  24) RAM_WINDOW=0x540000000 ;;
-  16) RAM_WINDOW=0x340000000 ;;
+  24) RAM_WINDOW=0x53fe00000 ;;
+  16) RAM_WINDOW=0x33fe00000 ;;
   12) RAM_WINDOW=0x200000000 ;;
   *) echo "Error: PIANO_RAM_GB must be 24, 16, or 12 (got $PIANO_RAM_GB)" >&2; exit 2 ;;
 esac
+# adopted (the reference hardware's 22 GiB HOB-FDT window) overrides the standard baseline above;
+# 12G keeps 0x200000000 in both modes (build-native-image.sh passes --memory-adoption for adopted).
+if [ "$PIANO_MEM_MODE" = adopted ]; then
+  case "$PIANO_RAM_GB" in
+    24) RAM_WINDOW=0x57fe00000 ;;
+    16) RAM_WINDOW=0x37fe00000 ;;
+  esac
+fi
 
 say() { printf '== [build-all-linux] %s\n' "$*"; }
 
@@ -132,7 +143,7 @@ step_systemos() {
     mkdir -p "$R"
   fi
   if [ ! -f "$R/systemos.img" ]; then
-    run "${SUDO_CMD[@]}" bash tooling/k273/make-systemos-linux.sh \
+    run "${SUDO_CMD[@]}" env "PIANO_K27_TREE=$RESEARCH/k27-tree" bash tooling/k273/make-systemos-linux.sh \
       "$M/141-22233-021.dmg" \
       "$M/141-22145-021.dmg" \
       "$M/141-22106-021.dmg" \
@@ -179,6 +190,7 @@ step_kernel() {
 
 step_fd() {
   say "fd (UEFI FD with 21 GiB RAM window ceiling)"
+  run env "UNIXNU_RESEARCH=$RESEARCH" python3 scripts/fetch-pins.py
   run env "JOBS=$JOBS" bash tooling/firmware/build-fd.sh
 }
 
@@ -218,10 +230,52 @@ CALIB
   fi
 }
 
+# piano_fw_env: populate FW_ENV with standard /lib/firmware fallbacks without exporting into
+# unrelated steps (e.g. step_metal). Ubuntu 26.04 hosts carry tablet firmware under /lib/firmware.
+piano_fw_env() {
+  FW_ENV=()
+  if [ -z "${PIANO_GPU_FW:-}" ] && [ ! -f "$D/../xiaomipad-8pro-mainline/firmware/qcom/gen80000_gmu.bin" ] \
+     && { [ -f /lib/firmware/qcom/gen80000_gmu.bin ] || [ -f /lib/firmware/gen80000_gmu.bin ]; }; then
+    FW_ENV+=("PIANO_GPU_FW=/lib/firmware")
+  fi
+  if [ -z "${PIANO_KEYBOARD_FW:-}" ] && [ -f /lib/firmware/nanosic/piano/MCU_Upgrade.bin ]; then
+    FW_ENV+=("PIANO_KEYBOARD_FW=/lib/firmware/nanosic/piano/MCU_Upgrade.bin")
+  fi
+  if [ -z "${PIANO_TOUCH_FW_DIR:-}" ] && [ -f /lib/firmware/novatek/piano/novatek_nt36532_piano_fw_boe.bin ]; then
+    FW_ENV+=("PIANO_TOUCH_FW_DIR=/lib/firmware/novatek/piano")
+  fi
+  if [ -z "${PIANO_VIDEO_FW:-}" ] && [ -f /lib/firmware/qcom/sm8750/vpu35_4v.mbn ]; then
+    FW_ENV+=("PIANO_VIDEO_FW=/lib/firmware/qcom/sm8750/vpu35_4v.mbn")
+  fi
+  if [ -z "${PIANO_AUDIO_PRESET:-}" ] && [ -f /lib/firmware/foursemi/piano/fs19xx.fsm ]; then
+    FW_ENV+=("PIANO_AUDIO_PRESET=/lib/firmware/foursemi/piano/fs19xx.fsm")
+  fi
+}
+
 step_kexts() {
   say "kexts (native drivers)"
+  if [ ! -f "$D/out/inputs/piano-boot.dtb" ]; then
+    local v110=${PIANO_V110:-${HOME:-}/Downloads/XiaomiPad8Pro-Ubuntu/v1.1.0}
+    if [ -f "$v110/release/boot/boot-ram-maintenance.img" ]; then
+      run python3 tooling/repro/boot-dtb.py "$v110/release/boot/boot-ram-maintenance.img" "$D/out/inputs/piano-boot.dtb"
+    else
+      echo "warning: out/inputs/piano-boot.dtb missing; no maintenance image at $v110/release/boot/boot-ram-maintenance.img (set PIANO_V110 to your v1.1.0 release)" >&2
+    fi
+  fi
+  if [ ! -f "$D/data/camera/MANIFEST" ]; then
+    echo "warning: data/camera/MANIFEST missing (the PianoCamera kext build needs it); regenerate after extracting the tablet's sensor tables:" >&2
+    echo "  python3 tooling/camera/sensor-tables.py extract <tables-dir> data/camera" >&2
+    echo "  python3 tooling/camera/sensor-tables.py manifest data/camera > data/camera/MANIFEST" >&2
+  fi
   piano_touch_calibration
-  run env "K273_KC=$I/kc/kc273-mac17j.bin" "K27_DIR=$RESEARCH/k27-tree" \
+  piano_fw_env
+  # On Linux, cc/c++ resolve to GCC (15+ on Ubuntu 26.04), whose -Wextra/-Werror rules diverge from
+  # the Clang toolchain the host tests target (cf. build-native-gop-display.sh & scripts/ci/self-tests.py).
+  local kexts_cc_env=()
+  if [ -z "${CC:-}" ] && command -v clang >/dev/null 2>&1; then kexts_cc_env+=("CC=clang"); fi
+  if [ -z "${CXX:-}" ] && command -v clang++ >/dev/null 2>&1; then kexts_cc_env+=("CXX=clang++"); fi
+  run env ${FW_ENV[@]+"${FW_ENV[@]}"} ${kexts_cc_env[@]+"${kexts_cc_env[@]}"} \
+    "K273_KC=$I/kc/kc273-mac17j.bin" "K27_DIR=$RESEARCH/k27-tree" \
     "WORK=$D/out/ci" "OUT=$D/out/ci/out" "MACOS_SDK=$MACOS_SDK" \
     bash tooling/ci/build-kexts.sh
 }
@@ -252,13 +306,134 @@ step_image() {
     "PIANO_METAL_V2_BUNDLE=$D/metal-v2/build-bundle/NativeAdrenoMetalV2.bundle"
   )
   [ "$PIANO_RAM_GB" = 24 ] && image_env+=("PIANO_EXTRA_RAM=1")
+  image_env+=("PIANO_MEM_MODE=$PIANO_MEM_MODE")
+  if [ "$PIANO_MEM_MODE" = adopted ]; then
+    image_env+=("PIANO_EXTRA_ARGS=piano-mem-mode=adopted ${PIANO_EXTRA_ARGS:-}")
+  fi
+  if [ -n "${PIANO_SINGLE_VOLUME_UUID:-}" ]; then
+    image_env+=("PIANO_SINGLE_VOLUME_UUID=$PIANO_SINGLE_VOLUME_UUID")
+  fi
   if [ -f "$D/private/bluetooth-address" ]; then
     image_env+=("PIANO_BT_ADDRESS_FILE=$D/private/bluetooth-address")
   fi
-  # The parity step's staged seed/trust (when present) is what the image takes (build-native-image.sh's documented
-  # PIANO_SEED/PIANO_TRUST override): it carries the full-parity userland (BT Path 1 + Dynamic Island + PianoStatus).
-  if [ -f "$PARITY_OUT/scratch-data.img" ] && [ -f "$PARITY_OUT/kernel.macho.trustcache" ]; then
-    image_env+=("PIANO_SEED=$PARITY_OUT/scratch-data.img" "PIANO_TRUST=$PARITY_OUT/kernel.macho.trustcache")
+  # Preserve an explicit PIANO_SEED; otherwise, for persistent boots prefer the pinned base seed so upgrades
+  # never trip NativeRamBlock state=7 by silently substituting a rebuilt parity scratch-data.img.
+  local chosen_seed="${PIANO_SEED:-}"
+  if [ -z "$chosen_seed" ] && [ "$PIANO_DATA_PERSIST" = 2 ] && [ -f "$D/tooling/persist/base-seed.py" ]; then
+    local pinned_seed
+    pinned_seed=$(python3 "$D/tooling/persist/base-seed.py" path 2>/dev/null || true)
+    if [ -n "$pinned_seed" ] && [ -f "$pinned_seed" ]; then
+      chosen_seed="$pinned_seed"
+    fi
+  fi
+  if [ -z "$chosen_seed" ] && [ -f "$PARITY_OUT/scratch-data.img" ] && [ -f "$PARITY_OUT/kernel.macho.trustcache" ]; then
+    chosen_seed="$PARITY_OUT/scratch-data.img"
+  fi
+  if [ -n "$chosen_seed" ]; then
+    image_env+=("PIANO_SEED=$chosen_seed")
+    # When the primary seed is a pinned base (base.json without userland.json), pass the staged full-parity seed
+    # for the companion volatile out/ram-dump image so boot_args.check_userland() stays strictly enforced.
+    if [ "$chosen_seed" != "$PARITY_OUT/scratch-data.img" ] \
+       && [ ! -f "$(dirname "$chosen_seed")/userland.json" ] \
+       && [ -f "$PARITY_OUT/scratch-data.img" ] \
+       && [ -f "$PARITY_OUT/userland.json" ]; then
+      image_env+=("PIANO_DUMP_SEED=$PARITY_OUT/scratch-data.img")
+    fi
+  fi
+  if [ -f "$PARITY_OUT/kernel.macho.trustcache" ]; then
+    image_env+=("PIANO_TRUST=$PARITY_OUT/kernel.macho.trustcache")
+  fi
+  # Fail-closed guard: never pack a mismatched seed into a persistent tablet image.
+  if [ "$PIANO_DATA_PERSIST" = 2 ] && [ -n "${PIANO_INSTALLED_SEED:-}" ]; then
+    local check_seed="$chosen_seed"
+    [ -z "$check_seed" ] && [ -f "$I/root/scratch-data.img" ] && check_seed="$I/root/scratch-data.img"
+    if [ -z "$check_seed" ] || [ ! -f "$check_seed" ]; then
+      echo "build-all-linux.sh: PIANO_DATA_PERSIST=2 with PIANO_INSTALLED_SEED set, but no seed image found to verify" >&2
+      exit 1
+    fi
+    python3 - "$D/tooling/persist" "$check_seed" "$PIANO_INSTALLED_SEED" <<'PY' || exit 1
+import sys
+sys.path.insert(0, sys.argv[1])
+import common
+seed_path, installed = sys.argv[2], sys.argv[3].strip()
+info = common.seed_info(seed_path)
+actual = info["identity_sha256"]
+if len(installed) < 8 or not common.same_seed(actual, installed):
+    sys.stderr.write(
+        f"build-all-linux.sh: seed identity mismatch: {seed_path} has {actual}, "
+        f"but PIANO_INSTALLED_SEED expects {installed}\n"
+    )
+    sys.exit(1)
+PY
+  fi
+  # Fall back to the CI-built k273 tree when the default out/k273 tree is absent.
+  if [ -z "${K273_TREE:-}" ]; then
+    local tree_name=k27-tree
+    if [ "${PIANO_K27_GPU_TIER_WC:-1}" = 1 ]; then tree_name=k27-tree-gpu-tier-wc; fi
+    if [ ! -f "$D/out/k273/$tree_name/k27/kc-build273-piano.py" ] \
+       && [ -f "$D/out/ci/k273-tree/k27/kc-build273-piano.py" ]; then
+      image_env+=("K273_TREE=$D/out/ci/k273-tree")
+    fi
+  fi
+  image_env+=("MACOS_SDK=$MACOS_SDK")
+  if [ -z "${PIANO_K27_TREE:-}" ] && [ -d "$RESEARCH/k27-tree" ]; then
+    image_env+=("PIANO_K27_TREE=$RESEARCH/k27-tree")
+  fi
+  if [ -z "${CC:-}" ] && command -v clang >/dev/null 2>&1; then
+    image_env+=("CC=clang")
+  fi
+  if [ -z "${CXX:-}" ] && command -v clang++ >/dev/null 2>&1; then
+    image_env+=("CXX=clang++")
+  fi
+  piano_fw_env
+  if [ "${#FW_ENV[@]}" -gt 0 ]; then
+    image_env+=("${FW_ENV[@]}")
+  fi
+  # Ensure UniXNU patches are applied idempotently before packing the image.
+  if [ -d "$RESEARCH/UniXNU/.git" ]; then
+    local missing_unixnu_patch=0 patch
+    for patch in "$D"/firmware/patches/unixnu/*.patch; do
+      [ -f "$patch" ] || continue
+      if ! git -C "$RESEARCH/UniXNU" apply --reverse --check "$patch" >/dev/null 2>&1; then
+        missing_unixnu_patch=1
+        break
+      fi
+    done
+    if [ "$missing_unixnu_patch" = 1 ]; then
+      run env "UNIXNU_RESEARCH=$RESEARCH" python3 scripts/fetch-pins.py --only UniXNU
+    fi
+  fi
+  # PIANO_DATA_PERSIST=2: auto-probe live overlay dir and read-only target partition last LBA.
+  if [ "$PIANO_DATA_PERSIST" = 2 ]; then
+    if [ -z "${PIANO_BOOTARGS_LIVE_DIR:-}" ]; then
+      local cand
+      for cand in "$PARITY_OUT/live" "$D/out/userland/full-parity-live" "$D/out/userland/live"; do
+        if [ -f "$cand/live.json" ] && [ -f "$cand/userland-update.tar" ]; then
+          image_env+=("PIANO_BOOTARGS_LIVE_DIR=$cand")
+          break
+        fi
+      done
+    fi
+    if [ "$K273_ROOT_PART" != windows ] && [ -z "${PIANO_MACOS_PART_LAST:-}" ] \
+       && [ -e "/dev/disk/by-partlabel/$K273_ROOT_PART" ]; then
+      local part_dev part_name disk_path start size lbs last_lba
+      part_dev=$(readlink -f "/dev/disk/by-partlabel/$K273_ROOT_PART" 2>/dev/null || true)
+      if [ -n "$part_dev" ]; then
+        part_name=$(basename "$part_dev")
+        disk_path=$(dirname "$(readlink -f "/sys/class/block/$part_name" 2>/dev/null || true)")
+        if [ -r "/sys/class/block/$part_name/start" ] \
+           && [ -r "/sys/class/block/$part_name/size" ] \
+           && [ -r "$disk_path/queue/logical_block_size" ]; then
+          start=$(cat "/sys/class/block/$part_name/start")
+          size=$(cat "/sys/class/block/$part_name/size")
+          lbs=$(cat "$disk_path/queue/logical_block_size")
+          if [ "$lbs" -gt 0 ] 2>/dev/null; then
+            last_lba=$(( (start + size) * 512 / lbs - 1 ))
+            image_env+=("PIANO_MACOS_PART_LAST=$last_lba")
+          fi
+        fi
+      fi
+    fi
   fi
   run env "${image_env[@]}" bash tooling/k273/build-k273-image.sh
 }
@@ -267,10 +442,12 @@ step_gates() {
   say "gates (6/6 binary hard gates before fastboot boot)"
   local ram_img="$D/out/ram/boot-piano-macos-ram-A-bundled.img"
   local cdhash_file="$D/metal-v2/build-bundle/NativeAdrenoMetalV2.cdhash"
+  local fw_dir="$D/out/firmware"
+  [ -d "$D/out/native-kexts/PianoA830/firmware" ] && fw_dir="$D/out/native-kexts/PianoA830/firmware"
   local gate_cmd=(
     python3 tools/check-kc-gates.py
     --ram-img "$ram_img"
-    --firmware-dir "$D/out/firmware"
+    --firmware-dir "$fw_dir"
     --kc-log "$D/out/k27/build-kc.log"
     --check-git-clean "$D"
   )

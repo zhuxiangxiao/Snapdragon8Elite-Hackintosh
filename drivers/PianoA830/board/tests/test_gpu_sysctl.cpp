@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -Ihost-include -I../../adreno830/platform/sm8750 test_gpu_sysctl.cpp -o /tmp/test_gpu_sysctl && /tmp/test_gpu_sysctl
+// c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -Ihost-include -I../../adreno830/platform/sm8750 -I../../adreno830/tests test_gpu_sysctl.cpp -o /tmp/test_gpu_sysctl && /tmp/test_gpu_sysctl
 #include "PianoGpuSysctl.h"
 #include <cstdio>
 #include <cstdlib>

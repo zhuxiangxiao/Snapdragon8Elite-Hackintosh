@@ -33,9 +33,16 @@ constexpr unsigned kPanelIdGpio = 100;        // DT panel id-gpios: low = p81 42
 // x8r8g8b8 3200x2136 stride 0x3200; NativeGopDisplay's PE_state.video).
 constexpr uint64_t kSplash = 0xfc800000, kSplashBytes = 0x2b00000;
 constexpr uint32_t kPanelWidth = 3200, kPanelHeight = 2136, kSplashStride = 12800;
-// XNU's whole DRAM window (dts/piano.dts memory@8c0000000, 13 GiB): every IOSurface lives above 4 GiB, so a 32-bit DPU fetch
-// address (below) can reach a surface only through an SMMU translation.
-constexpr uint64_t kXnuDramBase = 0x8c0000000ull, kXnuDramEnd = 0xe00000000ull;
+// XNU's DRAM ceiling (dts/piano.dts memory@8c0000000, 13 GiB; adopted 22 GiB adds 0x880000000..0x8b7500000 and future
+// Region 0 0x80000000..0x100000000). Every IOSurface still sits where a 32-bit DPU fetch address reaches it only through
+// an SMMU translation; the kernel validates each page via pmap_valid_address/pmap_valid_page (PianoVideo.cpp's pattern).
+constexpr uint64_t kXnuDramEnd = 0xe00000000ull;
+#ifdef KERNEL
+bool managedPage(uint64_t pa);
+#else
+constexpr uint64_t kXnuDramBase = 0x880000000ull;
+inline bool managedPage(uint64_t pa) { return pa >= kXnuDramBase && pa < kXnuDramEnd; }
+#endif
 
 // The DPU's SMMU streams: DT iommus = <&apps_smmu 0x800 0x2> (so 0x800 and 0x802); the stock overlay adds 0x801 (secure bank).
 constexpr uint16_t kStreamDpu = 0x800, kStreamDpuMask = 0x2, kStreamDpuSecure = 0x801;

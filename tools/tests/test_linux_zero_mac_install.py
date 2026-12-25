@@ -472,17 +472,62 @@ class TestCleanCloneBlockerFixes(unittest.TestCase):
     def test_prepare_k27_tree_identity_flags_and_obj_reset(self):
         txt = self._read('tooling/k273/prepare-k27-tree.sh')
         self.assertIn('GIT_COMMIT_ID=(-c user.name="piano-build" -c user.email="build@localhost")', txt)
-        self.assertEqual(txt.count('"${GIT_COMMIT_ID[@]}" commit -q -m'), 2)
+        self.assertEqual(txt.count('"${GIT_COMMIT_ID[@]}" commit -q -m'), 1)
         self.assertIn('FRESH_CLONE=0', txt)
         self.assertIn('PATCHES_APPLIED=0', txt)
-        self.assertEqual(txt.count('PATCHES_APPLIED=1;'), 2)
+        self.assertEqual(txt.count('PATCHES_APPLIED=1;'), 1)
         self.assertIn('kernel-k27-0066-native.macho', txt)
         self.assertIn('TAG=0066', txt)
         rm_idx = txt.index('rm -rf "$T/out/x12377/build/xnu/k27-native-obj"')
         build_idx = txt.index('./build-k27-piano.sh')
         self.assertLess(rm_idx, build_idx)
+        # K273_TREE may point outside the repo ($RUNNER_TEMP/k273-tree), so
+        # $D/out/k273 must exist before the kernel-relink.log redirect.
+        mkdir_idx = txt.index('mkdir -p "$D/out/k273"')
+        relink_idx = txt.index('kernel-relink.log')
+        self.assertLess(mkdir_idx, relink_idx)
         clone_block = txt.split('if [ ! -d "$T" ]; then')[1].split('\nfi')[0]
         self.assertIn('FRESH_CLONE=1', clone_block)
+
+    def test_a830_host_tests_pins_file_env_override(self):
+        # P1-5: the pins path honours PIANO_GPU_PINS_FILE so a redirected
+        # firmware tree can be tested without touching the package default.
+        txt = self._read('tooling/k27/run-a830-host-tests.py')
+        self.assertIn(
+            "Path(os.environ['PIANO_GPU_PINS_FILE']) if os.environ.get('PIANO_GPU_PINS_FILE') "
+            "else (PACKAGE / 'board/piano-gpu-firmware.json')", txt)
+
+    def test_pianoauto_defaults_to_clang_on_linux(self):
+        # P1-8b: with CC/CXX unset on Linux, fall back to clang/clang++ when
+        # they are on PATH (host GCC breaks the -Werror / ASan host tests).
+        txt = self._read('drivers/PianoAuto/tests/run-host-tests.py')
+        self.assertIn('import shutil', txt)
+        self.assertIn("if sys.platform.startswith('linux') and shutil.which('clang'):", txt)
+        self.assertIn("if sys.platform.startswith('linux') and shutil.which('clang++'):", txt)
+        self.assertIn('def cxx():', txt)
+        self.assertNotIn("os.environ.get('CXX', 'c++')", txt)
+
+    def test_rotated_signing_sets_identifier(self):
+        # P1-9: the rotated helper must sign with its own bundle identifier.
+        txt = self._read('tooling/k27/build-piano-rotated.sh')
+        self.assertIn('--identifier com.unixnu.piano-rotated', txt)
+
+    def test_mkbootimg_pin_matches_tracked_script(self):
+        # P1-11: the embedded SHA-256 must track the mkbootimg.py in this repo,
+        # otherwise every clean clone dies at the ram-image guard.
+        expected = hashlib.sha256(
+            (REPO / 'tooling/bootimg/mkbootimg.py').read_bytes()).hexdigest()
+        txt = self._read('tooling/bootimg/build-ram-images.py')
+        self.assertIn("MKBOOTIMG_SHA256 = '%s'" % expected, txt)
+
+    def test_live_bootargs_guard_respects_replace_and_scratch(self):
+        # P1-12d: `live` must not be set for replace/scratch data stores --
+        # those are not the persistent-install layout check_userland(live=True)
+        # verifies.
+        txt = self._read('tooling/bootimg/build-ram-images.py')
+        self.assertIn(
+            "live = resumes and not store_record.get('replace') "
+            "and not store_record.get('scratch')", txt)
 
     def _run_stage(self, mod, argv):
         old = sys.argv

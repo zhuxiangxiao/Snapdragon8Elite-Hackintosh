@@ -18,6 +18,7 @@
 Synthetic inputs only; nothing here talks to a display, a sensor or a driver."""
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,21 @@ KERNEL = ['-target', 'arm64-apple-macos13', '-ffreestanding', '-fno-builtin', '-
 
 
 def cc():
-    return os.environ.get('CC', 'cc')
+    value = os.environ.get('CC')
+    if value:
+        return value
+    if sys.platform.startswith('linux') and shutil.which('clang'):
+        return 'clang'   # clang: GCC 15's -Werror=misleading-indentation / ASan failures on Linux
+    return 'cc'
+
+
+def cxx():
+    value = os.environ.get('CXX')
+    if value:
+        return value
+    if sys.platform.startswith('linux') and shutil.which('clang++'):
+        return 'clang++'
+    return 'c++'
 
 
 def run(exe):
@@ -61,8 +76,7 @@ def ambient_tests(out):
         objects.append(out / (source.stem + '.o'))
         subprocess.run([cc(), '-std=c11', *WARN, *SANITIZE, *INCLUDES, '-c', str(source), '-o', str(objects[-1])], check=True)
     exe = out / 'ambient_host'
-    cxx = os.environ.get('CXX', 'c++')
-    subprocess.run([cxx, '-std=c++20', *WARN, *SANITIZE, *INCLUDES, '-I', str(BACKLIGHT), str(HERE / 'ambient_host.cpp'),
+    subprocess.run([cxx(), '-std=c++20', *WARN, *SANITIZE, *INCLUDES, '-I', str(BACKLIGHT), str(HERE / 'ambient_host.cpp'),
                     *map(str, objects), '-o', str(exe)], check=True)
     run(exe)
 
@@ -118,13 +132,13 @@ def kernel_checks(out, c_files=(), headers=(), cpp_headers=()):
         for language, std in (('c', 'c11'), ('c++', 'c++17')):
             probe = out / f'probe.{"c" if language == "c" else "cpp"}'
             probe.write_text(f'#include "{header}"\n')
-            compiler = cc() if language == 'c' else os.environ.get('CXX', 'c++')
+            compiler = cc() if language == 'c' else cxx()
             flags = ['-fno-exceptions', '-fno-rtti'] if language == 'c++' else []
             subprocess.run([compiler, f'-std={std}', *KERNEL, *flags, *INCLUDES, '-c', str(probe), '-o', str(out / 'k.o')], check=True)
     for header in cpp_headers:
         probe = out / 'probe.cpp'
         probe.write_text(f'#include "{header}"\nuint16_t probe(pianoauto::Ambient &a) {{ a.target(500, 1); a.step(1); return a.code(); }}\n')
-        subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', *KERNEL, '-fno-exceptions', '-fno-rtti', *INCLUDES, '-c', str(probe),
+        subprocess.run([cxx(), '-std=c++17', *KERNEL, '-fno-exceptions', '-fno-rtti', *INCLUDES, '-c', str(probe),
                         '-o', str(out / 'k.o')], check=True)
     print(f'PASS kernel constraints: {len(c_files)} C files and {len(headers) + len(cpp_headers)} headers freestanding, '
           'general registers only')

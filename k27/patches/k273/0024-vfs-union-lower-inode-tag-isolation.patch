@@ -259,12 +259,13 @@ diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
-@@ -13574,3 +13574,38 @@
+@@ -13574,3 +13574,39 @@
  	}
  	return flags;
  }
 +
-+#define VIRT_UNION_LOWER_INO_BIT (1ULL << 56)
++/* sealed APFS OS inodes carry 0x0fffffff_xxxxxxxx (bit 56 already 1); bits 60..63 are 0 -> tag at 62 */
++#define VIRT_UNION_LOWER_INO_BIT (1ULL << 62)
 +
 +int
 +virt_union_is_lower(mount_t mp)

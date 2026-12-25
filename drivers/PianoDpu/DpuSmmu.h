@@ -130,11 +130,11 @@ bool mapSlot(Tables &t, unsigned slot, const uint64_t *pages, unsigned count, ui
     return false;
   }
   for (unsigned i = 0; i < count; ++i)
-    if ((pages[i] & 0xfffu) || pages[i] < kXnuDramBase || pages[i] >= kXnuDramEnd) {
+    if ((pages[i] & 0xfffu) || !managedPage(pages[i])) {
       *why = "a page outside XNU's RAM or not 4 KiB aligned";
       return false;
     }
-  if ((guardPa & 0x3fffu) || guardPa < kXnuDramBase || guardPa >= kXnuDramEnd) {
+  if ((guardPa & 0x3fffu) || !managedPage(guardPa)) {
     *why = "the guard page";
     return false;
   }
@@ -159,11 +159,11 @@ template <class Clean>
 bool mapCursorArena(Tables &t, uint64_t *l3Cpu, uint64_t l3Pa, const uint64_t *slot0Pages, const uint64_t *slot1Pages,
                     uint64_t guardPa, Clean clean, const char **why)
 {
-  if (!l3Cpu || (l3Pa & 0xfffu) || l3Pa < kXnuDramBase || l3Pa >= kXnuDramEnd) {
+  if (!l3Cpu || (l3Pa & 0xfffu) || !managedPage(l3Pa)) {
     *why = "invalid cursor L3 table";
     return false;
   }
-  if ((guardPa & 0x3fffu) || guardPa < kXnuDramBase || guardPa >= kXnuDramEnd) {
+  if ((guardPa & 0x3fffu) || !managedPage(guardPa)) {
     *why = "the guard page";
     return false;
   }
@@ -174,7 +174,7 @@ bool mapCursorArena(Tables &t, uint64_t *l3Cpu, uint64_t l3Pa, const uint64_t *s
       return false;
     }
     for (unsigned i = 0; i < kCursorSlotPages; ++i)
-      if ((inputs[s][i] & 0xfffu) || inputs[s][i] < kXnuDramBase || inputs[s][i] >= kXnuDramEnd) {
+      if ((inputs[s][i] & 0xfffu) || !managedPage(inputs[s][i])) {
         *why = "a cursor page outside XNU's RAM or not 4 KiB aligned";
         return false;
       }

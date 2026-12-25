@@ -804,10 +804,11 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         fm.is_ycbcr_2plane ? params->plane1_gpu_va : 0ULL);
 
     if (fm.is_ycbcr_2plane) {
-        if (params->plane1_gpu_va == 0ULL || (params->plane1_gpu_va & 63ULL) != 0ULL) {
+        if (params->plane1_gpu_va == 0ULL || (params->plane1_gpu_va & 63ULL) != 0ULL ||
+            params->plane1_stride_bytes == 0u || (params->plane1_stride_bytes & 63u) != 0u) {
             return NM_EMIT_ERR_INVALID_ALIGNMENT;
         }
-        /* DW5: BASE_U_HI | UV_PITCH for multiplanar */
+        /* DW5: BASE_U_HI for multiplanar (UV_PITCH is in DW9[26:17]) */
         out_dwords[5] = static_cast<uint32_t>((params->plane1_gpu_va >> 32u) & 0x1FFFFULL);
         out_dwords[6] = nmv2_a8xx_tex_memobj_6(tex_line_offset_bits, pitchalign, 0u);
         out_dwords[7] =

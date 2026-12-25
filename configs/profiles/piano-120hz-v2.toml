@@ -30,6 +30,7 @@ args = [
   "native-ufs-root-part=macos" ,
   "panic_on_crash_disabled=1" ,
   "data-volatile-mib=3072" ,
+  "data-volatile-reserve-mib=512" ,
   "cs-native4k-skip=1" ,
   "native-gop-display-flip=1" ,
   "data-store-concurrent=2" ,
@@ -157,6 +158,6 @@ args = [
   "native-gop-display-dyn-refresh=1" ,
   "piano-power-hv=1" ,
   "piano-power-hv-caps=1" ,
-  "piano-gpu-pt-2m=0" ,
+  "piano-gpu-pt-2m=1" ,
   "piano-gpu-app-inflight=2" ,
 ]

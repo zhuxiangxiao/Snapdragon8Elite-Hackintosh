@@ -7,8 +7,8 @@
 #   tooling/linux/stage-full-parity-linux.sh [--dry-run] [--skip-bt] [--skip-di] [--skip-status] [--skip-camera]
 #                                            [--systemos-mount DIR] [--seed PATH] [--trust PATH] [--out DIR]
 #
-# Steps: build PianoStatus.app -> extract the original bluetoothd + MenuBarAgent + sysextd from the SystemOS image (read-only
-# apfs mount, or a pre-mounted --systemos-mount DIR) into a scratch directory strictly outside every Git checkout ->
+# Steps: build PianoStatus.app -> extract the original bluetoothd + MenuBarAgent + sysextd from the OS DMG (read-only
+# APFS mount via losetup, or a pre-mounted --systemos-mount DIR) into a scratch directory strictly outside every Git checkout ->
 # build-runtime.py (Bluetooth Path 1) -> build-di-runtime.py (Dynamic Island, reusing the BT runtime's mount helper)
 # -> build-linux-camera.py --with-tools --sysextd (camera apps + the re-pinned sysextd overlay, zero Apple developer certs)
 # -> stage.py with PIANO_BT_RUNTIME / PIANO_DI_RUNTIME / PIANO_CAMERA_LINUX_RUNTIME / PIANO_STATUS_APP, --gpu-bundle, --seed, --trust, --out.
@@ -17,7 +17,7 @@
 # Environment:
 #   K273_INPUTS        IPSW & root working directory (default: out/inputs/k273)
 #   MACOS_SDK          path to MacOSX*.sdk (default: auto-detect under $UNIXNU_TOOLCHAIN/sdks)
-#   SYSTEMOS_IMG       the SystemOS image to extract from (default: $K273_INPUTS/root/systemos.img)
+#   PIANO_OS_DMG       the macOS OS DMG to extract from (default: $K273_INPUTS/26C5035r/141-22233-021.dmg, else the first *.dmg under $K273_INPUTS/26C5035r/)
 #   PIANO_SEED         the Data seed to stage into (default: $K273_INPUTS/root/scratch-data.img)
 #   PIANO_TRUST        the trust cache to extend (default: $K273_INPUTS/root/kernel.macho.trustcache)
 #   PIANO_OUT          the staging output directory (default: out/userland/full-parity)
@@ -54,7 +54,14 @@ done
 
 I=${K273_INPUTS:-$D/out/inputs/k273}
 R=$I/root
-SYSTEMOS_IMG=${SYSTEMOS_IMG:-$R/systemos.img}
+PIANO_OS_DMG=${PIANO_OS_DMG:-}
+if [ -z "$PIANO_OS_DMG" ]; then
+  if [ -f "$I/26C5035r/141-22233-021.dmg" ]; then
+    PIANO_OS_DMG="$I/26C5035r/141-22233-021.dmg"
+  elif [ -d "$I/26C5035r" ]; then
+    PIANO_OS_DMG=$(find "$I/26C5035r" -maxdepth 1 -name '*.dmg' 2> /dev/null | sort | sed -n '1p')
+  fi
+fi
 SEED=${SEED:-${PIANO_SEED:-$R/scratch-data.img}}
 TRUST=${TRUST:-${PIANO_TRUST:-$R/kernel.macho.trustcache}}
 OUT=${OUT:-${PIANO_OUT:-$D/out/userland/full-parity}}
@@ -93,8 +100,10 @@ while [ "$p" != / ]; do
   p=$(dirname "$p")
 done
 MNT=
+OS_LOOP=
 cleanup() {
   [ -n "$MNT" ] && "${SUDO_CMD[@]}" umount "$MNT" 2> /dev/null || true
+  [ -n "$OS_LOOP" ] && "${SUDO_CMD[@]}" losetup -d "$OS_LOOP" 2> /dev/null || true
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -134,16 +143,36 @@ if [ "${NEED_ORIGINALS:-0}" = 1 ]; then
       echo "would extract bluetoothd + MenuBarAgent + sysextd from $SYSTEMOS_MOUNT"
     fi
   elif [ "$DRY_RUN" = 1 ]; then
-    echo "would mount $SYSTEMOS_IMG read-only (apfs, loop) and extract bluetoothd + MenuBarAgent + sysextd"
+    echo "would mount $PIANO_OS_DMG read-only (apfs, losetup) and extract bluetoothd + MenuBarAgent + sysextd"
   else
-    [ -f "$SYSTEMOS_IMG" ] || { echo "error: no $SYSTEMOS_IMG: tooling/linux/build-all-linux.sh systemos" >&2; exit 1; }
-    say "systemos (read-only apfs mount of $SYSTEMOS_IMG)"
+    [ -n "$PIANO_OS_DMG" ] && [ -f "$PIANO_OS_DMG" ] ||
+      { echo "error: no OS DMG found under $I/26C5035r/ (set PIANO_OS_DMG)" >&2; exit 1; }
+    say "os-dmg (read-only apfs mount of $PIANO_OS_DMG)"
+    OS_LOOP=$("${SUDO_CMD[@]}" losetup -f --show -r -P "$PIANO_OS_DMG")
+    "${SUDO_CMD[@]}" udevadm settle 2> /dev/null || true
+    OS_DEV=
+    for part in "${OS_LOOP}"p* "$OS_LOOP"; do
+      [ -b "$part" ] || continue
+      if "${SUDO_CMD[@]}" python3 - "$part" <<'PY'
+import sys
+with open(sys.argv[1], 'rb') as fh:
+    fh.seek(32)
+    sys.exit(0 if fh.read(4) == b'NXSB' else 1)
+PY
+      then
+        OS_DEV=$part
+        break
+      fi
+    done
+    [ -n "$OS_DEV" ] || { echo "error: no APFS container (NXSB) partition in $PIANO_OS_DMG" >&2; exit 1; }
     MNT=$TMP/mnt
     mkdir -p "$MNT"
-    "${SUDO_CMD[@]}" mount -t apfs -o ro,loop "$SYSTEMOS_IMG" "$MNT"
+    "${SUDO_CMD[@]}" mount -t apfs -o ro "$OS_DEV" "$MNT"
     extract_originals "$MNT"
     "${SUDO_CMD[@]}" umount "$MNT"
     MNT=
+    "${SUDO_CMD[@]}" losetup -d "$OS_LOOP"
+    OS_LOOP=
   fi
 fi
 

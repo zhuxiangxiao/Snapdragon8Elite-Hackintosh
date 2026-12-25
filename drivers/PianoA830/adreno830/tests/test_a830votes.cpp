@@ -323,21 +323,21 @@ static void testLevelSelection()
     const Spec s={1,true,{1,0,0},false,false};
     load(s);
     static A830VoteTables t;
-    struct Case {uint32_t fuse,soc,fused;int bin;uint8_t levels;uint32_t topMhz;};
+    struct Case {uint32_t fuse,soc,fused;int bin;uint8_t levels;uint32_t topMhz;uint8_t initial;};
     const Case cases[]={
-        {A830VotesNoFuse,0,1,5,11,900},    /* no fuse: never fused, whatever the knob (the fallback SKU group still matches) */
-        {0xBE,0,1,0,11,900},               /* bin 0: nothing above 900 MHz */
-        {0xDD,0,1,1,13,1050},              /* bin 1: 967, 1050 (the repeated 1050 once) */
-        {0xE8,0,1,2,14,1100},
-        {0xF2,0,1,4,14,1150},
-        {0x123,1,1,3,14,1100},             /* SKU group {1, 2} */
-        {0x123,3,1,5,15,1200},             /* fallback SKU group {3, 0} */
-        {0xDD,0,0,1,11,900},               /* matched but pagani-gpu-speedbin=0: recorded only */
+        {A830VotesNoFuse,0,1,5,11,900,2},    /* no fuse: never fused, whatever the knob (the fallback SKU group still matches) */
+        {0xBE,0,1,0,11,900,2},               /* bin 0: nothing above 900 MHz */
+        {0xDD,0,1,1,13,1050,3},              /* bin 1: 967, 1050 (the repeated 1050 once) */
+        {0xE8,0,1,2,14,1100,2},
+        {0xF2,0,1,4,14,1150,2},
+        {0x123,1,1,3,14,1100,2},             /* SKU group {1, 2} */
+        {0x123,3,1,5,15,1200,2},             /* fallback SKU group {3, 0} */
+        {0xDD,0,0,1,11,900,2},               /* matched but pagani-gpu-speedbin=0: recorded only */
     };
     for(const Case &c:cases) {
         const A830VoteInputs inputs={c.fuse,c.soc,c.fused,0};
         CHECK(A830Votes::build(db,board,inputs,&t)==kIOReturnSuccess);
-        CHECK(t.bin==c.bin && t.levels==c.levels && t.level[t.levels-1].khz==c.topMhz*1000 && t.initial==2);
+        CHECK(t.bin==c.bin && t.levels==c.levels && t.level[t.levels-1].khz==c.topMhz*1000 && t.initial==c.initial);
         CHECK(t.fused==(c.fused && c.fuse!=A830VotesNoFuse && c.bin>=0));
         for(unsigned i=1;i<t.levels;++i)CHECK(t.level[i].khz>t.level[i-1].khz);
         checkTables(t,s,0);

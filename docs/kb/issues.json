@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-23",
+  "updated": "2026-12-24",
   "note": "Index of recorded engineering issues. Each path is relative to the repo root and must exist. New issues follow docs/kb/templates/issue.md and land in the current version snapshot directory.",
   "issues": [
     {
@@ -250,6 +250,126 @@
       "status": "resolved",
       "snapshot": "v0.7.1-20261223",
       "path": "docs/kb/v0.7.1-20261223/issues/build/BUILD-003-pure-linux-zero-mac-install-chain-and-legacy-cleanup.md"
+    },
+    {
+      "id": "VM-001",
+      "domain": "vm",
+      "title": "4 KiB desktop VM parity, fixed-PAC shared AUTH cache, and KVA-bounded compressor",
+      "status": "resolved",
+      "snapshot": "v0.7.2-rc1-20261223",
+      "path": "docs/kb/v0.7.2-rc1-20261223/issues/vm/VM-001-4kib-desktop-vm-parity-and-fixed-pac-shared-auth-cache.md"
+    },
+    {
+      "id": "DISPLAY-004",
+      "domain": "display",
+      "title": "PR #7 DMA4 hardware cursor reverted pending real-device stutter isolation",
+      "status": "in_progress",
+      "snapshot": "v0.7.2-rc1-20261223",
+      "path": "docs/kb/v0.7.2-rc1-20261223/issues/display/DISPLAY-004-pr7-dma4-hwcursor-revert-pending-stutter-investigation.md"
+    },
+    {
+      "id": "BOOT-002",
+      "domain": "boot",
+      "title": "HOB-FDT live ABL FDT adoption — 22.05 GiB usable, reusable CMA skipped",
+      "status": "resolved",
+      "snapshot": "v0.7.2-20261224",
+      "path": "docs/kb/v0.7.2-20261224/issues/boot/BOOT-002-hob-fdt-22gib-memory-adoption-and-reusable-cma.md"
+    },
+    {
+      "id": "STORAGE-001",
+      "domain": "storage",
+      "title": "UFS 4.0 full-speed engine — 256-PRDT zero-copy, QD8 batching, SMMU/SPI fixes",
+      "status": "resolved",
+      "snapshot": "v0.7.2-20261224",
+      "path": "docs/kb/v0.7.2-20261224/issues/storage/STORAGE-001-ufs-4000-256-prdt-zero-copy-async-engine.md"
+    },
+    {
+      "id": "CAM-002",
+      "domain": "camera",
+      "title": "Zero-cert front + rear camera baked into the default Linux install chain",
+      "status": "resolved",
+      "snapshot": "v0.7.2-20261224",
+      "path": "docs/kb/v0.7.2-20261224/issues/camera/CAM-002-zero-cert-front-rear-camera-linux-chain.md"
+    },
+    {
+      "id": "BUILD-004",
+      "domain": "build",
+      "title": "Linux full-parity staging chain and the 204 live-XNU zero-drift sync",
+      "status": "resolved",
+      "snapshot": "v0.7.2-20261224",
+      "path": "docs/kb/v0.7.2-20261224/issues/build/BUILD-004-linux-full-parity-staging-and-xnu-zero-drift-sync.md"
+    },
+    {
+      "id": "VFS-001",
+      "domain": "vfs",
+      "title": "Union-lower inode tag bit 62 — sealed APFS SSV collision fix",
+      "status": "resolved",
+      "snapshot": "v0.7.2.1-20261224",
+      "path": "docs/kb/v0.7.2.1-20261224/issues/vfs/VFS-001-union-lower-inode-tag-bit62-sealed-apfs-collision.md"
+    },
+    {
+      "id": "USERLAND-002",
+      "domain": "userland",
+      "title": "Liquid wallpaper opt-in and one-shot WindowServer kick at first boot",
+      "status": "resolved",
+      "snapshot": "v0.7.2.1-20261224",
+      "path": "docs/kb/v0.7.2.1-20261224/issues/userland/USERLAND-002-liquid-wallpaper-default-and-first-boot-windowserver-kick.md"
+    },
+    {
+      "id": "BUILD-005",
+      "domain": "build",
+      "title": "Clean-clone Ubuntu 26.04 closure — three-phase k27 ordering and OS DMG probe hardening",
+      "status": "resolved",
+      "snapshot": "v0.7.2.1-20261224",
+      "path": "docs/kb/v0.7.2.1-20261224/issues/build/BUILD-005-clean-clone-ubuntu-2604-three-phase-k27-and-os-dmg-probe.md"
+    },
+    {
+      "id": "AUDIO-003",
+      "domain": "audio",
+      "title": "Siri microphone — IOAudio2 DataSource controls missing, Suitability 1 < 100",
+      "status": "in_progress",
+      "snapshot": "v0.7.2.1-20261224",
+      "path": "docs/kb/v0.7.2.1-20261224/issues/audio/AUDIO-003-siri-microphone-ioaudio2-datasource-suitability.md"
+    },
+    {
+      "id": "BOOT-003",
+      "domain": "boot",
+      "title": "ArmDTPlatform excludeList('options') and FD skip-ESP-loader eliminate BSD_BOOTFAIL_MEDIA_MISSING",
+      "status": "resolved",
+      "snapshot": "v0.7.3-20261225",
+      "path": "docs/kb/v0.7.3-20261225/issues/boot/BOOT-003-armdt-exclude-options-and-fd-esp-skip.md"
+    },
+    {
+      "id": "TOUCH-002",
+      "domain": "touch",
+      "title": "TouchMatrix connected-domain centroid and IRQ-first PianoTouch cut heavy-press drag jitter 33x",
+      "status": "resolved",
+      "snapshot": "v0.7.3-20261225",
+      "path": "docs/kb/v0.7.3-20261225/issues/touch/TOUCH-002-touchmatrix-connected-centroid-and-irq-first.md"
+    },
+    {
+      "id": "DISPLAY-005",
+      "domain": "display",
+      "title": "4-tier native HiDPI, GopScale scaled dirty-rect blitting, and 22 GiB PianoDpu page check",
+      "status": "resolved",
+      "snapshot": "v0.7.3-20261225",
+      "path": "docs/kb/v0.7.3-20261225/issues/display/DISPLAY-005-hidpi-4x-gopscale-dirty-rects-and-22gib-dpu.md"
+    },
+    {
+      "id": "GPU-006",
+      "domain": "gpu",
+      "title": "Restore Metal V2 YCbCr 500..505 to Adreno 830 zero-copy HW bindBiPlanarYCbCr (live wallpaper fix)",
+      "status": "resolved",
+      "snapshot": "v0.7.3-20261225",
+      "path": "docs/kb/v0.7.3-20261225/issues/gpu/GPU-006-metal-v2-ycbcr-500-505-hw-zero-copy-live-wallpaper.md"
+    },
+    {
+      "id": "USERLAND-003",
+      "domain": "userland",
+      "title": "Live upgrade Wi-Fi en0 auto-heal, nohup removal under pianousb-shell, and PIANO_DUMP_SEED parity",
+      "status": "resolved",
+      "snapshot": "v0.7.3-20261225",
+      "path": "docs/kb/v0.7.3-20261225/issues/userland/USERLAND-003-live-wifi-en0-parity-no-nohup-and-dump-seed.md"
     }
   ]
 }

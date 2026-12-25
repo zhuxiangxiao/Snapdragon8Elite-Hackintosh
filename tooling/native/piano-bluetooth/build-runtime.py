@@ -54,6 +54,25 @@ def signature_linux(path):
     return {'cdhash': meta['cdhash'], 'identifier': meta['identifier']}
 
 
+def input_signature_linux(path):
+    """The identifier + CDHash of the original Apple thin input. The unpatched daemon is 16 KiB-signed
+    (pageSize shift=14), so the read goes through extract_signature_metadata() — which parses the
+    CodeDirectory without the page-size gate; verify_macho_4k()'s 4 KiB (shift=12) enforcement stays on
+    our re-signed output (sign() -> signature_linux), never on the input."""
+    data = Path(path).read_bytes()
+    mod = signer()
+    meta = mod.extract_signature_metadata(data)
+    info = mod.parse_macho(data)
+    cs = info['cs']
+    if cs is None:
+        raise ValueError('input has no LC_CODE_SIGNATURE')
+    _, blobs = mod._parse_superblob(data, cs['dataoff'], cs['datasize'])
+    cd = blobs.get(mod.CSSLOT_CODEDIRECTORY)
+    if cd is None or len(cd) < mod.CD_HDR_SIZE:
+        raise ValueError('input has no valid CodeDirectory')
+    return {'cdhash': hashlib.sha256(cd).hexdigest()[:40], 'identifier': meta['identifier']}
+
+
 def entitlements_linux(path):
     """The signed entitlements of a Mach-O as a dict (the codesign --display --entitlements path's Linux equivalent)."""
     meta = signer().extract_signature_metadata(Path(path).read_bytes())
@@ -208,7 +227,7 @@ def main():
         command(['lipo', source, '-thin', 'arm64e', '-output', thin], capture_output=True)
     image = native.NativeImage(thin)  # Hash, UUID, CPU ABI, cave and tables checked here.
     original_entitlements = entitlements(thin)
-    original_signature = signature(thin)
+    original_signature = input_signature_linux(thin) if LINUX else signature(thin)
     if LINUX:
         sdk = str(args.sdk or os.environ.get('MACOS_SDK') or _auto_sdk())
     else:

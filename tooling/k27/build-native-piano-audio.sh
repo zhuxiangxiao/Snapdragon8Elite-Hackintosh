@@ -60,7 +60,8 @@ PRESET_SHA=ab060b8476065bd789f327f7f8e724a2e17d94e93a85e2e8aa4b4954ce88b90e
 grep -q "${PRESET_SHA:0:8}" "$P/AudioSha256.c" || { echo "Error: the preset's pin and AudioSha256.c disagree" >&2; exit 1; }
 PRESET=${PIANO_AUDIO_PRESET:-}
 for f in "$D/private/audio/fs19xx.fsm" "$D/../xiaomipad-8pro-mainline/firmware/foursemi/piano/fs19xx.fsm" \
-         "$HOME/Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware/foursemi/piano/fs19xx.fsm"; do   # the last: a worktree
+         "$HOME/Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware/foursemi/piano/fs19xx.fsm" \
+         "/lib/firmware/foursemi/piano/fs19xx.fsm"; do   # the last: system firmware
   [ -n "$PRESET" ] || [ ! -f "$f" ] || PRESET=$f
 done
 mkdir -p "$O/gen"

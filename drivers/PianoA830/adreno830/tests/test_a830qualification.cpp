@@ -22,7 +22,7 @@ static void boot(const A830RecoveryOps &opsRecovery=gRecoveryOps) {
     CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,opsRecovery,&power)==kIOReturnSuccess);
     recovery.qualification(halt,nullptr);power.start(1,2);
     qual=A830Qualification{};qual.init(&power,&recovery);
-    A830DcvsConfig c;c.qualification607=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;c.initialLevel=1;c.initialBus=2;
+    A830DcvsConfig c;c.qualification607=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;c.initialLevel=1;c.initialBus=2;c.acd=true;
     A830DcvsOps ops=gDcvsOps;ops.qualificationFault=voteFault;
     ops.qualificationService=lease;ops.qualificationSample=sample;
     CHECK(dcvs.init(c,kTable,gIo,gPowerEnv,ops,&power,&recovery,&tsens)==kIOReturnSuccess);
@@ -53,7 +53,7 @@ static void r3bSkewAndLeaseTests() {
         dcvs=A830Dcvs{};boot(ops);
         qual=A830Qualification{};qual.init(&power,&recovery,true,halt,false);
         if(daily)qual.daily();
-        A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;
+        A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;c.acd=true;
         c.initialLevel=1;c.initialBus=2;
         A830DcvsOps dops=gDcvsOps;
         dops.qualificationFault=voteFault;dops.qualificationService=lease;dops.qualificationSample=sample;
@@ -106,7 +106,7 @@ static void r3bSkewAndLeaseTests() {
     ops.qualificationGxOff=[](void *) {return true;};
     dcvs=A830Dcvs{};boot(ops);
     qual=A830Qualification{};qual.init(&power,&recovery,true,halt,false);
-    A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;
+    A830DcvsConfig c;c.qualification607=true;c.qualificationR3b=true;c.maxLevel=7;c.maxMhz=607;c.maxGiven=true;c.acd=true;
     c.initialLevel=1;c.initialBus=2;
     A830DcvsOps dops=gDcvsOps;
     dops.qualificationFault=voteFault;dops.qualificationService=lease;dops.qualificationSample=sample;

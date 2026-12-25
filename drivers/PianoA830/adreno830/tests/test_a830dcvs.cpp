@@ -1241,14 +1241,14 @@ static void testFullOpp()
     CHECK(gDcvs.level()>1);
     step(0,false,Ms10);
     CHECK(gDcvs.level()==1);
-    /* KGSL mode combined with piano-gpu-idle=2 (250 ms idle window): still races to top in 50 ms busy and drops to floor after 80 ms idle */
+    /* KGSL mode combined with piano-gpu-idle=2 (250 ms idle window): the first busy step closes the idle span, so eight busy steps clear the 50 ms burst window (race to top); drops to the floor after 80 ms idle */
 #ifdef ADRENO830_MACOS
     {
         A830DcvsConfig ki=c;ki.idleWindowMs=250;
         boot(ki);
         for(unsigned i=0;i<20;++i)step(0,false,Ms10);
         CHECK(gDcvs.level()==1 && gDcvs.stats().burstTops==0);
-        for(unsigned i=0;i<7;++i)step(760,true,Ms10);
+        for(unsigned i=0;i<8;++i)step(760,true,Ms10);
         CHECK(gDcvs.level()==11 && gDcvs.stats().burstTops>=1);
         for(unsigned i=0;i<8;++i)step(0,false,Ms10);
         CHECK(gDcvs.level()==1);

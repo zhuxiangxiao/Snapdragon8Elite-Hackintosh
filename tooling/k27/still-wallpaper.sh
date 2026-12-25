@@ -10,7 +10,8 @@
 #    local directory node, which only root may read, at boot: it is not known when the seed is staged) and for root's and
 #    _securityagent's own ids (the login window's fallback for its process's uid).
 #  - The account's wallpaper store ~/Library/Application Support/com.apple.wallpaper/Store/Index.plist, the same stock picture as its
-#    choice, so the desktop after the login is still as well.
+#    choice, so the desktop after the login is still as well: only with PIANO_STILL_DESKTOP_WALLPAPER=1; by default the desktop keeps
+#    the system's own liquid/dynamic wallpaper and only the login window is guarded.
 #  - The picture comes from macOS 27.3's own /System/Library/CoreServices/DefaultDesktop.heic, converted once per boot by sips to the
 #    panel's 3200x2136 PNG (scaled to its height, the middle cropped: no stretching). Nothing from Apple is staged or copied into the repository. The staged one-colour still.png is the fallback
 #    when the stock picture is absent or sips cannot convert it.
@@ -77,26 +78,30 @@ for f in "$DSLOCAL"/*.plist; do
   [ "${#g}" -eq 36 ] && printf '%s\n' "$g" | grep -Exq '[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}' || continue
   h=$(plutil -extract home.0 raw -o - "$f" 2>/dev/null) || h=
   login=$(put "$(printf '%s' "$g" | tr a-f A-F)")
-  store=unavailable
-  L="$h/Library/Application Support"
-  if [ -n "$h" ] && [ -d "$h/Library" ]; then
-    i="$L/com.apple.wallpaper/Store/Index.plist"
-    if [ -e "$i" ]; then
-      if [ -f "$i" ] && { grep -a -Fq 'UniXNU Still' "$i" || cmp -s "$i" "$S/Index.plist"; }; then
-        store='replaced ours'
-      else
-        store="kept the user's"
+  if [ "${PIANO_STILL_DESKTOP_WALLPAPER:-0}" = 1 ]; then
+    store=unavailable
+    L="$h/Library/Application Support"
+    if [ -n "$h" ] && [ -d "$h/Library" ]; then
+      i="$L/com.apple.wallpaper/Store/Index.plist"
+      if [ -e "$i" ]; then
+        if [ -f "$i" ] && { grep -a -Fq 'UniXNU Still' "$i" || cmp -s "$i" "$S/Index.plist"; }; then
+          store='replaced ours'
+        else
+          store="kept the user's"
+        fi
+      fi
+      if [ "$store" != "kept the user's" ]; then
+        [ "$store" = 'replaced ours' ] || store=written
+        gid=$(plutil -extract gid.0 raw -o - "$f" 2>/dev/null) || gid=20   # the account's primary group (staff)
+        UO="-o $u -g $gid"
+        [ -n "${PIANO_WALLPAPER_NOCHOWN:-}" ] && UO=
+        [ -d "$L" ] || install -d $UO -m 700 "$L"
+        install -d $UO -m 755 "$L/com.apple.wallpaper" "$L/com.apple.wallpaper/Store" &&
+          install $UO -m 644 "$S/Index.plist" "$i" || store=failed
       fi
     fi
-    if [ "$store" != "kept the user's" ]; then
-      [ "$store" = 'replaced ours' ] || store=written
-      gid=$(plutil -extract gid.0 raw -o - "$f" 2>/dev/null) || gid=20   # the account's primary group (staff)
-      UO="-o $u -g $gid"
-      [ -n "${PIANO_WALLPAPER_NOCHOWN:-}" ] && UO=
-      [ -d "$L" ] || install -d $UO -m 700 "$L"
-      install -d $UO -m 755 "$L/com.apple.wallpaper" "$L/com.apple.wallpaper/Store" &&
-        install $UO -m 644 "$S/Index.plist" "$i" || store=failed
-    fi
+  else
+    store='skipped (dynamic desktop default)'
   fi
   echo "still-wallpaper: uid $u: login picture $login, store $store"
 done

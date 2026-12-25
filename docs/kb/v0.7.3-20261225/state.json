@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "tag": "v0.7.3",
+  "snapshot": "v0.7.3-20261225",
+  "date": "2026-12-25",
+  "previous_release": {
+    "tag": "v0.7.2.1",
+    "commit": "e265bf4",
+    "snapshot": "v0.7.2.1-20261224"
+  },
+  "device": "Xiaomi Pad 8 Pro (SM8750, 24 GB / 1 TB, dual-DSI)",
+  "macos": "27.3 (26C5035r userland on 27.3 kext base)",
+  "cycle": {
+    "resolved": [
+      "BOOT-003",
+      "TOUCH-002",
+      "DISPLAY-005",
+      "GPU-006",
+      "USERLAND-003"
+    ],
+    "in_progress": [
+      "AUDIO-003",
+      "GPU-005",
+      "DISPLAY-004"
+    ]
+  },
+  "carried_contracts": {
+    "boot": "UniXNU RAM-only boot, 120 Hz single-mode profile, data-persist=2, piano-smc=2, PIANO_FW_ADDON=1",
+    "build": "Debian/Ubuntu pure-Linux cross chain, arm64e-apple-macos14.0, sign_macho_4k.py",
+    "gates": "check-kc-gates 6/6 per image (incl. Gate 4 ArmDTPlatform options exclude); repro-check --public; privacy + buildability + kb-sync per push"
+  },
+  "issues_index": "../issues.json"
+}

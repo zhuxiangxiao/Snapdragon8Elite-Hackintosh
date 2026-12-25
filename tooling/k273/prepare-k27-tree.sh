@@ -73,32 +73,53 @@ for p in "$D"/k27/patches/k273-kc/*.patch; do
   elif git -C "$T" apply --reverse --check "$p" 2> /dev/null; then echo "$(basename "$p"): applied already"
   else echo "$(basename "$p") does not apply to $T" >&2; exit 1; fi
 done
-# patches/k273 on the clone's xnu source, each committed there so a rerun sees it applied
-SERIES=
-for p in "$D"/k27/patches/k273/*.patch; do
-  [ -e "$p" ] || continue
+# Idempotently apply one patch to the clone's xnu source and commit it there as
+# "<prefix> <n>" so a rerun sees it applied; a source that already carries it (committed or
+# not) is left exactly as it is. (grep without -q reads the whole log: -q's early exit gave
+# git log a SIGPIPE, which pipefail took for "not committed".)
+apply_k27_patch() {
+  local p=$1 prefix=$2 n
   n=$(basename "$p" .patch)
-  # (grep without -q reads the whole log: -q's early exit gave git log a SIGPIPE, which pipefail took for "not committed")
-  if git -C "$T/out/k27/xnu" log --format=%s | grep -xF "k273 $n" > /dev/null; then echo "$n: applied already"
-  elif git -C "$T/out/k27/xnu" apply --reverse --check "$p" 2> /dev/null; then echo "$n: in the source already (not committed)"
-  else git -C "$T/out/k27/xnu" apply "$p" || { echo "$n does not apply to $T/out/k27/xnu" >&2; exit 1; }
-    PATCHES_APPLIED=1; git -C "$T/out/k27/xnu" add -A && git -C "$T/out/k27/xnu" "${GIT_COMMIT_ID[@]}" commit -q -m "k273 $n" && echo "applied $n"; fi
-  SERIES=-s${n%%-*}
-done
-# patches/k27 newer than the configured k27 tree carries (K27_TREE_TOP, default 0066: its series ends there), each committed in the
-# clone as "k27 NAME" (a source that already has it, committed or not, is left as it is): a new patches/k27 patch reaches the 27.3
-# kernel without the configured tree being changed. The kernel is then named after the newest (kernel-k273-0067-s0001-native.macho);
-# the layout below still measures the k27 kernel of TAG.
+  if git -C "$T/out/k27/xnu" log --format=%s | grep -xF "$prefix $n" > /dev/null; then
+    echo "$n: applied already"
+  elif git -C "$T/out/k27/xnu" apply --reverse --check "$p" 2> /dev/null; then
+    echo "$n: in the source already (not committed)"
+  else
+    git -C "$T/out/k27/xnu" apply "$p" || { echo "$n does not apply to $T/out/k27/xnu" >&2; exit 1; }
+    PATCHES_APPLIED=1; git -C "$T/out/k27/xnu" add -A && git -C "$T/out/k27/xnu" "${GIT_COMMIT_ID[@]}" commit -q -m "$prefix $n" && echo "applied $n"
+  fi
+}
+# Phase 1 - patches/k27 newer than the configured tree's top (K27_TREE_TOP, default 0066: its
+# series ends there) up to 0076, each committed in the clone as "k27 NAME": brings a clean 0066
+# tree up to 0076 (0074's kern_exec.c among them) BEFORE patches/k273, so 0028's context (which
+# 0074 creates) is already present. KTAG tracks the newest k27 patch across phases 1 and 3.
 KTAG=$TAG
 for p in "$D"/k27/patches/k27/0*.patch; do
   [ -e "$p" ] || continue
   n=$(basename "$p" .patch); num=${n%%-*}
-  if [ "$num" = 0077 ] && [ "$WC" != 1 ]; then continue; fi
   [ "$((10#$num))" -gt "$((10#${K27_TREE_TOP:-0066}))" ] || continue
-  if git -C "$T/out/k27/xnu" log --format=%s | grep -xF "k27 $n" > /dev/null; then echo "$num: applied already"
-  elif git -C "$T/out/k27/xnu" apply --reverse --check "$p" 2> /dev/null; then echo "$num: in the source already (not committed)"
-  else git -C "$T/out/k27/xnu" apply "$p" || { echo "$n does not apply to $T/out/k27/xnu: no kernel without it" >&2; exit 1; }
-    PATCHES_APPLIED=1; git -C "$T/out/k27/xnu" add -A && git -C "$T/out/k27/xnu" "${GIT_COMMIT_ID[@]}" commit -q -m "k27 $n" && echo "applied $num"; fi
+  [ "$((10#$num))" -le 0076 ] || continue
+  apply_k27_patch "$p" k27
+  KTAG=$num
+done
+# Phase 2 - patches/k273 (0001..0028) on the clone's xnu source, each committed so a rerun sees
+# it applied; 0028 now lands cleanly on 0074's kern_exec.c.
+SERIES=
+for p in "$D"/k27/patches/k273/*.patch; do
+  [ -e "$p" ] || continue
+  n=$(basename "$p" .patch)
+  apply_k27_patch "$p" k273
+  SERIES=-s${n%%-*}
+done
+# Phase 3 - patches/k27 past 0076 (0077..0082), each committed in the clone as "k27 NAME": 0077
+# (GPU tier WC) honors PIANO_K27_GPU_TIER_WC, and 0078 now lands cleanly on top of 0028.
+for p in "$D"/k27/patches/k27/0*.patch; do
+  [ -e "$p" ] || continue
+  n=$(basename "$p" .patch); num=${n%%-*}
+  [ "$((10#$num))" -gt "$((10#${K27_TREE_TOP:-0066}))" ] || continue
+  [ "$((10#$num))" -gt 0076 ] || continue
+  if [ "$num" = 0077 ] && [ "$WC" != 1 ]; then continue; fi
+  apply_k27_patch "$p" k27
   KTAG=$num
 done
 cd "$T"
@@ -111,6 +132,7 @@ if [ "$FRESH_CLONE" = 1 ] || [ "$PATCHES_APPLIED" = 1 ]; then
   # arcade_register_server.h from k273/0007 CONFIG_ARCADE=1); force the build to regenerate them.
   rm -rf "$T/out/x12377/build/xnu/k27-native-obj"
 fi
+mkdir -p "$D/out/k273"
 K27_VARIANT=native ./build-k27-piano.sh > "$D/out/k273/kernel-relink.log" 2>&1 || { tail -20 "$D/out/k273/kernel-relink.log"; exit 1; }
 cp "$OBJ/mach.development.bcm2837.unstripped.noctf" "out/k27/kernel-k273-$KTAG$SERIES-native.macho"
 python3 k27/kc27-layout.py "$KC" "out/k27/kernel-k273-$KTAG$SERIES-native.macho" --natives "$D/tooling/k27/kext" | tail -1

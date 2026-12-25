@@ -73,3 +73,9 @@ reviews/test-evidence/
 # Generated locally by tooling/k27/gen-xhci-abi.py from user-supplied KC_BASE
 data/usb-xhci/abi-26C5035r-mac17j.json
 .worktrees/
+# Cross-build scratch, private inputs & research checkouts (clean-clone hygiene)
+metal-v2/build-mesa-cross.ini
+metal-v2/mesa/
+private/
+unixnu-research/
+data/camera/

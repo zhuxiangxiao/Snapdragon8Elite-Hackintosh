@@ -1967,25 +1967,37 @@ void portManager(IOService *self)
   PianoUsbcObservation previous = {};
   PianoUsbcObservation lastFreshObs = {};
   bool hasLastFresh = false;
-  uint64_t lastFreshAtMs = 0;
-  constexpr uint64_t kSharedPollGraceMs = 1500;
+  bool inStaleGrace = false;
+  uint64_t lastStaleStartMs = 0;
+  constexpr uint64_t kSharedPollGraceMs = 500;
   auto resolveSharedObs = [&](const PianoUsbcObservation &raw, uint64_t t, bool &graceUsed) -> PianoUsbcObservation {
     graceUsed = false;
     if (piano_usbc_observation_fresh(&raw, t)) {
       lastFreshObs = raw;
       hasLastFresh = true;
-      lastFreshAtMs = t;
+      inStaleGrace = false;
+      lastStaleStartMs = 0;
       return raw;
     }
     if (raw.owned && raw.ready && !raw.valid && hasLastFresh &&
         raw.generation == lastFreshObs.generation &&
-        piano_usbc_observation_fresh(&lastFreshObs, t) &&
-        t >= lastFreshAtMs && (t - lastFreshAtMs) <= kSharedPollGraceMs) {
-      graceUsed = true;
-      return lastFreshObs;
+        piano_usbc_observation_fresh(&lastFreshObs, t)) {
+      if (!inStaleGrace) {
+        inStaleGrace = true;
+        lastStaleStartMs = t;
+      }
+      if (t >= lastStaleStartMs && (t - lastStaleStartMs) < kSharedPollGraceMs) {
+        graceUsed = true;
+        return lastFreshObs;
+      }
+      hasLastFresh = false;
+      inStaleGrace = false;
+    } else {
+      inStaleGrace = false;
     }
     if (!raw.ready || (hasLastFresh && raw.generation != lastFreshObs.generation)) {
       hasLastFresh = false;
+      inStaleGrace = false;
     }
     return raw;
   };
@@ -2227,7 +2239,7 @@ void portManager(IOService *self)
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
     if (gLoan.canBegin() && !testLoan) earliest(rs.deadline());
     if (gLive.active) { earliest(gLive.nextPoll); earliest(gLoan.deadline); }
-    if (sharedGraceActive) earliest(lastFreshAtMs + kSharedPollGraceMs);
+    if (inStaleGrace) earliest(lastStaleStartMs + kSharedPollGraceMs);
     if (diagnostic && gLoan.phase == LoanPhase::idle) {
       const uint64_t at = __atomic_load_n(&gLoanRequestAt, __ATOMIC_ACQUIRE);
       earliest(at > nowMs() ? at : nowMs() + 2000);

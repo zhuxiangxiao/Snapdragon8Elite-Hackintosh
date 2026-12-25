@@ -108,8 +108,13 @@ ADT_OUT=out/adt/piano-k27.adt
 if [ -n "${PIANO_SENSOR_PACK:-}" ]; then ADT_OUT=out/adt/piano-k27-addon.adt; export PIANO_SENSOR_PACK; fi
 # PIANO_RAM_WINDOW=BYTES: XNU's RAM window for this build (else configs/k27-adt.toml's owned_memory_size, 13 GiB less 2 MiB, which
 # needs an FD with firmware/patches/darwinboot/0001: tooling/firmware/build-fd.sh; 0x200000000 for an older FD).
+# PIANO_MEM_MODE=adopted (or piano-mem-mode=adopted in PIANO_EXTRA_ARGS): the 22 GiB HOB-FDT
+# memory-adoption ADT the reference hardware runs (build-all-linux.sh defaults PIANO_MEM_MODE=adopted).
+MEM_ADOPTION_FLAG=
+if [ "${PIANO_MEM_MODE:-}" = adopted ]; then MEM_ADOPTION_FLAG=1; fi
+case " ${PIANO_EXTRA_ARGS:-} " in *piano-mem-mode=adopted*) MEM_ADOPTION_FLAG=1 ;; esac
 python3 tooling/adt/make-piano-adt.py "$ADT_OUT" --unique-chip-id "${UNIQUE_CHIP_ID:-47554e5941480001}" --data --trust \
-  ${PIANO_SENSOR_PACK:+--addon} ${PIANO_VMM_PRESENT:+--vmm-present "$PIANO_VMM_PRESENT"} ${PIANO_RAM_WINDOW:+--ram-window "$PIANO_RAM_WINDOW"} > /dev/null
+  ${PIANO_SENSOR_PACK:+--addon} ${PIANO_VMM_PRESENT:+--vmm-present "$PIANO_VMM_PRESENT"} ${PIANO_RAM_WINDOW:+--ram-window "$PIANO_RAM_WINDOW"} ${MEM_ADOPTION_FLAG:+--memory-adoption} > /dev/null
 # PIANO_IDENTITY=vma2|piano|k114c (docs/identity.md): the machine identity of this build's images. vma2 (the default) is
 # configs/k27-adt.toml's VirtualMac2,1; another is configs/k27-identity/NAME.toml applied by tooling/adt/set-identity.py to a copy,
 # out/adt/piano-k27-id-NAME.adt (the images in out/ram take it), so out/adt/piano-k27.adt, the one an ESP takes, keeps vma2
@@ -190,20 +195,24 @@ if [ "$A830_METAL" = 1 ]; then
       || { grep -E "error|FAILED|^no |not ABI" out/k27/build-turnip-a830.log | head; exit 1; }
     A830_BUNDLE=out/turnip-a830/NativeAdrenoMetal.bundle
   fi
-  mkdir -p out/turnip-a830
-  A830_TU_DEBUG=${PIANO_A830_TU_DEBUG-sysmem}
-  STAMP=$( { piano_sha256_lines "$BASE_SEED" "$BASE_TRUST" tooling/userland/stage.py tooling/k27/trust_helpers.py
-             echo "bundle $A830_BUNDLE"
-             while IFS= read -r f; do piano_sha256_lines "$f"; done < <(find "$A830_BUNDLE" -type f | sort)
-             echo "tu-debug $A830_TU_DEBUG"; } | piano_sha256_stdin | cut -c1-16)
-  if [ "$(cat out/turnip-a830/stage/stamp 2>/dev/null)" != "$STAMP" ] || [ ! -f out/turnip-a830/stage/scratch-data.img ]; then
-    python3 tooling/userland/stage.py --seed "$BASE_SEED" --trust "$BASE_TRUST" --out out/turnip-a830/stage \
-      --gpu-bundle "$A830_BUNDLE" \
-      > out/k27/stage-turnip-a830.log 2>&1 || { tail -10 out/k27/stage-turnip-a830.log; exit 1; }
-    echo "$STAMP" > out/turnip-a830/stage/stamp
+  if [ -n "${PIANO_SEED:-}" ] && [ -n "${PIANO_TRUST:-}" ]; then
+    echo "A830 seed restaging skipped: PIANO_SEED + PIANO_TRUST explicitly provided (the image takes them as-is)"
+  else
+    mkdir -p out/turnip-a830
+    A830_TU_DEBUG=${PIANO_A830_TU_DEBUG-sysmem}
+    STAMP=$( { piano_sha256_lines "$BASE_SEED" "$BASE_TRUST" tooling/userland/stage.py tooling/k27/trust_helpers.py
+               echo "bundle $A830_BUNDLE"
+               while IFS= read -r f; do piano_sha256_lines "$f"; done < <(find "$A830_BUNDLE" -type f | sort)
+               echo "tu-debug $A830_TU_DEBUG"; } | piano_sha256_stdin | cut -c1-16)
+    if [ "$(cat out/turnip-a830/stage/stamp 2>/dev/null)" != "$STAMP" ] || [ ! -f out/turnip-a830/stage/scratch-data.img ]; then
+      python3 tooling/userland/stage.py --seed "$BASE_SEED" --trust "$BASE_TRUST" --out out/turnip-a830/stage \
+        --gpu-bundle "$A830_BUNDLE" \
+        > out/k27/stage-turnip-a830.log 2>&1 || { tail -10 out/k27/stage-turnip-a830.log; exit 1; }
+      echo "$STAMP" > out/turnip-a830/stage/stamp
+    fi
+    PIANO_SEED=${PIANO_SEED:-out/turnip-a830/stage/scratch-data.img}
+    PIANO_TRUST=${PIANO_TRUST:-out/turnip-a830/stage/kernel.macho.trustcache}
   fi
-  PIANO_SEED=${PIANO_SEED:-out/turnip-a830/stage/scratch-data.img}
-  PIANO_TRUST=${PIANO_TRUST:-out/turnip-a830/stage/kernel.macho.trustcache}
 fi
 fi
 # The descriptors with their objects' absolute place (@OUT@ = this repository's out/), plus PIANO_EXTRA_KEXTS (JSON paths) for a test.
@@ -264,7 +273,33 @@ if [ -n "${PIANO_PROFILE:-}" ]; then
 fi
 # The dump image only lets our UEFI read the previous run's log; its XNU never touches the Data store (data-persist=0), so a dump
 # image with another seed cannot reset the store of the installed system (docs/persistent-boot.md).
-PIANO_RESET_AFTER=1 PIANO_DATA_PERSIST=0 python3 tooling/bootimg/build-ram-images.py "${COMMON[@]}" --out out/ram-dump > out/k27/build-ram-dump.log 2>&1 &
+# When the primary seed is a pinned base (base.json without userland.json), use PIANO_DUMP_SEED (or staged full-parity seed) for
+# out/ram-dump so boot_args.check_userland() verifies merged boot-argument readers without weakening any check.
+DUMP_SEED="${PIANO_DUMP_SEED:-}"
+PRIMARY_SEED="${PIANO_SEED:-$BASE_SEED}"
+if [ -z "$DUMP_SEED" ] && [ ! -f "$(dirname "$PRIMARY_SEED")/userland.json" ] \
+   && [ -f "out/userland/full-parity/scratch-data.img" ] \
+   && [ -f "out/userland/full-parity/userland.json" ]; then
+  DUMP_SEED="out/userland/full-parity/scratch-data.img"
+fi
+DUMP_COMMON=("${COMMON[@]}")
+if [ -n "$DUMP_SEED" ]; then
+  [ -f "$DUMP_SEED" ] || { echo "PIANO_DUMP_SEED missing: $DUMP_SEED" >&2; exit 1; }
+  DUMP_COMMON=()
+  skip_next=0
+  for tok in "${COMMON[@]}"; do
+    if [ "$skip_next" = 1 ]; then
+      DUMP_COMMON+=("$DUMP_SEED")
+      skip_next=0
+    elif [ "$tok" = "--seed" ]; then
+      DUMP_COMMON+=("--seed")
+      skip_next=1
+    else
+      DUMP_COMMON+=("$tok")
+    fi
+  done
+fi
+PIANO_DATA_STORE_REPLACE= PIANO_DATA_STORE_FLATTEN= PIANO_RESET_AFTER=1 PIANO_DATA_PERSIST=0 python3 tooling/bootimg/build-ram-images.py "${DUMP_COMMON[@]}" --out out/ram-dump > out/k27/build-ram-dump.log 2>&1 &
 DUMP_PID=$!
 # RAM16G R1 uses an opt-in placeholder in the primary RAM payload.
 if [ "${PIANO_EXTRA_RAM:-0}" = 1 ]; then COMMON+=(--extra-ram); fi

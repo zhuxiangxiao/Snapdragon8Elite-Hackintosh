@@ -117,7 +117,7 @@ static void runFor(unsigned ms)
     }
 }
 
-static const std::vector<std::string> kFullEntry={"oobSet","irq:01:off","oobClear","hfi:33:ffff0002:00000002","rsccSleep",
+static const std::vector<std::string> kFullEntry={"oobSet","irq:01:off","oobClear","hfi:33:00000000:00000000","rsccSleep",
                                                   "irq:3f:off","cxPowerOff"};
 static const std::vector<std::string> kFullWake={"cxPowerOn","smmuRestore","cxTimerSeed","gmuStart","cpStart","secureResume",
                                                  "irq:3f:on"};

@@ -112,12 +112,10 @@ void collect(Map &m, uint64_t base, uint64_t size, Excluded excluded, Outside ou
   }
 }
 
-// Valid(pa): XNU manages that 4 KiB page inside [base, min(base + size, kInputLimit)).
+// Valid(pa): XNU manages that 4 KiB page inside [base, min(base + size, kInputLimit)). Merges into m without clearing it.
 template <class Valid>
-void collectValidSpan(Map &m, uint64_t base, uint64_t size, Valid valid)
+void appendValidSpan(Map &m, uint64_t base, uint64_t size, Valid valid)
 {
-  m.count = 0;
-  m.overflow = false;
   if (!size || base >= kInputLimit) return;
   const uint64_t end = (size <= kInputLimit - base ? base + size : kInputLimit) & ~(kPage - 1);
   uint64_t pa = (base + kPage - 1) & ~(kPage - 1);
@@ -131,6 +129,15 @@ void collectValidSpan(Map &m, uint64_t base, uint64_t size, Valid valid)
     in = v;
   }
   if (in) m.add(run, end);
+}
+
+// Valid(pa): XNU manages that 4 KiB page inside [base, min(base + size, kInputLimit)).
+template <class Valid>
+void collectValidSpan(Map &m, uint64_t base, uint64_t size, Valid valid)
+{
+  m.count = 0;
+  m.overflow = false;
+  appendValidSpan(m, base, size, valid);
 }
 
 // The tables for m in `pages` (page 0 the level-1 table, page i at physical address pa + i * kPage); returns the pages they take,
@@ -167,6 +174,7 @@ inline unsigned buildTables(const Map &m, uint64_t *pages, uint64_t pa, unsigned
 #ifdef KERNEL
 extern "C" {
 extern uint64_t gPhysBase, gPhysSize;
+boolean_t pmap_valid_address(uint64_t pa);
 boolean_t pmap_valid_page(ppnum_t pn);
 }
 namespace smmudram {
@@ -174,6 +182,12 @@ inline void collectXnu(Map &m)
 {
   collectValidSpan(m, gPhysBase, gPhysSize,
                    [](uint64_t pa) { return pmap_valid_page(ppnum_t(pa / kPage)) != 0; });
+  auto validExtra = [](uint64_t pa) {
+    return pmap_valid_address(pa) && pmap_valid_page(ppnum_t(pa / kPage)) != 0;
+  };
+  // SM8750 non-primary DRAM banks: adopted Region 1 (0x880000000..0x8c0000000) and Region 0 (0x80000000..0x100000000).
+  appendValidSpan(m, 0x880000000ull, 0x40000000ull, validExtra);
+  appendValidSpan(m, 0x80000000ull, 0x80000000ull, validExtra);
 }
 }  // namespace smmudram
 #endif

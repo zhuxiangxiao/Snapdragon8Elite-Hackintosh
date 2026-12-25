@@ -1,0 +1,13 @@
+diff --git a/ArmDTPlatform.cpp b/ArmDTPlatform.cpp
+index 317ce20..d36efff 100644
+--- a/ArmDTPlatform.cpp
++++ b/ArmDTPlatform.cpp
+@@ -144,7 +144,7 @@ const char *ArmDTPlatform::deleteList (void)
+ 
+ const char *ArmDTPlatform::excludeList (void)
+ {
+-  return "()";
++  return "('options')";
+ }
+ 
+ bool ArmDTPlatform::hasNVRAMProxy (IOService *provider)

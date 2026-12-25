@@ -11,7 +11,8 @@
     "So the kernel path here: IOUSBHostHIDDevice on any HID interface (class 3, subclass 0 or 1) and IOHIDFamily's IOHIDEventDriver",
     "(the class our own HID devices use) for a USB keyboard, mouse or consumer control (Transport USB). All three matches require",
     "an ancestor of class PianoUsbHostNub. That waits for the host handoff and excludes PianoDwc3's USB-transport input devices.",
-    "Also keeps com.apple.filesystems.lifs (gated behind PianoUsbHostStack) so external USB NTFS/exFAT/FAT32 volumes mount via UserFS/FSKit."
+    "Also keeps com.apple.filesystems.lifs linked into the KC on its stock IOResourceMatch = IOBSD personality (never gated",
+    "behind PianoUsbHostStack) so fskitd/storagekitd/diskutil/App Store never deadlock when USB Host level 6 is inactive."
   ],
   "libraries": {
     "com.apple.driver.usb.AppleUSBXHCI": "1.2",
@@ -101,11 +102,6 @@
     },
     "com.apple.iokit.IOUSBMassStorageDriver": {
       "IOUSBMassStorageResource": {
-        "IOResourceMatch": "PianoUsbHostStack"
-      }
-    },
-    "com.apple.filesystems.lifs": {
-      "com.apple.filesystems.lifs": {
         "IOResourceMatch": "PianoUsbHostStack"
       }
     }

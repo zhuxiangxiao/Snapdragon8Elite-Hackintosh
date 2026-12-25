@@ -63,6 +63,12 @@ case ${K273_ROOT:-k273} in
     ;;
   *) echo "K273_ROOT must be k273 or k27" >&2; exit 2 ;;
 esac
+# ADR-001 single-volume PianoSystem (S) + Data (D) Volume Group: one UUID carries both roles, so the
+# unified RAM boot points OS+SystemOS at it (scratch-data.img / trustcache base unchanged).
+if [ -n "${PIANO_SINGLE_VOLUME_UUID:-}" ]; then
+  export PIANO_ROOT_VOLUME_UUID=$PIANO_SINGLE_VOLUME_UUID
+  export PIANO_SYSTEMOS_UUID=00000000-0000-0000-0000-000000000000
+fi
 echo "27.3 line: tree $T, kernel $(basename "$K27_KERNEL"), root ${K273_ROOT:-k273} (OS $PIANO_ROOT_VOLUME_UUID, SystemOS $PIANO_SYSTEMOS_UUID)" >&2
 mkdir -p out/k27
 exec bash tooling/k27/build-native-image.sh

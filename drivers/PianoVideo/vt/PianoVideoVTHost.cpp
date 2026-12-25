@@ -537,12 +537,13 @@ void worker(void *arg,wait_result_t){
               }
             }
             const auto plan=contract::zeroCopyPlan(l,v,allocOff,pianovideo::vsmmu::kZeroCopyBytes);
-            if(!md&&plan.ok()&&!tmpKs&&v.base){
+            const bool forceCopy10Bit=l.bitdepth>8;
+            if(!md&&!forceCopy10Bit&&plan.ok()&&!tmpKs&&v.base){
               md=IOMemoryDescriptor::withAddressRange(v.base+v.plane[0].offset,l.bytes,kIODirectionInOut,s->client->task);
               ownMd=md!=nullptr;
               bindOffset=0;
             }
-            const char *refusal=plan.refused?plan.refused:(!md?"memory":nullptr);
+            const char *refusal=forceCopy10Bit?"bitdepth10":(plan.refused?plan.refused:(!md?"memory":nullptr));
             if(!refusal&&tmpLease.held()){
               contract::Surface lockedV;
               if(!lockSurfaceWrite(s,surfaceID,tmpWriteId,lockedV,s->config.s.width,s->config.s.height,s->config.pixelFormat(),false)||

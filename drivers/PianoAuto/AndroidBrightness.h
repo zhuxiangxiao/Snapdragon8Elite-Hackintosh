@@ -132,7 +132,7 @@ static inline uint16_t pa_sdr_dbv(uint32_t nits_fixed)
     const uint64_t span = 598ull << 16;
     const uint64_t dbv = (PA_SDR_DBV_OFFSET * span + (nits_fixed - (2u << 16)) * PA_SDR_DBV_SPAN +
                           500000 * span) / (1000000 * span);
-    return dbv < PA_SDR_MIN_DBV ? PA_SDR_MIN_DBV : (uint16_t)dbv;
+    return dbv < PA_SDR_MIN_DBV ? (uint16_t)PA_SDR_MIN_DBV : (uint16_t)dbv;
 }
 
 static inline uint16_t pa_sdr_code(uint32_t nits_fixed)

@@ -497,12 +497,36 @@ stage_platform() {
     return 1
   fi
 
-  local name src
+  local name src src_dir build_src patch_src pfile
   for name in ArmDTPlatform ArmCpu; do
     src=$(find "$RESEARCH/$name" -name "$name.cpp" | head -1)
     [ -f "$src" ] || { echo "Error: missing $name.cpp under $RESEARCH/$name" >&2; return 1; }
-    PIANO_K27_TREE="$M" python3 "$D/tooling/k27/build-native-kext.py" "$name" "$src" \
-      --out "$WORK/platform/$name" -I "$(dirname "$src")"
+    src_dir=$(dirname "$src")
+    build_src=$src
+    if [ "$name" = ArmDTPlatform ]; then
+      patch_src="$WORK/platform/$name-src"
+      rm -rf "$patch_src"
+      mkdir -p "$patch_src"
+      cp -a "$src_dir"/. "$patch_src"/
+      git -C "$patch_src" init -q
+      for pfile in "$D"/k27/patches/platform/*.patch; do
+        [ -f "$pfile" ] || continue
+        git -C "$patch_src" apply "$pfile" || { echo "Error: failed to apply $pfile" >&2; rm -rf "$patch_src/.git"; return 1; }
+      done
+      rm -rf "$patch_src/.git"
+      # Hard assertion: ArmDTPlatform::excludeList() must return "('options')", never empty "()".
+      python3 - "$patch_src/ArmDTPlatform.cpp" <<'PYEOF' || { echo "Error: patched ArmDTPlatform.cpp missing ('options') in excludeList()" >&2; return 1; }
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"ArmDTPlatform::excludeList\s*\(\s*void\s*\)\s*\{([^}]*)\}", text, re.S)
+if not m or "\"('options')\"" not in m.group(1) or '"()"' in m.group(1):
+    sys.exit(1)
+PYEOF
+      build_src="$patch_src/ArmDTPlatform.cpp"
+      src_dir="$patch_src"
+    fi
+    PIANO_K27_TREE="$M" python3 "$D/tooling/k27/build-native-kext.py" "$name" "$build_src" \
+      --out "$WORK/platform/$name" -I "$src_dir"
     xcrun libtool -static -o "$P/$name/lib$name.a" "$WORK/platform/$name"/*.o
   done
 }

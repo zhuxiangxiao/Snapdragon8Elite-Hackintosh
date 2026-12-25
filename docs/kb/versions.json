@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-23",
+  "updated": "2026-12-25",
   "note": "Version history of the project. Each release keeps an immutable snapshot directory under docs/kb/<tag>/ holding current-state.md, state.json, and the issues recorded at that point. The live working state is docs/kb/current-state.md.",
   "versions": [
     {
@@ -27,6 +27,33 @@
       "date": "2026-12-23",
       "summary": "Release: PR #6 display/audio/video/thermal fixes + BitI2c parity, out-of-box PianoStatus & bindfs dynamic-island overlay, A830 YCbCr/STAT/descriptor & upload trace updates, SC8541 live-ibus floor guard + UCSI connector-event grace, Bluetooth cold-boot KeepAlive + IRQ UART + MultiAdv-to-Legacy AirDrop bridge, pure-Linux build docs & GitHub Actions Linux kernel CI.",
       "snapshot": "v0.7.1-20261223"
+    },
+    {
+      "tag": "v0.7.2-rc1",
+      "date": "2026-12-23",
+      "summary": "Release candidate: 4 KiB desktop VM parity, fixed-PAC shared AUTH cache, KVA-bounded compressor and GPU unique-surface accounting (VM-001); PR #7 DMA4 hwcursor reverted pending stutter isolation (DISPLAY-004). Tagged at c16787e.",
+      "snapshot": "v0.7.2-rc1-20261223",
+      "commit": "c16787e"
+    },
+    {
+      "tag": "v0.7.2",
+      "date": "2026-12-24",
+      "summary": "Release: 22.05 GiB HOB-FDT memory adoption (BOOT-002), UFS 4.0 256-PRDT zero-copy engine (STORAGE-001), zero-cert camera in the default Linux chain (CAM-002), and Linux full-parity staging + XNU zero-drift sync (BUILD-004). Tagged at 41f2368.",
+      "snapshot": "v0.7.2-20261224",
+      "commit": "41f2368"
+    },
+    {
+      "tag": "v0.7.2.1",
+      "date": "2026-12-24",
+      "summary": "Patch release: union-lower inode tag bit-62 fix for sealed APFS (VFS-001), opt-in liquid wallpaper + one-shot WindowServer kick (USERLAND-002), and clean-clone Ubuntu 26.04 three-phase k27 + OS DMG probe closure (BUILD-005). Tagged at e265bf4.",
+      "snapshot": "v0.7.2.1-20261224",
+      "commit": "e265bf4"
+    },
+    {
+      "tag": "v0.7.3",
+      "date": "2026-12-25",
+      "summary": "Unified dual-tablet & public clean-clone parity release: ArmDTPlatform excludeList('options') + FD skip-ESP-loader (BOOT-003), TouchMatrix connected-domain centroid + IRQ-first eliminating 33x heavy-press jitter (TOUCH-002), 4-tier HiDPI + GopScale scaled dirty rects + 22 GiB DPU page check (DISPLAY-005), Metal V2 500..505 zero-copy HW YCbCr fixing neon-green live wallpaper & stutter (GPU-006), and live upgrade en0 auto-heal + nohup removal + zero-arg build-all-linux.sh PIANO_DUMP_SEED (USERLAND-003).",
+      "snapshot": "v0.7.3-20261225"
     }
   ]
 }

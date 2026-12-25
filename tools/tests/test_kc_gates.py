@@ -54,9 +54,8 @@ def make_kc(applekeystore_count=22, personalities=True, bundles=None,
     parts.append(b"NativeAdrenoMetalV2Device" * device)
     parts.append(b"piano_gpu_v2_ws" * v2_ws)
     names = bundles if bundles is not None else [
-        "ARMPlatformStandIn", "PianoA830", "NativeUfs", "NativeRamBlock",
-        "PianoDpu", "PianoPower", "PianoWifi", "PianoSensors",
-        *[f"Extra{i}" for i in range(21)],
+        *gates.MANDATORY_BUNDLES,
+        *[f"Extra{i}" for i in range(14)],
     ]
     for name in names:
         parts.append(f"com.unixnu.driver.{name}".encode())
@@ -98,9 +97,7 @@ def make_fileset_kc(kernel_cpusubtype, root_cpusubtype=0x2, bundles=None):
     entry = struct.pack("<6I", 0xfeedfacf, 0x100000c, kernel_cpusubtype, 5, 0, 0)
     entry += struct.pack("<II", 0, 0)                      # flags, reserved
     if bundles is None:
-        bundles = ["ARMPlatformStandIn", "PianoA830", "NativeUfs", "NativeRamBlock",
-                   "PianoDpu", "PianoPower", "PianoWifi", "PianoSensors",
-                   *[f"Extra{i}" for i in range(21)]]
+        bundles = [*gates.MANDATORY_BUNDLES, *[f"Extra{i}" for i in range(14)]]
     payload = b"\x00".join(f"com.unixnu.driver.{n}".encode() for n in bundles)
     pad = b"\x00" * (entry_off - len(root) - len(cmd))
     return root + cmd + pad + entry + b"\x00" + payload
@@ -268,12 +265,37 @@ class TestGate4(unittest.TestCase):
         self.assertFalse(ok)
 
     def test_log_pass_and_fail(self):
-        good = "vtable check A vs B: 0 problem slots\nkeeping 60 kexts\n"
+        good = "vtable check A vs B: 0 problem slots\nkeeping 74 kexts\n"
         self.assertTrue(gates.gate4_kext_integrity(make_kc(), good)[0])
-        bad = "vtable check A vs B: 1 problem slots\nkeeping 60 kexts\n"
+        bad = "vtable check A vs B: 1 problem slots\nkeeping 74 kexts\n"
         self.assertFalse(gates.gate4_kext_integrity(make_kc(), bad)[0])
-        low = "vtable check A vs B: 0 problem slots\nkeeping 59 kexts\n"
+        low = "vtable check A vs B: 0 problem slots\nkeeping 73 kexts\n"
         self.assertFalse(gates.gate4_kext_integrity(make_kc(), low)[0])
+
+    def test_drop_usbhost_a2_bundles_fails_by_default(self):
+        # Dropping PianoXhciHost or PianoUsbHostStackA2 FAILS Gate 4 by default.
+        for dropped in ("PianoXhciHost", "PianoUsbHostStackA2"):
+            bundles = [b for b in sorted(gates.MANDATORY_BUNDLES) if b != dropped]
+            bundles += [f"Extra{i}" for i in range(15)]  # >= 30: isolate missing-mandatory
+            ok, detail = gates.gate4_kext_integrity(make_kc(bundles=bundles))
+            self.assertFalse(ok, detail)
+            self.assertIn(dropped, detail)
+
+    def test_keeping_60_fails_by_default(self):
+        # "keeping 60 kexts" FAILS Gate 4 by default (need >= 74).
+        log = "vtable check A vs B: 0 problem slots\nkeeping 60 kexts\n"
+        ok, detail = gates.gate4_kext_integrity(make_kc(), log)
+        self.assertFalse(ok)
+        self.assertIn("need >= 74", detail)
+
+    def test_allow_no_usbhost_accepts_legacy_fixture(self):
+        # --allow-no-usbhost allows legacy non-A2 fixtures (>= 29 / keeping >= 60).
+        bundles = sorted(gates.MANDATORY_BUNDLES_BASE) + [f"Legacy{i}" for i in range(15)]
+        kc = make_kc(bundles=bundles)
+        self.assertFalse(gates.gate4_kext_integrity(kc)[0])
+        log = "vtable check A vs B: 0 problem slots\nkeeping 60 kexts\n"
+        ok, detail = gates.gate4_kext_integrity(kc, log, allow_no_usbhost=True)
+        self.assertTrue(ok, detail)
 
 
     def test_no_vtable_evidence_and_nonzero_ending_in_zero_fail(self):
@@ -331,7 +353,7 @@ class TestCli(unittest.TestCase):
         trust = Path(tmp) / "kernel.macho.trustcache"
         trust.write_bytes(make_trustcache())
         log = Path(tmp) / "kc-build.log"
-        log.write_text("vtable check A vs B: 0 problem slots\nkeeping 60 kexts\n")
+        log.write_text("vtable check A vs B: 0 problem slots\nkeeping 74 kexts\n")
         return kc, board, trust, log
 
     def _run(self, *args):
@@ -489,6 +511,29 @@ class TestGate4Cpusubtype(unittest.TestCase):
         ok, detail = gates.gate4_kext_integrity(make_kc())
         self.assertTrue(ok, detail)
         self.assertNotIn("cpusubtype", detail)
+
+
+class TestGate4ArmDtOptions(unittest.TestCase):
+    """Gate 4 hard-fails when a KC containing ArmDTPlatform omits ('options')\\0
+    from excludeList(), blocking IONVRAM; synthetic fixtures without ArmDTPlatform skip it."""
+
+    def test_missing_options_exclude_fails(self):
+        kc = make_kc() + b"\x00ArmDTPlatform\x00()\x00"
+        ok, detail = gates.gate4_kext_integrity(kc)
+        self.assertFalse(ok)
+        self.assertIn("('options')", detail)
+        self.assertIn("IONVRAM", detail)
+
+    def test_present_options_exclude_passes(self):
+        kc = make_kc() + b"\x00ArmDTPlatform\x00('options')\x00"
+        ok, detail = gates.gate4_kext_integrity(kc)
+        self.assertTrue(ok, detail)
+        self.assertIn("ArmDTPlatform excludeList includes ('options')", detail)
+
+    def test_absent_armdt_skipped(self):
+        ok, detail = gates.gate4_kext_integrity(make_kc())
+        self.assertTrue(ok, detail)
+        self.assertNotIn("ArmDTPlatform", detail)
 
 
 class TestAlignKcCpusubtype(unittest.TestCase):

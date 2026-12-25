@@ -2358,7 +2358,8 @@ void PianoTouch::serve()
     const uint64_t since = now - fLastReadMs;
     // A frame announced without an edge we saw: the line still high two cycles after the last read started.
     const bool levelPending = !fEdgePending && fIrqArmed && since >= kNoEdgeMinMs && level(kIrq);
-    ReadCue cue{fEdgePending, levelPending, fIrqArmed, muted, rest, false, since};
+    const bool irqEdge = fEdgePending && fEdgeByIrq;
+    ReadCue cue{fEdgePending, levelPending, fIrqArmed, muted, rest && !irqEdge, false, since};
     const uint32_t expiredBefore = fStart.expired;
     cue.grace = fStart.holds(now);
     ReadOn on;
@@ -2439,6 +2440,8 @@ void PianoTouch::serve()
                (unsigned long long)(nowMs() - fWatchdog.lastMs), (unsigned long long)(fWatchdog.lastMs + kWatchdogRetryMs - nowMs()));
         }
       }
+    } else if (fEdgeByIrq && !fEdgePending) {
+      fEdgeByIrq = false;
     }
     const uint64_t pass = nowMs();
     // Recover from a sticky baseline/ghost contact that keeps native touch blocked in palm lockout.
@@ -2503,18 +2506,15 @@ void PianoTouch::serve()
     const bool busy = trackerLive(fTracker) || !gestureIdle(fGesture) || learning || fWdtRun;
     burst(nowMs(), busy);
     rest = paced && pace.idle(nowMs(), busy);
+    if (fIrqLive && !fPin.live()) {
+      fIrqLive = false;
+      note("frames: the TLMM summary line went away (state %u): idle edges by a look per idle period from now on", fPin.s->state);
+    }
     if (rest && !fEdgePending) {
-      const bool irqWait = fEdgeSeen && fIrqLive && fPin.live() && !fPollNextEdge;
-      const uint32_t sleep = pace.sleepMs(nowMs(), fLastReadMs);
-      if (sleep || (!pace.blindMs && !irqWait)) {
-        // Before the idle period's end; or after it without the interrupt: the latch looked at again in one idle period.
-        const uint32_t seen = fWake.now();   // a power change (setPowerState) ends the sleep at once
-        if (!__atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE)) fWake.wait(seen, sleep ? sleep : pace.idleMs);
-        wakes.count(pianoirq::Woke::timeout);
-        ++fIdleSleeps;
-        continue;   // the latch, set during the sleep (the frame waits), is taken at the top
-      }
+      const bool systemOff = __atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE);
+      const bool irqWait = !systemOff && fEdgeSeen && fIrqLive && fPin.live() && !fPollNextEdge;
       if (irqWait) {
+        if (fPin.latched()) { fEdgeByIrq = fPin.live(); continue; }
         const uint32_t seen = fPin.gen();
         fPin.arm();   // the handler masks it again when the edge comes
         if (fPin.wait(seen, pace.blindMs ? 20 : pace.idleMs)) {
@@ -2530,11 +2530,16 @@ void PianoTouch::serve()
             note("frames: gpio162 latched but no interrupt in 3 waits in a row: idle edges by a look per idle period from now on");
           }
         }
-        if (fIrqLive && !fPin.live()) {
-          fIrqLive = false;
-          note("frames: the TLMM summary line went away (state %u): idle edges by a look per idle period from now on", fPin.s->state);
-        }
         continue;
+      }
+      const uint32_t sleep = pace.sleepMs(nowMs(), fLastReadMs);
+      if (sleep || !pace.blindMs) {
+        // Before the idle period's end; or after it without the interrupt: the latch looked at again in one idle period.
+        const uint32_t seen = fWake.now();   // a power change (setPowerState) ends the sleep at once
+        if (!systemOff) fWake.wait(seen, sleep ? sleep : pace.idleMs);
+        wakes.count(pianoirq::Woke::timeout);
+        ++fIdleSleeps;
+        continue;   // the latch, set during the sleep (the frame waits), is taken at the top
       }
     }
     IOSleep(gArgs.pollMs);

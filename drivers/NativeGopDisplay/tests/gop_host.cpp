@@ -2591,6 +2591,34 @@ static void testHwCursorAndMultiSwapCoalesce()
   Plan scaledMove = gopscale::plan(sp, cj, scaledGeo, curB, whole, true, true, false, false, true);
   CHECK(scaledMove.onlyHwCursor && !scaledMove.cursorForced);
 
+  // Scaled software-cursor partial dirty-rect redraw: maps source damage onto panel coordinates
+  // with a 1-px bilinear margin and merges cursor damage instead of recomposing the whole panel.
+  {
+    PanelState dp;
+    dp.current = true;
+    dp.flipped = false;
+    dp.cursor = curA;
+    Job dj;
+    dj.kind = Job::kFull;
+    dj.base = A;
+    dj.overlay = K1;
+    dj.flip = true;
+    dj.frameAll = false;
+    dj.frameDamage = makeRect(400, 300, 600, 400);
+    dj.overlayChanged = true;
+    Plan scaledDmg = gopscale::plan(dp, dj, scaledGeo, curB, whole, true, true, false, true, false);
+    const Rect expected = gopscale::mapSourceRect(dj.frameDamage, scaledGeo, whole);
+    CHECK(!scaledDmg.tryFlip && !scaledDmg.full && scaledDmg.damage && scaledDmg.cursorForced);
+    CHECK(scaledDmg.frameRect == expected && !expected.empty());
+    CHECK(expected.area() < whole.area() / 10);
+    CHECK(scaledDmg.count >= 2 && scaledDmg.rect[0] == expected);
+    // Switching back from a flipped surface or full-frame job still recomposes the whole panel.
+    PanelState flippedP = dp;
+    flippedP.flipped = true;
+    Plan fromFlipped = gopscale::plan(flippedP, dj, scaledGeo, curB, whole, true, true, false, true, false);
+    CHECK(fromFlipped.full && fromFlipped.count == 1 && (fromFlipped.rect[0] == whole));
+  }
+
   // 2. Guarded non-blocking DMA4 cursor completion + main-frame-only multi-swap coalescing.
   Slot slot;
   Busy idleForCursor;

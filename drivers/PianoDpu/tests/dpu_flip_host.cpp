@@ -677,8 +677,16 @@ static void testTables()
     // Refusals: outside XNU's RAM, unaligned, too many, a bad guard.
     uint64_t bad[2] = {0x80000000ull, 0x8d0000000ull};
     CHECK(!sm::mapSlot(t, 0, bad, 2, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+    bad[0] = kXnuDramBase - 4096;
+    CHECK(!sm::mapSlot(t, 0, bad, 2, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
     bad[0] = 0x8d0000800ull;
     CHECK(!sm::mapSlot(t, 0, bad, 2, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
+    // Adopted 22 GiB window (0x880000000..0x8b7500000) maps cleanly.
+    uint64_t adopted[2] = {0x880000000ull, 0x880001000ull};
+    CHECK(sm::mapSlot(t, 0, adopted, 2, 0x882000000ull, [&](const void *p, size_t n) { ram.clean(p, n); }, &why));
+    CHECK(sm::lookup(t, sm::slotIova(0)).ok && sm::lookup(t, sm::slotIova(0)).pa == 0x880000000ull);
+    CHECK(sm::lookup(t, sm::slotIova(0) + 4096).ok && sm::lookup(t, sm::slotIova(0) + 4096).pa == 0x880001000ull);
+    sm::unmapSlot(t, 0, [&](const void *p, size_t n) { ram.clean(p, n); });
     std::vector<uint64_t> many(sm::kSlotPages, 0x8d0000000ull);
     CHECK(!sm::mapSlot(t, 0, many.data(), sm::kSlotPages - sm::kGuardPages + 1, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
     CHECK(!sm::mapSlot(t, 0, many.data(), UINT32_MAX, 0x8c2000000ull, [&](const void *, size_t) {}, &why));

@@ -34991,6 +34991,8 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
 }
 - (void)setFragmentTexture:(id<MTLTexture>)texture atTextureIndex:(NSUInteger)textureIndex samplerState:(id<MTLSamplerState>)sampler atSamplerIndex:(NSUInteger)samplerIndex {
     [self _push:^(NMV2RenderCommandEncoder *e) {
+        // NMV2RenderCommandEncoder delegates this selector to setFragmentTexture:atIndex:,
+        // which already invokes [ycbcrConv _refreshIfSeedChanged] once idempotently.
         [e setFragmentTexture:texture atTextureIndex:textureIndex samplerState:sampler atSamplerIndex:samplerIndex];
     }];
 }
@@ -35348,6 +35350,7 @@ static inline BOOL nm_v2_a830_xr10_enabled(void) {
 // Ring-0 ordered commit for the converter's command buffers.
 @interface NMV2CommandBuffer (NMV2YCbCrCommitSPI)
 - (BOOL)commitAndWaitUntilSubmitted;
+- (void)_ensureSubmittedIfOnSubmitQueue;
 @end
 
 // Original clean-room 2-plane YCbCr-to-RGB shaders (parameter layout mirrors
@@ -35545,7 +35548,23 @@ static BOOL nm_v2_ycbcr_ensure_pso(NMV2DeviceState *st, id<MTLDevice> device,
     [enc setFragmentBuffer:params offset:0 atIndex:0];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [enc endEncoding];
-    if ([cb respondsToSelector:@selector(commitAndWaitUntilSubmitted)]) {
+    NMV2CommandBuffer *nmCb =
+        [cb isKindOfClass:[NMV2CommandBuffer class]] ? (NMV2CommandBuffer *)cb : nil;
+    if (nmCb && nmCb->_queue) {
+        // Always submit conversion CBs synchronously into ring-0, even during WindowServer's
+        // beginExternalUpdate window, so callers never race an unsubmitted _rgbTarget write.
+        [nmCb->_queue _commitBuffer:nmCb preferInline:YES];
+        if (!nmCb->_submitDoneAtomic.load(std::memory_order_acquire)) {
+            [nmCb _ensureSubmittedIfOnSubmitQueue];
+            [nmCb->_waitCond lock];
+            while (!nmCb->_submitDone) {
+                nmCb->_waitCondWaiters += 1u;
+                [nmCb->_waitCond wait];
+                nmCb->_waitCondWaiters -= 1u;
+            }
+            [nmCb->_waitCond unlock];
+        }
+    } else if ([cb respondsToSelector:@selector(commitAndWaitUntilSubmitted)]) {
         (void)[(NMV2CommandBuffer *)cb commitAndWaitUntilSubmitted];
     } else {
         [cb commit];
@@ -35630,6 +35649,22 @@ static id<MTLTexture> nm_v2_converted_ycbcr_texture(id<MTLDevice> device,
     if (![conv _runConversion]) return nil;
     conv->_lastSeed = IOSurfaceGetSeed(surface);
     rgbObj->_ycbcrConv = conv;
+    static std::atomic<uint32_t> sNmV2YCbCrTraceCount{0};
+    NM_V2_TRACE_UPLOAD_CALL({
+        if (sNmV2YCbCrTraceCount.fetch_add(1u, std::memory_order_relaxed) < 64u) {
+            NMV2Texture *py = nm_v2_as_texture(planeY);
+            NMV2Texture *pu = nm_v2_as_texture(planeUV);
+            nm_v2_oslog_err("ycbcr2p hit: mtlFmt=%llu fourCC=0x%08x mat=%d rng=%d w0=%zu h0=%zu w1=%zu h1=%zu p0Va=0x%llx p1Va=0x%llx bpr0=%lu bpr1=%lu",
+                            (unsigned long long)fmt,
+                            (unsigned)IOSurfaceGetPixelFormat(surface),
+                            (int)matrix, (int)range,
+                            w0, h0, w1, h1,
+                            (unsigned long long)(py ? py->_res.gpu_va : 0ULL),
+                            (unsigned long long)(pu ? pu->_res.gpu_va : 0ULL),
+                            (unsigned long)(py ? py->_bytesPerRow : 0UL),
+                            (unsigned long)(pu ? pu->_bytesPerRow : 0UL));
+        }
+    });
     return rgbTarget;
 }
 
@@ -37501,12 +37536,18 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         return nil;
     }
 
-    // YCbCr intercept: Apple-private YCbCr formats (500..545) on a dual-plane
-    // YCbCr IOSurface convert to an RGB target texture (in-process MSL, lazily
-    // compiled); on success the converted texture is returned, on any failure
-    // the original import path below runs unchanged.
-    if (planeCount == 2 && plane == 0 &&
-        nm_v2_ycbcr_2p_is_format((uint64_t)desc.pixelFormat) &&
+    // YCbCr intercept: formats 500..505 use Adreno 830's zero-copy hardware bi-planar
+    // bindBiPlanarYCbCr path by default (opt into MSL conversion with NM_V2_YCBCR_CONVERT=1).
+    // Extended dual-plane YCbCr formats (506/507/520..523/540..545) convert to RGB in-process.
+    static const BOOL sForceYCbCrConvert = []() -> BOOL {
+        const char *e = getenv("NM_V2_YCBCR_CONVERT");
+        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+    }();
+    const uint64_t rawDescFmt = (uint64_t)desc.pixelFormat;
+    const BOOL useYCbCrConvert =
+        sForceYCbCrConvert || !(rawDescFmt >= 500u && rawDescFmt <= 505u);
+    if (useYCbCrConvert && planeCount == 2 && plane == 0 &&
+        nm_v2_ycbcr_2p_is_format(rawDescFmt) &&
         nm_v2_iosurface_is_dual_plane_ycbcr(iosurface)) {
         id<MTLTexture> converted =
             nm_v2_converted_ycbcr_texture((id<MTLDevice>)self, desc, iosurface, plane);

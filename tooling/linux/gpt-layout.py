@@ -421,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
                          'against the partition capacity)')
     fmt = ap.add_mutually_exclusive_group()
     fmt.add_argument('--json', action='store_true', help='Output JSON (default)')
-    fmt.add_argument('--shell-env', action='store_true', help='Output shell VAR=VALUE lines for eval')
+    fmt.add_argument('--shell-env', action='store_true', help='Output export KEY=VALUE lines for source')
     args = ap.parse_args(argv)
 
     target_path = args.device or args.gpt_file
@@ -440,24 +440,24 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.shell_env:
-        print(f'GPT_CAPACITY_TIER={plan["capacity_tier"]}')
-        print(f'GPT_LBA_BYTES={plan["lba_bytes"]}')
-        print(f'GPT_PARTITION={plan["partition"]}')
-        print(f'GPT_PARTITION_NUMBER={plan["partition_number"]}')
-        print(f'GPT_PARTITION_FIRST_LBA={plan["partition_first_lba"]}')
-        print(f'GPT_PARTITION_LAST_LBA={plan["partition_last_lba"]}')
-        print(f'GPT_PARTITION_BLOCKS={plan["partition_blocks"]}')
-        print(f'GPT_DATA_STORE_LBA={plan["data_store_lba"]}')
-        print(f'GPT_STORE_BLOCKS={plan["store_blocks"]}')
-        print(f'GPT_BY_PARTLABEL={plan["device_nodes"]["by_partlabel"]}')
+        print(f'export GPT_CAPACITY_TIER={plan["capacity_tier"]}')
+        print(f'export GPT_LBA_BYTES={plan["lba_bytes"]}')
+        print(f'export GPT_PARTITION={plan["partition"]}')
+        print(f'export GPT_PARTITION_NUMBER={plan["partition_number"]}')
+        print(f'export GPT_PARTITION_FIRST_LBA={plan["partition_first_lba"]}')
+        print(f'export GPT_PARTITION_LAST_LBA={plan["partition_last_lba"]}')
+        print(f'export GPT_PARTITION_BLOCKS={plan["partition_blocks"]}')
+        print(f'export GPT_DATA_STORE_LBA={plan["data_store_lba"]}')
+        print(f'export GPT_STORE_BLOCKS={plan["store_blocks"]}')
+        print(f'export GPT_BY_PARTLABEL={plan["device_nodes"]["by_partlabel"]}')
         if plan['device_nodes']['partition_node']:
-            print(f'GPT_PARTITION_NODE={plan["device_nodes"]["partition_node"]}')
+            print(f'export GPT_PARTITION_NODE={plan["device_nodes"]["partition_node"]}')
         if 'PIANO_DATA_GIB' in plan:
-            print(f'PIANO_DATA_GIB={plan["PIANO_DATA_GIB"]}')
-            print(f'PIANO_DATA_SIZE_MIB={plan["PIANO_DATA_SIZE_MIB"]}')
-            print(f'PIANO_DATA_SEED_PAGES={plan["PIANO_DATA_SEED_PAGES"]}')
-            print(f'PIANO_DATA_STORE_LBA={plan["PIANO_DATA_STORE_LBA"]}')
-            print(f'PIANO_MACOS_PART_LAST={plan["PIANO_MACOS_PART_LAST"]}')
+            print(f'export PIANO_DATA_GIB={plan["PIANO_DATA_GIB"]}')
+            print(f'export PIANO_DATA_SIZE_MIB={plan["PIANO_DATA_SIZE_MIB"]}')
+            print(f'export PIANO_DATA_SEED_PAGES={plan["PIANO_DATA_SEED_PAGES"]}')
+            print(f'export PIANO_DATA_STORE_LBA={plan["PIANO_DATA_STORE_LBA"]}')
+            print(f'export PIANO_MACOS_PART_LAST={plan["PIANO_MACOS_PART_LAST"]}')
     else:
         print(json.dumps(plan, indent=2))
     return 0

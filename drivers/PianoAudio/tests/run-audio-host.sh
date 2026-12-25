@@ -18,6 +18,8 @@ export UBSAN_OPTIONS="${UBSAN_OPTIONS:+$UBSAN_OPTIONS:}halt_on_error=1"
 
 "${CXX:-c++}" -std=c++20 "${checks[@]}" -I "$P" "$P/tests/audio_host.cpp" -o "$build_dir/audio_host"
 "$build_dir/audio_host"
+"${CXX:-c++}" -std=c++20 "${checks[@]}" -I "$P" "$P/tests/data_source_host.cpp" -o "$build_dir/data_source_host"
+"$build_dir/data_source_host"
 if [ "$(uname -s)" = Darwin ]; then
   "${CXX:-c++}" -std=c++20 "${checks[@]}" "$P/tests/level_dictionary_host.cpp" \
     -framework CoreFoundation -o "$build_dir/level_dictionary_host"

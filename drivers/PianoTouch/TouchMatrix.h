@@ -138,6 +138,54 @@ inline void calibratedCentroid(const Calibration &cal, const int32_t *delta, int
   *y10 = int32_t(y >= cal.rowMaximum ? cal.rowMaximum - 1 : y);
 }
 
+struct MatrixBlob {
+  uint16_t area;
+  uint8_t peaks, taken;
+  uint8_t r0, c0, r1, c1;
+};
+
+// Connected-domain membership for a single-peak blob: every node labelled `id` plus its 4-connected fringe
+// (upstream xiaomi-sheng-thp coordinateFringeGroups + domainContact).
+inline bool inBlobOrFringe(const uint8_t *label, int32_t rows, int32_t cols, uint8_t id, int32_t rr, int32_t cc)
+{
+  if (const uint8_t cur = label[rr * cols + cc]) return cur == id;
+  if (rr > 0 && label[(rr - 1) * cols + cc] == id) return true;
+  if (rr + 1 < rows && label[(rr + 1) * cols + cc] == id) return true;
+  if (cc > 0 && label[rr * cols + cc - 1] == id) return true;
+  if (cc + 1 < cols && label[rr * cols + cc + 1] == id) return true;
+  return false;
+}
+
+// Connected-domain variant of calibratedCentroid for a single-peak blob (id in 1..kMaxBlobs, peaks == 1) on a
+// 40 x 60 delta matrix: accumulates delta - kCoordinateReduce over the blob and its 4-connected fringe in int64_t,
+// matching calibratedCentroid's rounding and upper clamp.
+inline void calibratedBlobCentroid(const Calibration &cal, const int32_t *delta, const uint8_t *label, uint8_t id,
+                                   const MatrixBlob &b, int32_t r, int32_t c, int32_t *x10, int32_t *y10)
+{
+  const int32_t r0 = b.r0 > 0 ? int32_t(b.r0) - 1 : 0;
+  const int32_t r1 = int32_t(b.r1) + 1 < 40 ? int32_t(b.r1) + 1 : 39;
+  const int32_t c0 = b.c0 > 0 ? int32_t(b.c0) - 1 : 0;
+  const int32_t c1 = int32_t(b.c1) + 1 < 60 ? int32_t(b.c1) + 1 : 59;
+  int64_t w = 0, sx = 0, sy = 0;
+  for (int32_t rr = r0; rr <= r1; ++rr)
+    for (int32_t cc = c0; cc <= c1; ++cc) {
+      if (!inBlobOrFringe(label, 40, 60, id, rr, cc)) continue;
+      if (delta[rr * 60 + cc] <= kCoordinateReduce) continue;
+      const int64_t k = delta[rr * 60 + cc] - kCoordinateReduce;
+      w += k;
+      sx += k * cal.columnMap[cc] * kUnits;
+      sy += k * cal.rowMap[rr] * kUnits;
+    }
+  if (!w) {
+    *x10 = cal.columnMap[c] * kUnits;
+    *y10 = cal.rowMap[r] * kUnits;
+    return;
+  }
+  const int64_t x = (2 * sx + w) / (2 * w), y = (2 * sy + w) / (2 * w);
+  *x10 = int32_t(x >= cal.columnMaximum ? cal.columnMaximum - 1 : x);
+  *y10 = int32_t(y >= cal.rowMaximum ? cal.rowMaximum - 1 : y);
+}
+
 struct MatrixConfig {
   int32_t threshold = 200, trackPx = 400;
   int32_t lowPercent = 60;      // points down to this share of the threshold (continuing contacts only, TouchTrack.h)
@@ -160,11 +208,6 @@ struct MatrixPoint {
   uint8_t blobPeaks;          // peaks in that blob (after the saddle merge)
   bool strong;                // peak >= threshold: may start a contact
   uint8_t r0, c0, r1, c1;     // the blob's bounding box (nodes)
-};
-struct MatrixBlob {
-  uint16_t area;
-  uint8_t peaks, taken;
-  uint8_t r0, c0, r1, c1;
 };
 
 struct Matrix {
@@ -400,20 +443,41 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
     const int32_t r = cd.r, c = cd.c, v = cd.v;
     const uint8_t id = m.label[r * C + c];
     if (id && m.blobs[id].taken >= kBlobPoints) continue;
+    const bool wholeBlob = id != 0 && id <= kMaxBlobs && m.blobs[id].peaks == 1;
     int64_t sw = 0, sx = 0, sy = 0;
-    const CentroidWindow win = centroidWindow(m.delta, R, C, r, c);
-    for (int32_t rr = win.r0; rr <= win.r1; ++rr)
-      for (int32_t cc = win.c0; cc <= win.c1; ++cc) {
-        const int32_t w = at(rr, cc);
-        if (w <= 0) continue;
-        sw += w;
-        sx += int64_t(w) * (cc * 1024 + 512);
-        sy += int64_t(w) * (rr * 1024 + 512);
-      }
+    if (wholeBlob) {
+      const MatrixBlob &blob = m.blobs[id];
+      const int32_t r0 = blob.r0 > 0 ? int32_t(blob.r0) - 1 : 0;
+      const int32_t r1 = int32_t(blob.r1) + 1 < R ? int32_t(blob.r1) + 1 : R - 1;
+      const int32_t c0 = blob.c0 > 0 ? int32_t(blob.c0) - 1 : 0;
+      const int32_t c1 = int32_t(blob.c1) + 1 < C ? int32_t(blob.c1) + 1 : C - 1;
+      for (int32_t rr = r0; rr <= r1; ++rr)
+        for (int32_t cc = c0; cc <= c1; ++cc) {
+          if (!inBlobOrFringe(m.label, R, C, id, rr, cc)) continue;
+          const int32_t w = at(rr, cc);
+          if (w <= 0) continue;
+          sw += w;
+          sx += int64_t(w) * (cc * 1024 + 512);
+          sy += int64_t(w) * (rr * 1024 + 512);
+        }
+    } else {
+      const CentroidWindow win = centroidWindow(m.delta, R, C, r, c);
+      for (int32_t rr = win.r0; rr <= win.r1; ++rr)
+        for (int32_t cc = win.c0; cc <= win.c1; ++cc) {
+          const int32_t w = at(rr, cc);
+          if (w <= 0) continue;
+          sw += w;
+          sx += int64_t(w) * (cc * 1024 + 512);
+          sy += int64_t(w) * (rr * 1024 + 512);
+        }
+    }
     if (sw <= 0) continue;
     if (id) ++m.blobs[id].taken;
     Point pt{sx / sw, sy / sw, v, 0, 0};
-    if (m.calibrated) calibratedCentroid(*m.cfg.cal, m.delta, r, c, &pt.cx, &pt.cy);
+    if (m.calibrated) {
+      if (wholeBlob) calibratedBlobCentroid(*m.cfg.cal, m.delta, m.label, id, m.blobs[id], r, c, &pt.cx, &pt.cy);
+      else calibratedCentroid(*m.cfg.cal, m.delta, r, c, &pt.cx, &pt.cy);
+    }
     MatrixPoint &mp = m.points[count];
     toPanel(m, pt, &mp.x, &mp.y);
     mp.peak = v;

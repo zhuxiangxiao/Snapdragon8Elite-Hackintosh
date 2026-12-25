@@ -1,0 +1,88 @@
+diff --git a/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c b/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c
+index 9155161..f946842 100644
+--- a/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c
++++ b/uefi/pianoPkg/Library/DeviceBootManagerLib/DeviceBootManager.c
+@@ -13,66 +13,9 @@
+ #include <Library/MemoryAllocationLib.h>
+ #include <Library/UefiLib.h>
+ #include <Protocol/LoadedImage.h>
+-#include <Protocol/SimpleFileSystem.h>
+-#include <Protocol/PartitionInfo.h>
+-#include <Guid/Gpt.h>
+ 
+ #include "Piano.h"
+ 
+-//
+-// Start \EFI\BOOT\BOOTAA64.EFI (rEFInd or another boot manager) from the
+-// first file system that has it. Returns only if none starts.
+-//
+-STATIC
+-BOOLEAN
+-StartEspLoader (
+-  VOID
+-  )
+-{
+-  EFI_HANDLE                *Handles;
+-  UINTN                     Count;
+-  UINTN                     Index;
+-  EFI_DEVICE_PATH_PROTOCOL  *Path;
+-  EFI_HANDLE                Image;
+-  BOOLEAN                   Found;
+-  EFI_PARTITION_INFO_PROTOCOL *Partition;
+-
+-  Found = FALSE;
+-  EfiBootManagerConnectAll ();
+-  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &Count, &Handles))) {
+-    return FALSE;
+-  }
+-
+-  for (Index = 0; Index < Count; Index++) {
+-    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiPartitionInfoProtocolGuid, (VOID **)&Partition)) ||
+-        Partition->Type != PARTITION_TYPE_GPT ||
+-        !CompareGuid (&Partition->Info.Gpt.PartitionTypeGUID, &gEfiPartTypeSystemPartGuid)) {
+-      continue;
+-    }
+-    Path = FileDevicePath (Handles[Index], EFI_REMOVABLE_MEDIA_FILE_NAME);
+-    if (Path == NULL) {
+-      continue;
+-    }
+-
+-    if (!EFI_ERROR (gBS->LoadImage (TRUE, gImageHandle, Path, NULL, 0, &Image))) {
+-      Found = TRUE;
+-      gBS->StartImage (Image, NULL, NULL);
+-      gBS->UnloadImage (Image);
+-    }
+-
+-    FreePool (Path);
+-  }
+-
+-  FreePool (Handles);
+-  return Found;
+-}
+-
+-
+-// AndroidBoot.efi in the firmware volume (FILE_GUID in AndroidBoot.inf).
+-STATIC EFI_GUID  mAndroidBootFileGuid = {
+-  0x2F6C1A4E, 0x8B3D, 0x4C57, { 0xA1, 0xE9, 0x6D, 0x0B, 0x7F, 0x3C, 0x5A, 0x21 }
+-};
+-
+ // Start an application from our own firmware volume by its file GUID.
+ STATIC
+ VOID
+@@ -144,14 +87,11 @@ DeviceBootManagerAfterConsole ()
+   gBS->SignalEvent (InitEvent);
+   gBS->CloseEvent  (InitEvent);
+ 
+-  // Start Visor from a real ESP. Missing or failed loaders fall through
+-  // to Android; never publish an embedded ESP disk.
++  // UniXNU-piano: return to BDS so BootOrder[0] (UniXNU.efi) runs directly instead of
++  // chaining into an ESP loader or AndroidBoot.efi.
+   PianoResetHookInstall ();
+   PianoDtbInstall ();
+   PianoFastbootStart ();
+-  StartEspLoader ();
+-
+-  StartFvApp (&mAndroidBootFileGuid, L"Android");
+ 
+   return NULL;
+ }

@@ -27,6 +27,14 @@ python3 - "$B/AARCH64/DarwinBoot.efi" <<'EOF' || { echo "DarwinBoot.efi lacks th
 import sys
 sys.exit(0 if 'taken (largest run)'.encode('utf-16-le') in open(sys.argv[1], 'rb').read() else 1)
 EOF
+python3 - "$B/AARCH64/BdsDxe.efi" <<'EOF' || { echo "BdsDxe.efi still contains GptEsp/AndroidBoot GUID (missing firmware/patches/0003)" >&2; exit 1; }
+import sys
+data = open(sys.argv[1], 'rb').read()
+gpt_esp = bytes.fromhex('28732ac11ff8d211ba4b00a0c93ec93b')
+android_boot = bytes.fromhex('4e1a6c2f3d8b574ca1e96d0b7f3c5a21')
+if gpt_esp in data or android_boot in data:
+    sys.exit(1)
+EOF
 if [ -f "$FD_FILE" ] && ! cmp -s "$FD_FILE" "$B/FV/SILICIUM_UEFI.fd"; then
   cp "$FD_FILE" "$FD_FILE.prev"
   for s in ram-payload-first ram-window; do

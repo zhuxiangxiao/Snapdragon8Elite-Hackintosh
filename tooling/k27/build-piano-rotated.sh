@@ -13,7 +13,7 @@ mkdir -p "$O"
 "$D/metal-v2/bin/darwin-a830-cc" -mmacosx-version-min="${MACOSX_MIN:-14.0}" -fobjc-arc -O2 -Wall -Wextra -Werror -I "$P" -I "$S" -I "$D/drivers/include" \
   "$P/daemon/piano-rotated.m" "$P/AutoRotate.c" "$S/SensorsPolicy.c" "$S/SensorsOrient.c" "$S/SensorsFixed.c" \
   -framework Foundation -framework CoreGraphics -framework IOKit -o "$O/piano-rotated"
-python3 "$D/tooling/k27/sign_macho_4k.py" "$O/piano-rotated"
+python3 "$D/tooling/k27/sign_macho_4k.py" "$O/piano-rotated" --identifier com.unixnu.piano-rotated
 cp "$P/daemon/com.unixnu.piano-rotated.plist" "$P/daemon/install-piano-rotated.sh" "$O/"
 chmod 755 "$O/install-piano-rotated.sh"
 python3 -c "import plistlib, sys; plistlib.loads(open(sys.argv[1], 'rb').read())" "$O/com.unixnu.piano-rotated.plist" >&2

@@ -26,6 +26,26 @@ inline bool identity(const BaseGeometry &g, uint32_t sw, uint32_t sh, uint32_t d
   return sw >= dw && sh >= dh && g.source == gopcompose::panelRect(dw, dh) && g.destination == g.source;
 }
 
+inline Rect mapSourceRect(const Rect &src, const BaseGeometry &g, const Rect &whole)
+{
+  if (src.empty() || g.source.empty() || g.destination.empty())
+    return {};
+  const Rect s = gopcompose::intersect(src, g.source);
+  if (s.empty())
+    return {};
+  const int64_t x0 = int64_t(g.destination.x) +
+                     (int64_t(s.x - g.source.x) * g.destination.w) / g.source.w;
+  const int64_t y0 = int64_t(g.destination.y) +
+                     (int64_t(s.y - g.source.y) * g.destination.h) / g.source.h;
+  const int64_t x1 = int64_t(g.destination.x) +
+                     (int64_t(s.right() - g.source.x) * g.destination.w + g.source.w - 1) / g.source.w;
+  const int64_t y1 = int64_t(g.destination.y) +
+                     (int64_t(s.bottom() - g.source.y) * g.destination.h + g.source.h - 1) / g.source.h;
+  // Pad by 1 px for the bilinear filter footprint, then clamp to destination and panel.
+  const Rect mapped = gopcompose::makeRect(x0 - 1, y0 - 1, x1 + 1, y1 + 1);
+  return gopcompose::intersect(gopcompose::intersect(mapped, g.destination), whole);
+}
+
 inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job,
                  const BaseGeometry &geometry, const Rect &cursor, const Rect &whole,
                  bool scaled, bool flipEnabled, bool retryPending, bool damageOk, bool hwCursorOk = false)
@@ -60,6 +80,19 @@ inline Plan plan(const gopcompose::PanelState &panel, const gopcompose::Job &job
       draw.tryHwCursor = hwCursorOk && !cursor.empty();
     }
     draw.cursorForced = (job.flip || (flipEnabled && retryPending)) && !cursor.empty() && !hwCursorOk;
+    if (damageOk && !draw.tryFlip && !draw.tryHwCursor && fullJob && !job.frameAll &&
+        panel.current && !panel.flipped && !retryPending && job.base && !job.refresh &&
+        !geometry.source.empty() && !geometry.destination.empty()) {
+      draw.damage = true;
+      draw.frameRect = mapSourceRect(job.frameDamage, geometry, whole);
+      gopcompose::addRect(draw, draw.frameRect);
+      if (job.overlayChanged || !(panel.cursor == cursor)) {
+        const gopcompose::Damage d = gopcompose::cursorDamage(panel.cursor, cursor);
+        for (unsigned i = 0; i < d.count; ++i)
+          gopcompose::addRect(draw, d.rect[i]);
+      }
+      return draw;
+    }
     draw.rect[0] = whole;
     draw.count = 1;
     draw.full = true;

@@ -825,3 +825,108 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - Removed superseded local XNU/KC patches (`k273/0019`, `k273/0020`, `k273/0022`, `k273-kc/0002-kc-keep-fairplay-acm-and-bt-hid.patch`) and renumbered unique local XNU patches to `0029-k273-launch-constraint-data-getters.patch` and `0030-k273-dt-platform-preserve-nvram-options.patch`.
 - Integrated non-quarantining RPMB LUN `0xC4` (`poison=false`, `gRpmbDiagnostic`) cleanly alongside the 31-slot async UFS engine.
 
+### 2026-12-24 Clean-Clone Kernel Build-Chain Fixes Sync
+- `k27/patches/k273/README.md`: `aaad7b518ca97d8f10191e372fb05e555cc1b8333e00aedc2457b326cf2e0dbf` -> `2c7a69d048b3698de6cadf35b42f06fd117297fe957db62fbfccfeb6219c5980` (Class A, `committed`) — 0024 union tag bit row now 1ULL << 62
+- `tooling/k273/prepare-k27-tree.sh`: `be2dfb45b902cb509bb5b381d031945b02a2982234755b055eaf89eb03058968` -> `4ae3e60800a962496e921ddbb46b9e4a40eecd78a7d71c31da8e1dbabc941b21` (Class A, `committed`) — three-phase patch order: k27 <=0076, k273, k27 >0076
+- `tooling/k27/build-piano-rotated.sh`: `c97a819f131d05cb037d98033de34684ad324a1876390f90e26659bf86eeef62` -> `2113a1b5b35f61a008c3e9b94bf908c1c3f0a4fcf5ae40fc7b04002d8671d130` (Class A, `committed`) — signs piano-rotated with --identifier com.unixnu.piano-rotated
+- `tooling/bootimg/build-ram-images.py`: `d9f8d429d65c15f90de2c556191b56ee57301ede6f2a1afa858d4c96c08429d1` -> `cdf531d0f04edc43110b761280c2eed5ceda474c7c17be7af1577ac68aeab657` (Class A, `committed`) — mkbootimg pin refreshed to the tracked script; live guard excludes replace/scratch
+- `tools/tests/test_linux_zero_mac_install.py`: `6adb58accfd5250068c42d257370ed2dac2fc2491decda863193aecc478d80a6` -> `a333cd20578544dab540c6695293b8f74bc7a8d869f0e45285226f7ec0f01ebc` (Class A, `committed`) — regression guards for the pins-file override, clang default, identifier, mkbootimg pin and live guard
+
+### 2026-12-24 Clean-Clone Userland Closure (wallpaper opt-in, GPU restricted-flag kick, Linux build chain)
+- `configs/userland.toml`: `efbd16db3899020afc3af57594d3724ff13061892120901aa4e37b59c6a98679` -> `3096233b514f00d6289607258de72fa7398397821dea8b3856924065429f589d` (Class A, `committed`)
+- `tooling/k27/build-native-image.sh`: `a54c4c87dbb3e89449ab00dc96ee752013f6b0a792a1e896a1222a489f8d1057` -> `9fb87d887789dea1421ae04958dc179b2c462d33c9f07130e1af0c471e0fcc1d` (Class A, `committed`)
+- `tooling/linux/build-all-linux.sh`: `67e5df27c74cebe6deace84658535ad95410d714414a441e14a65fd9f10dcda6` -> `b2cd78735896e3133298ecffd61373ac86d349a25c68dbb7498bdf9fe502d082` (Class A, `committed`)
+- `tooling/linux/gpt-layout.py`: `937409077651aeace7f9bda8b8950f5f3baa29ae61e9bc8d893931b5d5cb299a` -> `b0afcbfab5c7c8f68f5308a7faf8d6c2177aa6989de3f7b49f62f9f9ce309212` (Class A, `committed`)
+- `tooling/userland/stage.py`: `0a53a081aa124d7634960b84e9aab2653fd40fc968f240ac9ba5a6d7f884242d` -> `2826f6479b4cd45162612693260d3f67c0bd38bcdfe54802908e7a1bae340df9` (Class A, `committed`)
+- `tooling/userland/test-stage.py`: `bee88d005a12d41a03bb702fec7d6533eb618608aea67de9022ef04ae33a8e0f` -> `ddfe24aecda44e416c3e579bd33667b147d49f9f7a74e45716a1cd219723e0cc` (Class A, `committed`)
+
+### 2026-12-24 OS DMG Probe Hardening + Clean-Clone Dry-Run Guard (review follow-up)
+- `tooling/k273/prepare-k27-tree.sh`: `4ae3e60800a962496e921ddbb46b9e4a40eecd78a7d71c31da8e1dbabc941b21` -> `a8cf7b0878a44d4bc158e10bdd99d76d7f00b7e5cd56134fb49ebe5fa6286b46` (Class A, `committed`)
+- `tooling/userland/stage.py`: `2826f6479b4cd45162612693260d3f67c0bd38bcdfe54802908e7a1bae340df9` -> `16cd63ba0bb77dde80d920bfff3008d21df9c56047ed45ea0f1eeb2422f5d0dd` (Class A, `committed`)
+- `tooling/userland/test-stage.py`: `ddfe24aecda44e416c3e579bd33667b147d49f9f7a74e45716a1cd219723e0cc` -> `bb4c4c5ccb69dfb3dee251bd36bd5b4c88ddd402c63ead710af196a07959bc77` (Class A, `committed`)
+
+### 2026-12-24 KB Backfill v0.7.2-rc1/v0.7.2/v0.7.2.1 + check-kb-sync Gate
+- `docs/kb/current-state.md`: `6e1947a1dc5c10cdd69e863d08d43183512c06587e64812e5c0aea249ea92f02` -> `cd56c31ad1e3c21bb6671ce231b38eee90de4d2f129ed8badb79876b2e7e64e2` (Class A, `committed`)
+- `docs/kb/issues.json`: `628b9b1fe68785bafdce4dafdc120fa89ef86d81155475abc7ab496d31bb7976` -> `baac4357386b8ad8a5bf78f7754e82cdb061ebe08045f0b1b98ae30929a32928` (Class A, `committed`)
+
+### 2026-12-24 CI Relink Dir Fix + Trilingual Support-Matrix Gate (same commit as the KB backfill)
+- `README.md`: `070dccdd3acaff6df242726bed72bc52307472f2bb29d5eca04960c1858be835` -> `4f230b0d8bd6c2c745025beac2243be91e05e1cc3092046961ffe9ea790f4a37` (Class A, `committed`)
+- `tooling/k273/prepare-k27-tree.sh`: `a8cf7b0878a44d4bc158e10bdd99d76d7f00b7e5cd56134fb49ebe5fa6286b46` -> `1351866a9cdbb278999a4619839d81d05c5ce1cd8c6e7bb8a583ba22fd64e04c` (Class A, `committed`)
+- `tools/tests/test_linux_zero_mac_install.py`: `a333cd20578544dab540c6695293b8f74bc7a8d869f0e45285226f7ec0f01ebc` -> `fe4be449c956e2b3910185ccbb6f48b5dcaa52cd22baea4237492e1242ec7230` (Class A, `committed`)
+- `.github/workflows/build-artifacts.yml`: `ce23dc40d4079fc8e0a354d42e16a9404f43bec91d0c749d6c232fa9cc9974c8` -> `e9ddc06a1771b88988393a777fe58cf31e12384d79091ea8c50f5fec16194aeb` (Class A, `committed`)
+
+### 2026-12-24 Switch Build Artifacts Metal V2 Runner Default to macos-26
+- `.github/workflows/build-artifacts.yml`: `e9ddc06a1771b88988393a777fe58cf31e12384d79091ea8c50f5fec16194aeb` -> `559ad118ebf054171e430176b645a3d30c0a00f79e267f7798143fe1a5cdcf88` (Class A, `committed`)
+
+### 2026-12-24 Unified Parity Release Sync (AUDIO-003 + Stencil8 + FairPlay UID1 + lifs IOBSD + Gate 4 A2 + Single-Volume Parity)
+- `configs/profiles/piano-120hz-v2.toml`: `9a6d884a6b35f88324ac670f5e49629c35e1c20e413fce10de77c696b4d88864` -> `13e462f0085229488b4be2fc61d8b237dfca69d7d8e452e8f4299c126504ad18` (Class A, `committed`)
+- `tooling/k27/build-native-image.sh`: `9fb87d887789dea1421ae04958dc179b2c462d33c9f07130e1af0c471e0fcc1d` -> `3df4a8e9ba22e615ca079ea622dbcbccdb6d6064aba7ae20bf0820deff7e008f` (Class A, `committed`)
+- `tooling/k27/kext/PianoUsbHostStackA2.json`: `8fa84fd621e84866478e418ac8185fb521b292db1d7a2152bd33304857fc9ec7` -> `3463b823260a5219fb7568f138de0efa7fa00fe5da040d1269bc8da29904abfa` (Class A, `committed`)
+- `tooling/k273/build-k273-image.sh`: `5c349bad67a736adabff8c588a9963afbcd54b5b84ccc4cdf9e8b5f7d6883e34` -> `6fe37821996363b97e4e226d33ab58151f0b6d42eccf3fef5f5e0c1848d6d0af` (Class A, `committed`)
+- `tooling/linux/build-all-linux.sh`: `b2cd78735896e3133298ecffd61373ac86d349a25c68dbb7498bdf9fe502d082` -> `1815e47bdc250e0dc86146a75df30de27b65c15ce15c14616528b9ff4f5cef98` (Class A, `committed`)
+- `tools/check-kc-gates.py`: `b346e13cc7a3440b796f742706bb278239652bca0007a5d760a6bcf93f67a485` -> `1a5df35d13d293f0a97f08916f6641424609550b054fde0de5eb1bf57a79201a` (Class A, `committed`)
+- `tools/tests/test_kc_gates.py`: `69027ba11850284ffde98e14203628c8aadf93dac440820a1e1787e4a39e32c1` -> `d8ee86410cdb5b4b5862c4f3c2760b9a44c5d6a1601ec065864e24f58abc4f21` (Class A, `committed`)
+
+### 2026-12-24 Still Wallpaper Login-Window Default, GPU Bundle Parent Stamp, Linux Firmware Fallback & Rebuild-Chain Sync
+- `drivers/PianoA830/board/tests/test_gpu_qualification_top.cpp`: `d0c8bf0485c46fe3ea0384d25062721b6b8951d3e0e5c083fcc4359bd872eb96` -> `e3731c4444a83ceba271adc0adfe14e930351fa7724bde532ac64665a9deaafc` (Class A, `committed`)
+- `tooling/bootimg/build-ram-images.py`: `cdf531d0f04edc43110b761280c2eed5ceda474c7c17be7af1577ac68aeab657` -> `43d3023b47acabcb17387dadb297e81c42b134967a84fce911f1cd92709c8f23` (Class A, `committed`)
+- `tooling/k27/build-native-image.sh`: `3df4a8e9ba22e615ca079ea622dbcbccdb6d6064aba7ae20bf0820deff7e008f` -> `3bcc7430d85838c0b219ccadebf6a70d2002e030fad27b50292d1499aa2417bf` (Class A, `committed`)
+- `configs/userland.toml`: `3096233b514f00d6289607258de72fa7398397821dea8b3856924065429f589d` -> `ec32f08cca9d28d23829fe765e2c63194e5a0c8e1e25772f8d3e21e7c170e192` (Class A, `committed`)
+- `tooling/k27/still-wallpaper.sh`: `6f5cd36dc28d9a14aa1c8ba52aeec5bbe9b9b7455f2362b022dc592c0bdd7891` -> `f5247d00eaa7cb09d8eab0a724599691f2ebba061230dc6b21ff1fb1a671c35f` (Class A, `committed`)
+- `tooling/linux/build-all-linux.sh`: `1815e47bdc250e0dc86146a75df30de27b65c15ce15c14616528b9ff4f5cef98` -> `43964efa3cc2858fe480723b07e9743317f03df93aee2dcf3875268886b2673b` (Class A, `committed`)
+- `tooling/userland/test-stage.py`: `bb4c4c5ccb69dfb3dee251bd36bd5b4c88ddd402c63ead710af196a07959bc77` -> `e28b8bea392085a2be909082b05c68765fc768ec2295177b19653598e6a30943` (Class A, `committed`)
+- `items[script.build-ram-images.py.current]` (`tooling/bootimg/build-ram-images.py`): `d9f8d429d65c15f90de2c556191b56ee57301ede6f2a1afa858d4c96c08429d1` -> `43d3023b47acabcb17387dadb297e81c42b134967a84fce911f1cd92709c8f23` (Class A, `committed`)
+- `items[script.build-native-image.sh]` (`tooling/k27/build-native-image.sh`): `3df4a8e9ba22e615ca079ea622dbcbccdb6d6064aba7ae20bf0820deff7e008f` -> `3bcc7430d85838c0b219ccadebf6a70d2002e030fad27b50292d1499aa2417bf` (Class A, `committed`)
+- `tools/tests/test_linux_clean_clone_build.py`: `d61a596f3ccc7f4dfc37c9e15dffbdb0a603fa90a24bdb7d83109bae4e619285` -> `e6ed2020db5b113bff81c1deb136a3a01a4b848fe7b4d215168fa8b2a98552a3` (Class A, `committed`)
+
+### 2026-12-24 Kext Host-Test CC/CXX Clang Default + AndroidBrightness Ternary Cast
+- `tooling/linux/build-all-linux.sh`: `43964efa3cc2858fe480723b07e9743317f03df93aee2dcf3875268886b2673b` -> `76d89ef865434237db9ff9779a0cda99e55f3b34f903f1357ffe7a59ba2ccf25` (Class A, `committed`)
+
+### 2026-12-24 Scope Kext Host-Test CC/CXX to step_kexts Env
+- `tooling/linux/build-all-linux.sh`: `76d89ef865434237db9ff9779a0cda99e55f3b34f903f1357ffe7a59ba2ccf25` -> `005e4412fad2ea54540eaa9f9224c9c9408681ab2d398e9ab01286eb89506f61` (Class A, `committed`)
+
+### 2026-12-24 Volatile Boot Reserve 512 MiB Cap & step_image Zero-Arg Automation
+- `configs/profiles/piano-120hz-v2.toml`: `13e462f0085229488b4be2fc61d8b237dfca69d7d8e452e8f4299c126504ad18` -> `d8accd421c97b2f328e10d12c2b2ced775ce3e3c559addcd50ae763b770ea3ae` (4807 bytes, Class A, `committed`)
+- `tooling/k27/build-native-piano-audio.sh`: `87324825a0395520554abcbbb0f990f640b253482cbd6fb45f3c0480d4f055d7` -> `dcc983c1e815fd8bc449b6d4e586f8c05fb1d120648657e8ea4de4158c320e7f` (11790 bytes, Class A, `committed`)
+- `tooling/linux/build-all-linux.sh`: `005e4412fad2ea54540eaa9f9224c9c9408681ab2d398e9ab01286eb89506f61` -> `94cff54904da5e1793058c729053cedfbb7072e791d0b74871d20620f42ddf8f` (18349 bytes, Class A, `committed`)
+- `tools/tests/test_linux_clean_clone_build.py`: `e6ed2020db5b113bff81c1deb136a3a01a4b848fe7b4d215168fa8b2a98552a3` -> `62c1f8dd5a8a1ab548c73b681c184894b5e9edb6bcf6f7ad8b7d0f256737623f` (26813 bytes, Class A, `committed`)
+- `tools/tests/test_oss_ecosystem_defaults.py`: `d39fc9a5ea759ea0d9fa25d3586ffc4ec687685aaa9851e07bb596c4d361afd3` -> `7949744817d219b77d9e58c440b66e1887c5e9a50beb9b940eff48c91637845c` (19206 bytes, Class A, `committed`)
+
+### 2026-12-24 PianoDpu Adopted 22 GiB Pages, DisplayVendorID-610 HiDPI Overrides & Probe Fixes
+- `tooling/userland/stage.py`: `16cd63ba0bb77dde80d920bfff3008d21df9c56047ed45ea0f1eeb2422f5d0dd` -> `97915d4dc9d4c7dbca9b84d6ac603953a2f89485794403516ccce89435fd18ef` (101827 bytes, Class A, `committed`)
+- `tooling/userland/test-stage.py`: `e28b8bea392085a2be909082b05c68765fc768ec2295177b19653598e6a30943` -> `81e503ba688416c1f8d2a867d7cbb310a6f25e6f2494b50f8df0cbcd4b4432fd` (89241 bytes, Class A, `committed`)
+
+### 2026-12-24 FD 0003 Skip ESP Loader, USB Adopted DRAM + UCSI Grace, Touch Latch & EMA
+- `tooling/firmware/build-fd.sh`: `5a78111066ad65c760ecc31bdb4022cbce27608f25f0fe0cbb744fef99439f95` -> `98d6a7a79fa60a098b990f88d33a5967b36a475dd82165cdd019c00a80b12ddd` (2981 bytes, Class A, `committed`)
+- `tools/tests/test_oss_ecosystem_defaults.py`: `7949744817d219b77d9e58c440b66e1887c5e9a50beb9b940eff48c91637845c` -> `b5f331a4fd36dee04fc560842e9176e9115eb27bf5d96f8f1f17284c8b4abd49` (19853 bytes, Class A, `committed`)
+- `firmware/patches/0003-pianoPkg-bds-unixnu-skip-esp-loader.patch`: `None` -> `5ad5f93b0fcb1b6685440df5997493c2cbd6b4ac34197a4feafa70cf53496800` (2795 bytes, Class A, `committed`)
+
+### 2026-12-24 Probe Strictness (#09/#12), Display Override Parent chmod & Stage Ledger Sync
+- `tooling/userland/stage.py`: `97915d4dc9d4c7dbca9b84d6ac603953a2f89485794403516ccce89435fd18ef` -> `02630d8e9cf29feb98ca7dddaa930cb34e70f40400c1180cab47cf5250ffe3ac` (102014 bytes, Class A, `committed`)
+- `items[seed.stage-userland]` (`tooling/userland/stage.py`): `16cd63ba0bb77dde80d920bfff3008d21df9c56047ed45ea0f1eeb2422f5d0dd` -> `02630d8e9cf29feb98ca7dddaa930cb34e70f40400c1180cab47cf5250ffe3ac` (102014 bytes, Class A, `committed`)
+
+### 2026-12-25 ArmDTPlatform excludeList ('options') Patch & Gate 4 Check
+- `tooling/linux/bootstrap-k27-linux.sh`: `a489e2cedf96d91714da4b3b7b13d33edd502b742abfc77b0aa263d19369ba12` -> `4f7fd8ce1a692a206e87fe22703e816ad1dc342f50a30b7f6d7420665a905ee1` (26807 bytes, Class A, `committed`)
+- `tools/check-kc-gates.py`: `1a5df35d13d293f0a97f08916f6641424609550b054fde0de5eb1bf57a79201a` -> `f556c1f9c87e2e6f2b10d2f6f1da344afd8edd3f554bea522202efa2c9ce83f7` (46141 bytes, Class A, `committed`)
+- `items[gate.check-kc-gates.py]` (`tools/check-kc-gates.py`): `1a5df35d13d293f0a97f08916f6641424609550b054fde0de5eb1bf57a79201a` -> `f556c1f9c87e2e6f2b10d2f6f1da344afd8edd3f554bea522202efa2c9ce83f7` (46141 bytes, Class A, `committed`)
+- `tools/tests/test_kc_gates.py`: `d8ee86410cdb5b4b5862c4f3c2760b9a44c5d6a1601ec065864e24f58abc4f21` -> `1c4ce38ed4854b30def038032de34aa9688664d61fd2f5b421007938078436dc` (24936 bytes, Class A, `committed`)
+- `items[gate.test_kc_gates.py]` (`tools/tests/test_kc_gates.py`): `d8ee86410cdb5b4b5862c4f3c2760b9a44c5d6a1601ec065864e24f58abc4f21` -> `1c4ce38ed4854b30def038032de34aa9688664d61fd2f5b421007938078436dc` (24936 bytes, Class A, `committed`)
+- `k27/patches/platform/0001-armdt-exclude-options.patch`: `None` -> `e4e011d9b7eeb9916e25bbd7d1e53ef1ef236575fb769bd49fbfaf3b583395d2` (349 bytes, Class A, `committed`)
+
+### 2026-12-25 Touch IRQ Priority & Missed-Frame EMA, Video 10-bit Fallback, Scaled Dirty Rects & Seed Guard
+- `drivers/NativeGopDisplay/tests/gop_host.cpp`: `cf9a5187b22638b1ac04c54c414a4a0a30c24cb2b66bb2f1fb73689c493d3ed4` -> `fe1af4c50f896b6a05055df6b23e63b2a4725098c3d37fa3668f4137e2c94416` (136122 bytes, Class A, `committed`)
+- `tooling/linux/build-all-linux.sh`: `94cff54904da5e1793058c729053cedfbb7072e791d0b74871d20620f42ddf8f` -> `805c7e6f537bf08e1f52553232ce9685b83c8d4b33f7a99307e8e4ee063927dc` (19890 bytes, Class A, `committed`)
+- `tools/tests/test_linux_clean_clone_build.py`: `62c1f8dd5a8a1ab548c73b681c184894b5e9edb6bcf6f7ad8b7d0f256737623f` -> `752e2fe9c5a1d9a69b5ee39ba36ebe07971600ce9ebff6585c5f52911666f2d8` (30563 bytes, Class A, `committed`)
+
+### 2026-12-25 Touch Connected-Domain Centroid, Live Wi-Fi en0 / No-nohup Update & Base-Seed Dump Guard
+- `items[seed.stage-userland]` (`tooling/userland/stage.py`): `02630d8e9cf29feb98ca7dddaa930cb34e70f40400c1180cab47cf5250ffe3ac` -> `82bfb035e4940507ad2bccd75855ac1c6066d97c000bf70717290dd3e5fe3330` (102008 bytes, Class A, `committed`)
+- `tooling/userland/stage.py`: `02630d8e9cf29feb98ca7dddaa930cb34e70f40400c1180cab47cf5250ffe3ac` -> `82bfb035e4940507ad2bccd75855ac1c6066d97c000bf70717290dd3e5fe3330` (102008 bytes, Class A, `committed`)
+- `tooling/userland/test-stage.py`: `81e503ba688416c1f8d2a867d7cbb310a6f25e6f2494b50f8df0cbcd4b4432fd` -> `e2bab08ec869a888a6deaf295d08742f86b9f94d7bd85364e04421923422a52f` (89556 bytes, Class A, `committed`)
+- `tooling/linux/build-all-linux.sh`: `805c7e6f537bf08e1f52553232ce9685b83c8d4b33f7a99307e8e4ee063927dc` -> `334a37c2cbf061ec7c0b83abef274854ccbd25d37d668afbf5d03036152dba96` (20409 bytes, Class A, `committed`)
+- `items[script.build-native-image.sh]` (`tooling/k27/build-native-image.sh`): `3bcc7430d85838c0b219ccadebf6a70d2002e030fad27b50292d1499aa2417bf` -> `8eb5533a8a0c6d5d20fc4f0d5293eabe9c289141eeb60c5b288cd6165b73c48d` (21986 bytes, Class A, `committed`)
+- `tooling/k27/build-native-image.sh`: `3bcc7430d85838c0b219ccadebf6a70d2002e030fad27b50292d1499aa2417bf` -> `8eb5533a8a0c6d5d20fc4f0d5293eabe9c289141eeb60c5b288cd6165b73c48d` (21986 bytes, Class A, `committed`)
+- `tools/tests/test_linux_clean_clone_build.py`: `752e2fe9c5a1d9a69b5ee39ba36ebe07971600ce9ebff6585c5f52911666f2d8` -> `20dffe06cec4ff02331616ca5608977eab6a1e745ae97b1f65277c49bb83e483` (31378 bytes, Class A, `committed`)
+
+### 2026-12-24 Upstream `v0.7.2.1` & `v0.7.3` (`7fb2f17`) Merge & Repro Inventory Sync
+- Merged `upstream/main` (`7fb2f17`, tags `v0.7.2.1` and `v0.7.3`), adopting upstream `SoftwareAES` FairPlay UID1 selectors (`0x899`/`0x89c`/`0x89d`/`0x8a4` + `fairplay_uid_host`), `PianoAudio` `IOAudio2` `imic`/`ispk` DataSource suitability (`AUDIO-003`), `NativeAdrenoMetalV2` Stencil8 Z/S + `500..505` YCbCr HW path (`GPU-006`), `PianoTouch` IRQ-first connected-domain centroid & 1/16 linear-ramp EMA (`TOUCH-002`) alongside local 3s palm-lock recovery, `NativeGopDisplay` 4x HiDPI dirty-rect scaling + 22 GiB DPU (`DISPLAY-005`), `ArmDTPlatform` `/options` exclusion + BDS skip-ESP (`BOOT-003`), and pure-Linux CI/clean-clone parity.
+- Synced `docs/reproducible-build/inventory.json` (`items` and `oss_audit_source_changes`) to match all merged tracked sources.

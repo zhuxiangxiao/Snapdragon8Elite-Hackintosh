@@ -74,9 +74,9 @@ static void testMinimalRecovery()
     CHECK(s.int0Status==A8XX_RBBM_INT_0_HANG_DETECT && s.cpRptr==0x140 && s.cpWptr==0x1c0 && s.ib1Base==0x20004000 &&
           s.ib1Rem==0x30 && s.fence==117 && s.lastSubmitted==120 && s.smmuFsr[0]==2);
     CHECK(adreno830_status.reg==A830_GPU_REG_PHYS(A8XX_RBBM_STATUS) && adreno830_status.expect==(uint64_t(120)<<32|117));
-    /* Status: LOST, RECOVER S5/S6/S7, RUN; counters. */
-    CHECK(gStatus.lost.size()==1 && gStatus.lost[0][0]==A830SRunning && gStatus.lost[0][1]==A830FaultHang &&
-          gStatus.lost[0][2]==A830ReasonHang);
+    /* Status: a successful recovery records RECOVER (A830SRunning, then S5/S6/S7 below) then RUN, never LOST; counters. */
+    bool sRunning=false;for(const auto &r:gStatus.recovering)sRunning|=r[0]==A830SRunning;
+    CHECK(gStatus.lost.empty() && sRunning);
     bool s5=false,s6=false,s7=false;
     for(const auto &r:gStatus.recovering) {s5|=r[0]==A830SGmu;s6|=r[0]==A830SCp;s7|=r[0]==A830SZap;}
     CHECK(s5 && s6 && s7 && gStatus.running==1 && adreno830_status.state==A830Done);
@@ -102,7 +102,7 @@ static void testGxOff()
     CHECK(!gxTouched && !gRecovery.snapshot().gxOn && gRecovery.snapshot().rbbmStatus==0);
     CHECK(gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_GBIF_HALT),A8XX_RBBM_GBIF_HALT_GX,before)<0);
     CHECK(gHw.writeAt(A830PowerWinGpu,G(A8XX_RBBM_INT_0_MASK),0,before)<0);
-    CHECK(gStatus.lost[0][2]==A830ReasonGmuFault && adreno830_status.hangs==0);
+    CHECK(gStatus.lost.empty() && gRecovery.snapshot().cause==A830FaultGmuWatchdog && adreno830_status.hangs==0);
 }
 
 static void testRateLimit()
@@ -155,7 +155,7 @@ static void testCauseMatrix()
     for(const Case &c:cases) {
         boot();
         CHECK(gRecovery.recover(c.cause,7)==kIOReturnSuccess && !gRecovery.lost());
-        CHECK(gStatus.lost.size()==1 && gStatus.lost[0][1]==c.cause && gStatus.lost[0][2]==c.reason);
+        CHECK(gStatus.lost.empty() && gRecovery.snapshot().cause==c.cause);
         CHECK(adreno830_status.hangs==(c.hang?1u:0u) && adreno830_status.recoveries==1 && gStatus.running==1);
         CHECK(gOps.gates.front()==A830GateRecovering && gOps.gates.back()==A830GateOpen);
         CHECK(gOps.gateCauses==std::vector<uint8_t>(gOps.gates.size(),c.cause));
@@ -179,12 +179,11 @@ static void testFailedRecovery()
         CHECK(gStatus.lost.back()[0]==c.stage && gStatus.lost.back()[1]==0x41 && gStatus.lost.back()[3]==uint32_t(kIOReturnTimeout));
         CHECK(gOps.count("fenceSignal")==0 && gOps.count("gate:0")==0 && gRecovery.stats().failures==1);
     }
-    /* A failing forceOff is recorded but the restart goes on (KGSL ignores it too); GBIF timeouts as well. */
+    /* A failing forceOff without CX collapse fails closed (GPU lost) after recording the GBIF timeouts. */
     boot();
     gOps.fail["gmuForceOff"]=kIOReturnTimeout;
     gHw.gbifAck=false;gHw.rbbmGbifAck=false;
-    CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnSuccess && gRecovery.stats().gbifTimeouts==3);
-    CHECK(!gOps.lastArgs.rsccWake);
+    CHECK(gRecovery.recover(A830FaultHang,0)==kIOReturnTimeout && gRecovery.lost() && gRecovery.stats().gbifTimeouts==3);
 }
 
 static void testReports()
@@ -198,7 +197,7 @@ static void testReports()
     gRecovery.report(A830FaultHang,0x800000);
     CHECK(gRecovery.stats().coalesced==1 && gEnv.wakes==1);
     CHECK(gRecovery.runPending()==kIOReturnSuccess && !gRecovery.pending());
-    CHECK(gRecovery.snapshot().cause==A830FaultCpHwError && gRecovery.snapshot().detail==0x200 && gStatus.lost[0][2]==A830ReasonCpFault);
+    CHECK(gRecovery.snapshot().cause==A830FaultCpHwError && gRecovery.snapshot().detail==0x200 && gStatus.lost.empty());
     CHECK(gRecovery.runPending()==kIOReturnSuccess && gRecovery.stats().recoveries==1);
     /* A report from inside a running recovery is coalesced into it. */
     gOps.during=[&](const std::string &name) {if(name=="cpStart")gRecovery.report(A830FaultWptrFence,0);};
@@ -221,20 +220,22 @@ static void testWatchdog()
     /* Nothing in flight: never fires. */
     gOps.retired=gOps.lastSubmitted;
     for(unsigned i=0;i<20;++i) {CHECK(!gRecovery.watchdogTick(gEnv.now));gEnv.now+=500000000ull;}
-    /* In flight with progress every check: never fires. */
+    /* In flight with progress every check: up to kHangProgressRetries (3) extensions per fence do not fire. */
     gOps.retired=110;
-    for(unsigned i=0;i<20;++i) {
+    for(unsigned i=0;i<4;++i) {
         gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=0x100+i*4;
         CHECK(!gRecovery.watchdogTick(gEnv.now));
         gEnv.now+=500000000ull;
     }
-    /* Progress only in IB1_REM: still progress. */
-    for(unsigned i=0;i<10;++i) {
+    /* Progress only in IB1_REM on a fresh fence: still progress within the retry budget. */
+    gOps.retired=111;
+    for(unsigned i=0;i<4;++i) {
         gPipeRegs[A8XX_CP_IB1_REM_SIZE]=0x400-i;
         CHECK(!gRecovery.watchdogTick(gEnv.now));
         gEnv.now+=500000000ull;
     }
-    /* Stuck: 2 s without any change -> one report, pending. */
+    /* Stuck on a fresh fence: 500 ms without progress -> one report, pending. */
+    gOps.retired=112;
     unsigned fired=0;
     for(unsigned i=0;i<6;++i) {fired+=gRecovery.watchdogTick(gEnv.now);gEnv.now+=500000000ull;}
     CHECK(fired==1 && gRecovery.pending());
@@ -272,7 +273,7 @@ static void testSlumberInteraction()
     CHECK(gOps.count("gmuForceOff")==1 && gOps.lastArgs.level==1 && gRecovery.snapshot().cause==A830FaultWake);
     CHECK(gOps.count("smmuRestore")==0 && gOps.count("cxTimerSeed")==0 && gOps.count("cxPowerOn")==0);   /* done by the wake */
     CHECK(gOps.lastArgs.cxLost);   /* but the GMU start after the collapse still reloads the whole firmware */
-    CHECK(gStatus.lost.back()[2]==A830ReasonUnexpectedState);
+    CHECK(gStatus.lost.empty());
     CHECK(gPower.acquire()==kIOReturnSuccess);
     gPower.release();
     /* CX power-up itself failed during the wake: the recovery powers up, restores SMMU and timer (CX was lost). */

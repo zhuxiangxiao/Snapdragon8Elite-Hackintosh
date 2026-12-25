@@ -374,7 +374,7 @@ mode = "0644"
 
 [[unit]]
 name = "piano-still-wallpaper"
-about = "Apple's stock default still picture (the system volume's DefaultDesktop.heic, converted once a boot; one-colour fallback): writes absent wallpaper choices and replaces only our earlier UniXNU Still/generated choices, never the user's; no software video decode"
+about = "Apple's stock default still picture (the system volume's DefaultDesktop.heic, converted once a boot; one-colour fallback): on by default as the login-window guard, initialising only the login picture /private/var/db/Wallpapers/<GUID>/ for root, _securityagent and every local uid >= 501 so a brand-new blank Data seed never shows the grey SecurityAgent window; the desktop's ~/Library/Application Support/com.apple.wallpaper/Store/Index.plist stays untouched (macOS 27.3's native liquid/dynamic wallpapers keep rendering through Native Metal V2 120 Hz + VideoToolbox) unless PIANO_STILL_DESKTOP_WALLPAPER=1 asks for the static desktop; absent choices are written and our earlier UniXNU Still/generated choices replaced, never the user's; no software video decode"
 default_on = true
 
 [[unit.file]]

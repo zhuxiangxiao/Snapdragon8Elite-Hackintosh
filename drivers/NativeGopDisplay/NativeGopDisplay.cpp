@@ -4852,7 +4852,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
             sampleRow(row, nullptr, 4, y, width, height, stats, thumb);
         }
     }
-    if (plan.damage && !refresh && !aborted && haveBase)   // a frame from its region: what it left out must still be on the panel
+    if (plan.damage && !refresh && !aborted && haveBase && !scaled)   // a frame from its region: what it left out must still be on the panel
         auditDamage(plan, baseRows, baseMap.cached, onPanel);
     if (aborted)   // no statistics, no thumbnail (it is taken again)
         return true;

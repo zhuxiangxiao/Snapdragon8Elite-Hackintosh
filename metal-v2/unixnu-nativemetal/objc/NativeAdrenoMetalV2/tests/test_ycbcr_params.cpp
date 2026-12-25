@@ -230,6 +230,25 @@ int main(void) {
                                       NMV2_YCBCR_RANGE_LIMITED, &p),
           "rgba8 fill rejected");
 
+    // 9. Regression: BT.709 limited 10-bit (P010, format 505) double-conversion / uncentered
+    //    UV produces a bright green cast (G dominates while R and B go negative).
+    //    Hardware bi-planar bindBiPlanarYCbCr handles 500..505 directly unless NM_V2_YCBCR_CONVERT=1.
+    {
+        NMV2YCbCr2PParams p709{};
+        check(nm_v2_ycbcr_2p_fill_params(505, NMV2_YCBCR_MATRIX_709,
+                                         NMV2_YCBCR_RANGE_LIMITED, &p709),
+              "fill 10-bit BT.709 limited regression");
+        double once[3];
+        simGray10(p709, 512, once);
+        checkNear(once[0], once[1], 1e-4, "single BT.709 10-bit gray R==G");
+        checkNear(once[1], once[2], 1e-4, "single BT.709 10-bit gray G==B");
+        const double badR = simComponent(p709, p709.row0, once[0], 0.0, 0.0);
+        const double badG = simComponent(p709, p709.row1, once[1], 0.0, 0.0);
+        const double badB = simComponent(p709, p709.row2, once[2], 0.0, 0.0);
+        check(badG > 0.85 && badR < 0.0 && badB < 0.0 && (badG - badR) > 1.2 && (badG - badB) > 1.4,
+              "BT.709 limited 10-bit uncentered UV signature produces green cast");
+    }
+
     if (gFailures != 0) {
         std::printf("test_ycbcr_params: %d failure(s)\n", gFailures);
         return 1;

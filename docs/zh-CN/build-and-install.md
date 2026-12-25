@@ -762,7 +762,7 @@ ls -ldO /Library/GPUBundles/NativeAdrenoMetalV2.bundle
 | **日常冷启动进入 Ubuntu 26.04** | 直接按电源键开机（A 槽默认即 Ubuntu） |
 | **启动 macOS 27.3** | 平板进 Fastboot（Ubuntu 下执行 `sudo reboot bootloader`）→ 宿主电脑执行 `fastboot boot boot-piano-macos-ram-A-bundled.img` |
 | **Ubuntu 切回原厂 Android** | 在 Ubuntu 终端执行 `sudo piano-boot-switch to-android --reboot` |
-| **日后升级 macOS 内核 / 驱动** | 回到平板 Ubuntu 拉取新代码，直接重跑第 5–6 章（**保持 `~/.config/piano/env` 中已锁定的 `PIANO_DATA_PERSIST=2` 与基础种子不变**），新镜像 `fastboot boot` 即可无损保留全部 macOS 个人数据 |
+| **日后升级 macOS 内核 / 驱动（重要！）** | ① 回到平板 Ubuntu 拉取新代码，重跑第 5–6 章（**保持 `~/.config/piano/env` 中已锁定的 `PIANO_DATA_PERSIST=2` 与基础种子不变**），同时产出新的 `out/userland/userland-update.tar` 与新 RAM 镜像；② **升级前必做**：先启动当前还能进桌面的旧版 macOS，将新版 `userland-update.tar` 拷入并执行 `tar -xf userland-update.tar && sudo sh apply-update.sh`（同步新版 `NativeAdrenoMetalV2` 以匹配新 KC TrustCache，并自动自愈 `Wi-Fi → en0`）；③ 重启进 Fastboot 执行 `fastboot boot <新镜像>`，无损保留全部个人数据直接进桌面。若忘记第 ② 步导致卡在 Apple 进度条，可通过 USB 串口 root shell 补跑 `sudo sh apply-update.sh` 后重引导恢复 |
 | **彻底卸载恢复原厂单系统** | 启动 `boot-ram-maintenance.img`，按第 1 章备份恢复原厂 `boot`/`vendor_boot`/`init_boot`/`dtbo`/`vbmeta` 与原始 6 个 LUN GPT 即可 100% 还原 |
 
 ---

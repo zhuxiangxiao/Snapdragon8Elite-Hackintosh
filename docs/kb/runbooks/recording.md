@@ -54,6 +54,7 @@ message, or speculation without a measurement behind it.
    assert not missing, missing
    print('all paths resolve')
    EOF
+   python3 tools/check-kb-sync.py
    python3 scripts/ci/privacy-scan.py --diff <base>
    ```
 

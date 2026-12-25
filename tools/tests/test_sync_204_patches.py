@@ -214,6 +214,45 @@ class TestSync204Patches(unittest.TestCase):
         for c in ctx:
             self.assertIn(c, lines28, "0078 open-hunk context not in 0028 b-side: %r" % c)
 
+    def test_0024_bit62_sealed_apfs_round_trip(self):
+        # Sealed APFS OS-volume inodes are 0x0fffffff_xxxxxxxx: the high word's
+        # bit 24 (full-value bit 56) is already 1 there, and bits 60..63 are
+        # guaranteed 0, so the union tag bit must be 62 -- a bit-56 tag would
+        # collide with every sealed inode and silently fail to isolate lower
+        # entries.
+        text = (K273 / "0024-vfs-union-lower-inode-tag-isolation.patch").read_text()
+        self.assertIn("#define VIRT_UNION_LOWER_INO_BIT (1ULL << 62)", text)
+        self.assertNotIn("#define VIRT_UNION_LOWER_INO_BIT (1ULL << 56)", text)
+        bit = 1 << 62
+
+        def tag(ino):
+            return (ino | bit) if ino > 2 and not (ino & bit) else ino
+
+        def untag(inop):
+            return inop & ~bit
+
+        sealed = 0x0fffffff00003ed1
+        self.assertEqual(tag(sealed), 0x4fffffff00003ed1)
+        self.assertEqual(untag(tag(sealed)), sealed)
+
+    def test_prepare_three_phase_patch_order(self):
+        # prepare-k27-tree.sh applies k27 patches up to 0076 first (0074's
+        # kern_exec.c must exist before 0028's context), then all of k273, then
+        # the remaining k27 patches (0077..0082) on top of 0028.
+        text = PREPARE.read_text()
+        self.assertIn("apply_k27_patch()", text,
+                      "idempotent apply_k27_patch helper missing")
+        i_phase1 = text.find("-le 0076")
+        i_k273 = text.find("patches/k273/*.patch")
+        i_phase3 = text.find("-gt 0076")
+        self.assertNotEqual(i_phase1, -1, "phase-1 k27 <= 0076 filter missing")
+        self.assertNotEqual(i_k273, -1, "k273 loop missing")
+        self.assertNotEqual(i_phase3, -1, "phase-3 k27 > 0076 filter missing")
+        self.assertLess(i_phase1, i_k273,
+                        "k27 patches <= 0076 must be applied before k273")
+        self.assertLess(i_k273, i_phase3,
+                        "k273 must be applied before k27 patches > 0076")
+
 
 if __name__ == "__main__":
     unittest.main()

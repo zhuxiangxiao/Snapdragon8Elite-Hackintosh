@@ -126,8 +126,10 @@ def manifest_tests(tmp):
     check(planned_units == {'piano-wifi', 'piano-status'},
           'piano-wifi and piano-status (until PIANO_STATUS_APP is given) are the planned units')
     # cikl1 (2026-11-22): the legacy CIKL policy is retired (off; its binary stays for piano-coreimage-restore's --remove)
-    check(all(u['on'] for u in plan['units'] if u['name'] != 'piano-coreimage-compat') and not names['piano-coreimage-compat']['on']
-          and names['piano-coreimage-restore']['on'], 'every unit is on in the installed profile but the retired piano-coreimage-compat')
+    check(all(u['on'] for u in plan['units'] if u['name'] != 'piano-coreimage-compat')
+          and not names['piano-coreimage-compat']['on'] and names['piano-still-wallpaper']['on']
+          and names['piano-coreimage-restore']['on'],
+          'every unit is on in the installed profile but the retired piano-coreimage-compat; the still wallpaper is on (login-window grey-screen guard)')
     dests = [f['dest'] for u in plan['units'] for f in u['files']]
     check(len(dests) == len(set(dests)) and all(d.rsplit('/', 1)[0] in stage.DIRS for d in dests), 'destinations unique, in the allowed directories')
     out = io.StringIO()
@@ -1091,7 +1093,11 @@ def live_tests(tmp):
     check(sh(['shasum', '-a', '256', '-c', '-s', 'SHA256SUMS'], timeout=60, cwd=tmp / 'l/x/userland').returncode == 0,
           'the extracted archive verifies against its SHA256SUMS')
     apply = (tmp / 'l/live/apply-update.sh').read_text()
-    check(sha(first) in apply and 'install.sh --live' in apply and 'nohup' in apply, 'apply-update.sh names the archive and runs install.sh --live detached')
+    check(sha(first) in apply and 'install.sh --live' in apply and 'nohup' not in apply and '< /dev/null &' in apply,
+          'apply-update.sh names the archive and runs install.sh --live detached without nohup')
+    install_sh = (HERE / 'install.sh').read_text()
+    check('"$MODE" = --boot ] || [ "$MODE" = --live' in install_sh and 'wifi_en0_parity' in install_sh,
+          'install.sh runs wifi_en0_parity on both --boot and --live (guarded by Darwin and NOCHOWN)')
     check(all(sh([s, '-n', str(tmp / 'l/live/apply-update.sh')], timeout=30).returncode == 0 for s in SHELLS), 'apply-update.sh parses (sh -n)')
     trusted = write(tmp / 'l/all.trustcache', tc)
     code, text = stage_run('--manifest', manifest, '--live', tmp / 'l/live2', '--installed-trust', trusted)
@@ -1132,18 +1138,19 @@ def live_tests(tmp):
         shutil.copytree(tmp / 'real/live/staging', tmp / 'real/rig/stage')
         code, out = rig.run()
         want = {'system/com.unixnu.pianousb-shell', 'system/com.unixnu.piano-policy-agent', 'system/com.unixnu.piano-pmset-defaults',
-                'system/com.unixnu.piano-still-wallpaper', 'system/com.unixnu.piano-wifi-join', 'system/com.unixnu.piano-camera-grab',
+                'system/com.unixnu.piano-wifi-join', 'system/com.unixnu.piano-camera-grab',
                 'system/com.unixnu.piano-wifi-supplicant', 'system/com.unixnu.piano-airportd-kick', 'system/com.unixnu.piano-usbnet-address', 'system/com.unixnu.piano-data-concurrent',
                 f'gui/{rig.uid}/com.unixnu.piano-rotated', f'gui/{rig.uid}/com.unixnu.piano-login-front',
                 f'gui/{rig.uid}/com.unixnu.piano-passd-policy', f'gui/{rig.uid}/com.unixnu.piano-slim-session',
                 f'gui/{rig.uid}/com.unixnu.piano-camera-default', f'gui/{rig.uid}/com.unixnu.piano-coreimage-restore',
                 'system/com.unixnu.piano-brightness-sync', 'system/com.unixnu.piano-charge-config', 'system/com.unixnu.piano-keyboard-type',
-                'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-wifi-controls'}
+                'system/com.unixnu.piano-lw-quiet', 'system/com.unixnu.piano-wifi-controls',
+                'system/com.unixnu.piano-still-wallpaper'}
         check(code == 0 and rig.loaded() == want and rig.root('/usr/local/bin/piano-torch').is_file() and
               rig.root('/usr/local/bin/piano-ir').is_file() and
               rig.root('/usr/local/share/piano/wallpaper/still.png').read_bytes()[:8] == b'\x89PNG\r\n\x1a\n',
-              f'the real staging installed on a scratch root ({sorted(rig.loaded() ^ want) or "as wanted"}): fourteen daemons (the '
-              'airportd-kick of 88f4171e counted) and the six agents loaded (the slim session poster counted; the retired coreimage-compat off), piano-torch and piano-ir in /usr/local/bin, '
+              f'the real staging installed on a scratch root ({sorted(rig.loaded() ^ want) or "as wanted"}): fifteen daemons (the '
+              'airportd-kick of 88f4171e counted; the still wallpaper on as the login-window grey-screen guard) and the six agents loaded (the slim session poster counted; the retired coreimage-compat off), piano-torch and piano-ir in /usr/local/bin, '
               'the still picture in /usr/local/share/piano/wallpaper')
         code, out = rig.run('--check')
         check(code == 0, 'and --check passes on it')
@@ -1177,6 +1184,7 @@ def main():
     quick = '--quick' in sys.argv
     with tempfile.TemporaryDirectory(prefix='userland-test-') as tmp:
         tmp = Path(tmp)
+        display_override_tests(tmp / 'disp')
         manifest_tests(tmp / 'm1')
         installer_tests(tmp / 'i')
         pmset_tests(tmp / 'p')
@@ -1195,6 +1203,76 @@ def main():
             live_tests(tmp / 'v')
     print(f'\n{"PASS" if not failures else "FAIL"}: {len(failures)} failure(s)')
     return 1 if failures else 0
+
+
+def display_override_tests(tmp):
+    print('0. display overrides (DisplayVendorID-610)')
+    rows = stage.display_override_rows()
+    base = '/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610'
+    expected_scales = (
+        [struct.pack('>II', w, h) for w, h in ((2304, 1536), (2560, 1708), (2880, 1920), (3200, 2136), (3600, 2404))]
+        + [struct.pack('>III', w, h, 1) for w, h in ((2048, 1368), (2720, 1816), (3840, 2564))]
+    )
+    by_dest = {f['dest']: (f, data) for f, data in rows}
+    expected_dests = {
+        f'{base}/DisplayProductID-756e6b6e',
+        f'{base}/DisplayProductID-756e6b6e.plist',
+        f'{base}/DisplayProductID-8750',
+        f'{base}/DisplayProductID-8750.plist',
+    }
+    check(set(by_dest) == expected_dests and len(rows) == 4, 'exact 4 DisplayVendorID-610 override files generated')
+    check(all(stage.dest_kind(d) == 'file' for d in expected_dests), 'dest_kind accepts all 4 DisplayVendorID-610 paths')
+    for pid_hex, pid_int in (('756e6b6e', 0x756E6B6E), ('8750', 0x8750)):
+        f0, raw0 = by_dest[f'{base}/DisplayProductID-{pid_hex}']
+        f1, raw1 = by_dest[f'{base}/DisplayProductID-{pid_hex}.plist']
+        parsed = plistlib.loads(raw0)
+        ok = (
+            raw0 == raw1
+            and f0['mode'] == '0644' and f1['mode'] == '0644'
+            and f0['owner'] == 'root:wheel' and f1['owner'] == 'root:wheel'
+            and not f0['trust'] and f0['cdhash'] is None
+            and parsed['DisplayVendorID'] == 0x0610
+            and parsed['DisplayProductID'] == pid_int
+            and parsed['DisplayProductName'] == 'Xiaomi Pad 8 Pro Liquid Retina'
+            and parsed['IOGFlags'] == 4
+            and parsed['display-refresh-rate-policy'] == b'\x00\x00\x00\x00\x00\x00\x00\x01'
+            and len(parsed['scale-resolutions']) == 8
+            and parsed['scale-resolutions'] == expected_scales
+        )
+        check(ok, f'DisplayProductID-{pid_hex} matches plist schema, product name and 8 scale-resolutions')
+    tree = stage.staging_tree({'staging': '/private/var/piano/userland'}, rows)
+    check(
+        all(tree[f['staged']] == (data, 0o644) for f, data in rows)
+        and all(f'{base}/DisplayProductID-{p}'.encode() in tree['manifest.tsv'][0] for p in ('756e6b6e', '8750')),
+        'staging_tree carries all 4 override files at mode 0644 and lists them in manifest.tsv',
+    )
+    for shell in SHELLS:
+        tag = Path(shell).name
+        rig = Rig(tmp / tag, shell)
+        stage.sync_tree(rig.tmp / 'stage', tree)
+        code, out = rig.run('--live')
+        disp_dir = rig.root(base)
+        check(
+            code == 0
+            and oct(disp_dir.stat().st_mode & 0o777) == '0o755'
+            and all(
+                rig.root(d).is_file()
+                and rig.root(d).read_bytes() == data
+                and oct(rig.root(d).stat().st_mode & 0o777) == '0o644'
+                for d, (_, data) in by_dest.items()
+            ),
+            f'{tag}: install.sh installs 4 overrides (dir 0755, files 0644)',
+        )
+        os.chmod(disp_dir, 0o700)
+        code_chk, out_chk = rig.run('--check')
+        check(code_chk == 1 and '0700' in out_chk, f'{tag}: --check flags DisplayVendorID-610 mode 0700')
+        code_fix, _ = rig.run('--live')
+        check(code_fix == 0 and oct(disp_dir.stat().st_mode & 0o777) == '0o755', f'{tag}: --live repairs DisplayVendorID-610 mode to 0755')
+        code_noop, out_noop = rig.run('--live')
+        check(code_noop == 0 and 'changed:)' in out_noop, f'{tag}: second run is idempotent')
+        rig.files([])
+        code_rm, _ = rig.run('--live')
+        check(code_rm == 0 and not any(rig.root(d).exists() for d in expected_dests), f'{tag}: dropping overrides removes all 4 files')
 
 
 if __name__ == '__main__':

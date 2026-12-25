@@ -114,7 +114,7 @@ static void testDcvsFloor()
     CHECK(gDcvs.level()>1);
     /* The design's wake boost, for comparison: the same isolated frame goes to 525 MHz. */
     A830DcvsConfig boosted;
-    boosted.initialLevel=1;boosted.initialBus=2;
+    boosted.initialLevel=1;boosted.initialBus=2;boosted.acd=true;
     boot(boosted);
     for(int i=0;i<10;++i)step(0,false,100000000ull);
     step(150,true,1000000ull);
@@ -159,7 +159,7 @@ static void testIdleHook()
 static void testCeiling()
 {
     A830DcvsConfig config;
-    config.initialLevel=1;config.initialBus=2;
+    config.initialLevel=1;config.initialBus=2;config.acd=true;
     boot(config);
     for(int i=0;i<10;++i)step(950,true);
     CHECK(gDcvs.level()>=5 && gDcvs.externalCeiling()==0);
@@ -179,7 +179,7 @@ static void testCeiling()
     /* Fixed mode (pagani-gpu-dcvs=0, perf level 9), the ceiling set before the DCVS starts: the start's vote is under it. */
     adreno830_dcvs_set_ceiling(443000);
     A830DcvsConfig fixed;
-    fixed.governor=false;fixed.fixedLevel=9;fixed.initialLevel=1;fixed.initialBus=2;
+    fixed.governor=false;fixed.fixedLevel=9;fixed.initialLevel=1;fixed.initialBus=2;fixed.acd=true;
     boot(fixed);
     CHECK(!gOps.votes.empty() && gOps.votes[0].first==5 && gDcvs.externalCeiling()==5);
     step(0,false);

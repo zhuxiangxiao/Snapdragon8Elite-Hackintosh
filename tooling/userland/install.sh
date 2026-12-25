@@ -58,6 +58,7 @@ LOG=
 FAILED=0
 CHANGED=' '
 PLIST_CHANGED=' '
+GPU_RESTRICT_CHANGED=0
 PASSD_KEEP=0
 PASSD=/usr/local/libexec/piano-passd-policy
 PASSD_AGENT=/Library/LaunchAgents/com.unixnu.piano-passd-policy.plist
@@ -140,7 +141,14 @@ mkdirs() {
 
 # bundle_dirs DEST: the directories of DEST's plugin or app bundle, from DEST's parent up to the bundle root (none outside one)
 bundle_dirs() {
-  case "$1" in /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Applications/*.app/*) ;; *) return 0 ;; esac
+  case "$1" in
+    /Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/*)
+      dirname "$1"
+      return 0
+      ;;
+    /Library/GPUBundles/*.bundle/*|/Library/Audio/Plug-Ins/HAL/*.driver/*|/Applications/*.app/*) ;;
+    *) return 0 ;;
+  esac
   bd=$(dirname "$1")
   while [ "$bd" != / ]; do
     echo "$bd"
@@ -191,6 +199,11 @@ gpu_bundle_restrict() {
     if [ "$MODE" = --check ]; then
       gflags=$(stat -f '%Sf' "$R$g" 2> /dev/null || true)
       case "$gflags" in *restricted*) ;; *) say "$g: missing restricted flag (SF_RESTRICTED required by XNU 0078)"; grc=1; continue ;; esac
+      gparent=$(dirname "$g")
+      if [ "$gparent" != "$g" ] && [ -d "$R$gparent" ]; then
+        pflags=$(stat -f '%Sf' "$R$gparent" 2> /dev/null || true)
+        case "$pflags" in *restricted*) ;; *) say "$gparent: missing restricted flag (SF_RESTRICTED required by XNU 0078)"; grc=1 ;; esac
+      fi
       while IFS= read -r d; do
         [ -n "$d" ] && [ -f "$R$d" ] || continue
         dflags=$(stat -f '%Sf' "$R$d" 2> /dev/null || true)
@@ -200,13 +213,248 @@ $(awk -F '\t' -v g="$g" '$9 ~ "^" g "/" { print $9 }' "$S/manifest.tsv")
 GRFILES
       continue
     fi
+    gneed=0
+    gflags=$(stat -f '%Sf' "$R$g" 2> /dev/null || true)
+    case "$gflags" in *restricted*) ;; *) gneed=1 ;; esac
+    # the parent (/Library/GPUBundles) must carry the same root:wheel + restricted stamp: a
+    # seed-staged parent missing it leaves the bundles' SF_RESTRICTED unenforced (XNU 0078)
+    gparent=$(dirname "$g")
+    pneed=0
+    if [ "$gparent" != "$g" ] && [ "$gparent" != "/" ] && [ -d "$R$gparent" ]; then
+      pflags=$(stat -f '%Sf' "$R$gparent" 2> /dev/null || true)
+      pown=$(stat -f '%Su:%Sg' "$R$gparent" 2> /dev/null || true)
+      case "$pflags" in *restricted*) ;; *) pneed=1 ;; esac
+      [ "$pown" = root:wheel ] || pneed=1
+    fi
+    if [ "$pneed" = 1 ]; then gneed=1; fi
+    if [ "$gneed" = 0 ]; then
+      while IFS= read -r d; do
+        [ -n "$d" ] && [ -f "$R$d" ] || continue
+        dflags=$(stat -f '%Sf' "$R$d" 2> /dev/null || true)
+        case "$dflags" in *restricted*) ;; *) gneed=1 ;; esac
+      done <<GRPRE
+$(awk -F '\t' -v g="$g" '$9 ~ "^" g "/" { print $9 }' "$S/manifest.tsv")
+GRPRE
+    fi
+    [ "$gneed" = 1 ] || continue
     chown -R root:wheel "$R$g" && chflags -R restricted "$R$g" ||
       { say "$g: could not be made root:wheel + restricted"; grc=1; continue; }
+    if [ "$pneed" = 1 ]; then
+      chown root:wheel "$R$gparent" && chflags restricted "$R$gparent" ||
+        { say "$gparent: could not be made root:wheel + restricted"; grc=1; }
+    fi
+    GPU_RESTRICT_CHANGED=1
     say "$g: ensured root:wheel + restricted flag"
   done <<GROOTS
 $groot
 GROOTS
   return "$grc"
+}
+
+# wifi_en0_parity: the reference unit's Wi-Fi owns en0; a stock seed's NetworkInterfaces.plist can
+# still carry the PianoNullEthernet placeholder as en0 with the IEEE80211 Wi-Fi pushed to en1+.
+# Drop the placeholder, remap the Wi-Fi entry to en0 (IOInterfaceUnit 0, IOBuiltin), point any
+# preferences.plist service that named the old BSD name at en0, and rewrite atomically in the
+# file's own plist format. Idempotent: a no-op once Wi-Fi is already en0. Best-effort; the caller
+# guards on Darwin --boot with NOCHOWN != 1 (PianoNullEthernet en0 promotion).
+# The helper runs under /usr/bin/osascript -l JavaScript (base-macOS Foundation via
+# ObjC.import), never the libxcselect python3 CLT stub; each changed plist is written to
+# a same-dir temp, chmod 0644, then atomically mv'd into place.
+wifi_en0_parity() {
+  wifi_sc="$R/Library/Preferences/SystemConfiguration"
+  wifi_ni="$wifi_sc/NetworkInterfaces.plist"
+  [ -f "$wifi_ni" ] || return 0
+  wifi_prefs="$wifi_sc/preferences.plist"
+  wifi_ni_tmp=$(mktemp "$wifi_sc/.piano-en0-ni-XXXXXX") || return 0
+  wifi_prefs_tmp=$(mktemp "$wifi_sc/.piano-en0-prefs-XXXXXX") || { rm -f "$wifi_ni_tmp"; return 0; }
+  wifi_js=$(mktemp /tmp/piano-wifi-en0-XXXXXX) || { rm -f "$wifi_ni_tmp" "$wifi_prefs_tmp"; return 0; }
+  cat > "$wifi_js" <<'PIANO_WIFI_EN0_JS' || { rm -f "$wifi_ni_tmp" "$wifi_prefs_tmp" "$wifi_js"; return 0; }
+// wifi en0 parity (JXA): the --boot sibling of sync-runtime.sh --fix-wifi-en0's proven
+// semantics. Drops every stale en0/unit-0 claimant (PianoNullEthernet), duplicate Wi-Fi
+// entries, remaps the Wi-Fi entry (any 80211/pianowifi string, top level or nested) to
+// BSD Name en0 / IOInterfaceUnit 0 / IOBuiltin true, rewrites its own en-suffixed strings
+// (IOPathMatch), follows the old BSD name through preferences.plist DeviceName, and
+// serializes each changed table back in its own plist format into the given same-dir
+// temp paths (the shell chmods 0644 + atomically replaces). Returns a log line.
+ObjC.import('Foundation');
+
+function run(argv) {
+  var niPath = argv[0], niTmp = argv[1], prefsPath = argv[2], prefsTmp = argv[3];
+  var fm = $.NSFileManager.defaultManager;
+
+  function isObj(v) { return v !== null && v !== undefined && !v.isNil(); }
+
+  // (value, format): format 200 = binary, 100 = XML; null when unreadable.
+  function readTable(path) {
+    if (!fm.fileExistsAtPath(path)) return null;
+    var data = $.NSData.dataWithContentsOfFile(path);
+    if (!isObj(data)) return null;
+    var fmt = Ref();
+    var obj = $.NSPropertyListSerialization.propertyListWithDataOptionsFormatError(data, 3, fmt, null);
+    if (!isObj(obj)) return null;
+    return { value: obj, fmt: Number(fmt[0]) === 200 ? 200 : 100 };
+  }
+
+  function isStringHit(v) {
+    if (v.isKindOfClass($.NSString)) {
+      var s = v.js.toLowerCase();
+      return s.indexOf('80211') !== -1 || s.indexOf('pianowifi') !== -1;
+    }
+    if (v.isKindOfClass($.NSDictionary)) {
+      var vals = v.allValues;
+      for (var i = 0; i < vals.count; i++) if (isStringHit(vals.objectAtIndex(i))) return true;
+      return false;
+    }
+    if (v.isKindOfClass($.NSArray)) {
+      for (var i = 0; i < v.count; i++) if (isStringHit(v.objectAtIndex(i))) return true;
+      return false;
+    }
+    return false;
+  }
+
+  function isWifi(e) {
+    if (!isObj(e) || !e.isKindOfClass($.NSDictionary)) return false;
+    var p = e.objectForKey('IOInterfaceNamePrefix');
+    if (isObj(p) && p.isKindOfClass($.NSString) && p.js !== 'en') return false;
+    var vals = e.allValues;
+    for (var i = 0; i < vals.count; i++) if (isStringHit(vals.objectAtIndex(i))) return true;
+    return false;
+  }
+
+  function claimsEn0(e) {
+    if (!isObj(e) || !e.isKindOfClass($.NSDictionary)) return false;
+    var bn = e.objectForKey('BSD Name');
+    if (isObj(bn) && bn.isKindOfClass($.NSString) && bn.js === 'en0') return true;
+    var p = e.objectForKey('IOInterfaceNamePrefix');
+    var u = e.objectForKey('IOInterfaceUnit');
+    return isObj(p) && p.isKindOfClass($.NSString) && p.js === 'en' &&
+      isObj(u) && u.isKindOfClass($.NSNumber) && u.intValue === 0;
+  }
+
+  function needsRenumber(e) {
+    if (!isWifi(e)) return false;
+    var bn = e.objectForKey('BSD Name');
+    var u = e.objectForKey('IOInterfaceUnit');
+    var bsdOk = isObj(bn) && bn.isKindOfClass($.NSString) && bn.js === 'en0';
+    var unitOk = isObj(u) && u.isKindOfClass($.NSNumber) && u.intValue === 0;
+    return !(bsdOk && unitOk);
+  }
+
+  function label(e) {
+    var bn = isObj(e) ? e.objectForKey('BSD Name') : null;
+    return (isObj(bn) && bn.isKindOfClass($.NSString)) ? bn.js : '?';
+  }
+
+  function remap(e, oldBsd) {
+    e.setObjectForKey('en0', 'BSD Name');
+    e.setObjectForKey($.NSNumber.numberWithInt(0), 'IOInterfaceUnit');
+    e.setObjectForKey('en', 'IOInterfaceNamePrefix');
+    e.setObjectForKey($.NSNumber.numberWithBool(true), 'IOBuiltin');
+    if (!oldBsd || oldBsd === 'en0') return;
+    var keys = e.allKeys;
+    for (var i = 0; i < keys.count; i++) {
+      var k = keys.objectAtIndex(i);
+      if (!k.isKindOfClass($.NSString)) continue;
+      var v = e.objectForKey(k);
+      if (!isObj(v) || !v.isKindOfClass($.NSString)) continue;
+      var s = v.js;
+      if (s === oldBsd) {
+        e.setObjectForKey('en0', k.js);
+      } else if (s.length > oldBsd.length && s.slice(-(oldBsd.length + 1)) === '/' + oldBsd) {
+        e.setObjectForKey(s.slice(0, s.length - oldBsd.length) + 'en0', k.js);
+      }
+    }
+  }
+
+  var ni = readTable(niPath);
+  if (!ni) return 'wifi en0: NetworkInterfaces.plist unreadable; left as-is';
+  var table = ni.value;
+  if (!table.isKindOfClass($.NSDictionary)) return 'wifi en0: no Interfaces array; nothing to do';
+  var ifaces = table.objectForKey('Interfaces');
+  if (!isObj(ifaces) || !ifaces.isKindOfClass($.NSArray))
+    return 'wifi en0: no Interfaces array; nothing to do';
+
+  var targetIdx = -1;
+  for (var i = 0; i < ifaces.count; i++)
+    if (needsRenumber(ifaces.objectAtIndex(i))) targetIdx = i; // the active/last entry that still needs renumbering
+
+  var changes = [];
+  var newIfaces = $.NSMutableArray.array;
+  if (targetIdx >= 0) {
+    var target = ifaces.objectAtIndex(targetIdx);
+    var bnObj = target.objectForKey('BSD Name');
+    var oldBsd = (isObj(bnObj) && bnObj.isKindOfClass($.NSString)) ? bnObj.js : '';
+    remap(target, oldBsd);
+    for (var j = 0; j < ifaces.count; j++) {
+      var x = ifaces.objectAtIndex(j);
+      if (j === targetIdx) newIfaces.addObject(x);
+      else if (isWifi(x)) changes.push('dropped the duplicate Wi-Fi entry on ' + label(x));
+      else if (claimsEn0(x)) changes.push('dropped the stale en0 claimant ' + label(x));
+      else newIfaces.addObject(x);
+    }
+    changes.unshift('remapped the active Wi-Fi ' + (oldBsd || '?') + ' to en0');
+  } else {
+    // Wi-Fi already sits on en0/unit 0: only a leftover stale non-Wi-Fi en0 duplicate can remain.
+    for (var k = 0; k < ifaces.count; k++) {
+      var y = ifaces.objectAtIndex(k);
+      if (isWifi(y) || !claimsEn0(y)) newIfaces.addObject(y);
+      else changes.push('dropped the stale non-Wi-Fi en0 duplicate ' + label(y));
+    }
+  }
+
+  if (!changes.length)
+    return 'wifi en0: nothing to do (Wi-Fi already on en0 or no stale placeholder)';
+
+  table.setObjectForKey(newIfaces, 'Interfaces');
+  var niData = $.NSPropertyListSerialization.dataWithPropertyListFormatOptionsError(table, ni.fmt, 0, null);
+  if (!isObj(niData) || !niData.writeToFileAtomically(niTmp, false))
+    return 'wifi en0: NetworkInterfaces.plist serialize failed; left as-is';
+
+  var prefsMsg = '';
+  if (oldBsd && oldBsd !== 'en0' && targetIdx >= 0 && fm.fileExistsAtPath(prefsPath)) {
+    var pr = readTable(prefsPath);
+    if (pr && pr.value.isKindOfClass($.NSDictionary)) {
+      var services = pr.value.objectForKey('NetworkServices');
+      if (isObj(services) && services.isKindOfClass($.NSDictionary)) {
+        var renamed = 0;
+        var skeys = services.allKeys;
+        for (var si = 0; si < skeys.count; si++) {
+          var svc = services.objectForKey(skeys.objectAtIndex(si));
+          var iface = (isObj(svc) && svc.isKindOfClass($.NSDictionary)) ? svc.objectForKey('Interface') : null;
+          if (isObj(iface) && iface.isKindOfClass($.NSDictionary)) {
+            var dn = iface.objectForKey('DeviceName');
+            if (isObj(dn) && dn.isKindOfClass($.NSString) && dn.js === oldBsd) {
+              iface.setObjectForKey('en0', 'DeviceName');
+              renamed++;
+            }
+          }
+        }
+        if (renamed > 0) {
+          var prData = $.NSPropertyListSerialization.dataWithPropertyListFormatOptionsError(pr.value, pr.fmt, 0, null);
+          if (isObj(prData) && prData.writeToFileAtomically(prefsTmp, false))
+            prefsMsg = '; preferences.plist DeviceName ' + oldBsd + ' -> en0';
+        }
+      }
+    }
+  }
+
+  return 'wifi en0: ' + changes.join('; ') + prefsMsg;
+}
+PIANO_WIFI_EN0_JS
+  /usr/bin/osascript -l JavaScript "$wifi_js" "$wifi_ni" "$wifi_ni_tmp" "$wifi_prefs" "$wifi_prefs_tmp" || true
+  rm -f "$wifi_js"
+  # Same-dir temp written by the helper: non-empty -> chmod 0644 + atomic mv; empty
+  # (helper changed nothing) -> drop it, so a clean Wi-Fi en0 never rewrites the plists.
+  if [ -s "$wifi_ni_tmp" ]; then
+    chmod 0644 "$wifi_ni_tmp" && mv -f "$wifi_ni_tmp" "$wifi_ni" || rm -f "$wifi_ni_tmp"
+  else
+    rm -f "$wifi_ni_tmp"
+  fi
+  if [ -s "$wifi_prefs_tmp" ]; then
+    chmod 0644 "$wifi_prefs_tmp" && mv -f "$wifi_prefs_tmp" "$wifi_prefs" || rm -f "$wifi_prefs_tmp"
+  else
+    rm -f "$wifi_prefs_tmp"
+  fi
 }
 
 [ -f "$S/manifest.tsv" ] || { say "no manifest at $S/manifest.tsv"; exit 1; }
@@ -434,6 +682,22 @@ done < "$S/manifest.tsv"
 result=ok
 [ "$FAILED" = 0 ] || result=failed
 say "$MODE done: $result (changed:${CHANGED% })"
+# Boot/live parity (reference unit): powermode 0 on --boot + the Wi-Fi en0 remap on --boot and
+# --live when the stale PianoNullEthernet placeholder still owns en0. Darwin only, never under
+# PIANO_USERLAND_NOCHOWN=1 (host tests and Linux): elsewhere a no-op. Best-effort (never fails
+# the install).
+if [ "$(uname -s)" = Darwin ] && [ "$NOCHOWN" != 1 ]; then
+  if [ "$MODE" = --boot ]; then
+    /usr/bin/pmset -a powermode 0 > /dev/null 2>&1 || true
+  fi
+  if [ "$MODE" = --boot ] || [ "$MODE" = --live ]; then
+    wifi_en0_parity
+  fi
+fi
+if [ "$MODE" = --boot ] && [ "$(uname -s)" = Darwin ] && [ "$NOCHOWN" != 1 ] && [ "$GPU_RESTRICT_CHANGED" = 1 ]; then
+  killall -9 WindowServer SecurityAgent loginwindow 2> /dev/null || true
+  say "GPUBundles restricted newly applied; kicked WindowServer SecurityAgent loginwindow once for login Metal V2"
+fi
 if [ "$MODE" != --check ]; then
   { date -u '+%Y-%m-%dT%H:%M:%SZ' 2> /dev/null; printf '%s' "$LOG"; } > "$STATE/last.txt.new" && mv -f "$STATE/last.txt.new" "$STATE/last.txt"
 fi

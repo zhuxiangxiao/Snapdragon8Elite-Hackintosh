@@ -166,9 +166,10 @@ def run_one(kind, path, line, subjob_limit=1, processes=None):
         home = os.path.join(tmp, 'home'); os.mkdir(home)
         env = env_for(home)
         if _LINUX_CLANG:
-            # Clang-21 on the Linux hosts makes missing designated field initializers errors under the
-            # tests' -Werror; append the suppression (env_for may already carry one -- never clobber).
-            override = '+-Wno-error=missing-designated-field-initializers'
+            # Clang-21 on the Linux hosts makes missing designated field initializers and misleading
+            # indentation errors under the tests' -Werror; append the suppressions (env_for may
+            # already carry some -- never clobber).
+            override = '+-Wno-error=missing-designated-field-initializers +-Wno-error=misleading-indentation'
             env['CCC_OVERRIDE_OPTIONS'] = ' '.join([*env.get('CCC_OVERRIDE_OPTIONS', '').split(), override])
         full = ROOT / path
         if path == A830_HOST_TESTS:
@@ -185,11 +186,12 @@ def run_one(kind, path, line, subjob_limit=1, processes=None):
         else:
             out = os.path.join(tmp, 'bin')
             os.mkdir(out)
-            # Linux CI hosts: the build lines' leading cc/c++ become clang/clang++ when both are
-            # present (the macOS/xcrun hosts keep their own compilers).
+            # Linux CI hosts: every cc/c++ in the build lines (at line starts and after
+            # && / || / ; / | / () becomes clang/clang++ when both are present (the macOS/xcrun
+            # hosts keep their own compilers).
             if _LINUX_CLANG:
-                line = re.sub(r'^(cc)(?=\s)', r'clang', line, count=1)
-                line = re.sub(r'^(c\+\+)(?=\s)', r'clang++', line, count=1)
+                line = re.sub(r'(^|[;&|(]\s*)c\+\+(?=\s)', r'\1clang++', line)
+                line = re.sub(r'(^|[;&|(]\s*)cc(?=\s)', r'\1clang', line)
             # Relocate each use of the executable, including later invocations and fixture builders.
             output = BUILD_RE.search(line)['output']
             exe = shlex.quote(os.path.join(out, os.path.basename(output)))
