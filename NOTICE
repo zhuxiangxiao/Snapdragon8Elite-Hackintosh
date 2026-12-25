@@ -52,10 +52,7 @@ Upstream and referenced open-source projects (alphabetical)
 - u0er/Unixnu-WCN7860-WiFiDriver (https://github.com/u0er/Unixnu-WCN7860-WiFiDriver)
   — WCN7860 Wi-Fi driver reference.
 - yzddmr6/onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos)
-  — BSD-2-Clause-Patent. Adreno 830 / SM8750 reference, plus
-  drivers/PianoBluetooth/ErhaiBtHciShim.h ported from
-  drivers/soc/bluetooth/ErhaiBtHciShim.h (erhai v0.7.1,
-  Copyright (c) 2026 breezeczz and yzddmr6).
+  — Adreno 830 / SM8750 reference.
 - yzddmr6/xiaomipad-8pro-mainline (https://github.com/yzddmr6/xiaomipad-8pro-mainline)
   — mainline Linux kernel reference.
 - zheznanohana/nekodrop (https://github.com/zheznanohana/nekodrop) —

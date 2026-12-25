@@ -109,11 +109,9 @@ def grade(sections, settle, source):
     check("hci", matches(r"^\+-o IOBluetoothHCIController[ \t]+<class IOBluetoothHCIController\b", sections["hci"]),
           "IOBluetoothHCIController published")
     check("service", matches(r"^\+-o bluetooth[ \t]+<class ", sections["service"]), "bluetooth service published")
-    want_enc = "<01000000>" if args.get("piano-bt-shim") == {"0"} else "<03000000>"
-    want_enc_num = 1 if want_enc == "<01000000>" else 3
-    check("adt", matches(rf'^[ \t]*"transport-encoding" = {re.escape(want_enc)}$', sections["adt"])
+    check("adt", matches(r'^[ \t]*"transport-encoding" = <01000000>$', sections["adt"])
           and matches(r'^[ \t]*"transport-speed" = <00[dD]43000>$', sections["adt"]),
-          f"ADT transport encoding {want_enc_num} and speed 3200000")
+          "ADT transport encoding 1 and speed 3200000")
 
     check("mask-counter", matches(r'^[ \t]*"piano-bt-h4-le-masks-patched" = [0-9]*[1-9][0-9]*$', sections["pianobt"]),
           "piano-bt-h4-le-masks-patched > 0")

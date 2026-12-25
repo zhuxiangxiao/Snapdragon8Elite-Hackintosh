@@ -18,8 +18,3 @@ Shared firmware parser refresh: UniXNU-piano commit 8f4ce8914c0b,
 package/PianoPower/FatVolume.{c,h} (BSD-2-Clause-Patent), with synchronized
 integrity-checked copies in PianoWifi, PianoAudio, PianoSensors and PianoVideo.
 The bounded-prefix extension is new code by Leo Zhang.
-
-`ErhaiBtHciShim.h` is ported from `yzddmr6/onepluspad-2pro-macos`
-(<https://github.com/yzddmr6/onepluspad-2pro-macos>,
-`drivers/soc/bluetooth/ErhaiBtHciShim.h`, erhai v0.7.1),
-BSD-2-Clause-Patent, Copyright (c) 2026 breezeczz and yzddmr6.

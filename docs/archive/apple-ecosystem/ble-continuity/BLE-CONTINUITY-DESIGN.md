@@ -40,7 +40,7 @@ Path A binaries (`userland/Type0.c`, `userland/BlueTool.c`, `patcher/native_maco
 
 `bt_erhai_hci_shim_pawr.patch` ports `ErhaiBtHciShim.h` from `onepluspad-2pro-macos` (`drivers/soc/bluetooth/ErhaiBtHciShim.h`, `namespace pianobt`) onto clean `package/PianoBluetooth/` with dual-mode behavior and **zero breakage of `H4Decoder::kMax = 4 + 1024`**:
 
-### 2.1 Path A Legacy Mode (`piano-bt-shim=0`, `transport-encoding=1`)
+### 2.1 Always-On Default Mode (`piano-bt-shim=0`, Path A `transport-encoding=1`)
 
 1. **BT 5.4 PAwR Bit 40 Unconditional Protection + `0x2003` Feature Learning (`HciH4.h` `H4LeMaskPatcher`)**:
    - `onEvent(const uint8_t *ev, size_t len)` learns local LE features from `0x2003` (`HCI_LE_Read_Local_Supported_Features`) Command Complete (`ev[6..13]`) and resets learned features on `0x0c03` (`HCI_Reset`) or `reset()`.
@@ -50,12 +50,12 @@ Path A binaries (`userland/Type0.c`, `userland/BlueTool.c`, `patcher/native_maco
    - Learns active LE connection handles (`kMaxHandles = 32`) from `0x3e/0x01`, `0x3e/0x0a`, `0x3e/0x29` (`status == 0x00`), removes on `0x05` Disconnection Complete (`status == 0x00`), and clears on `0x0c03` `HCI_Reset`.
    - Normalizes Host->Controller ACL TX headers with `PB=0b10` (`(hdr_[1] & 0x30u) == 0x20u`) to `PB=0b00` per Bluetooth Core Spec Vol 4 Part E 5.4.2 across arbitrary TX chunk splits, while leaving BR/EDR ACL handles untouched (`piano-bt-h4-le-acl-pb-fixed`).
 
-### 2.2 Default Stock `bluetoothd` Mode (`piano-bt-shim=1`, `transport-encoding=3`)
+### 2.2 Opt-In Stock `bluetoothd` A/B Mode (`piano-bt-shim=1`, `transport-encoding=3`)
 
-Active by default (`piano-bt=5`, or explicitly `piano-bt-shim=1`; pass `piano-bt-shim=0` to revert to Path A):
+When booted with `piano-bt=5 piano-bt-shim=1`:
 
 - **`publishRadio()`**: sets `transport-encoding = 3` instead of `1` so stock macOS `BlueTool` / `bluetoothd` binds to the POSIX UART endpoint without requiring `/usr/lib/QcaBTType0.dylib` or rootfs modifications.
-- **Static `ErhaiBtHciShim` (`gShim`)**: file-scope static instance reset in `start()` (`fShim = &gShim; fShim->resetController();`), avoiding heap allocation/UAF races against the non-exiting worker thread while keeping `PumpShim` kernel stack frames compact (`176 B` in `pumpShim()`, `448 B` in its `flush` lambda, far below `1536 B` / `2048 B`).
+- **Heap-allocated `ErhaiBtHciShim`**: allocated in `start()` via `IOMallocZeroData(sizeof(ErhaiBtHciShim))` (freed on early failure and in `stop()` via `IOFreeData`), keeping `PumpShim` kernel stack frames compact (`176 B` in `pumpShim()`, `448 B` in its `flush` lambda, far below `1536 B` / `2048 B`).
 - **Session & Controller Lifecycle**: resets `fShim->resetSession()` when `!qbt_transport_active()` and `fShim->resetController()` in `resetTransportStream()` (faults & sleep `quiesce()`).
 - **Full `ErhaiBtHciShim` Behavior**:
   - H4 TX frame reassembly up to `kTxBufBytes = 2064` B (A2DP MTU intact, unknown/oversized frames drained cleanly).

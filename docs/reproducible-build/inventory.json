@@ -2515,7 +2515,7 @@
     {
       "path": "k27/patches/k273/README.md",
       "old_sha256": "2c7a69d048b3698de6cadf35b42f06fd117297fe957db62fbfccfeb6219c5980",
-      "new_sha256": "ac37c4d3344a519469aa541e84036b8acc758596e650bbe3789994ae5bd092e2",
+      "new_sha256": "2e3a000a52f2b11a9494fda10732d0ee60b415b622db93c02c79a8e8efde3d65",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3289,25 +3289,9 @@
       "status": "committed"
     },
     {
-      "path": "NOTICE",
-      "old_sha256": "fae070364c8364d489387f60eb44ac57deeeec093ebc80da78a17e9d01c1c04d",
-      "new_sha256": "8806c918566b4d6b36623e88ecc653fd26be0276a8b5ec96b0a7c42325a90529",
-      "source": "public-main",
-      "class": "A",
-      "status": "committed"
-    },
-    {
-      "path": "docs/archive/apple-ecosystem/ble-continuity/BLE-CONTINUITY-DESIGN.md",
-      "old_sha256": "9f5bd8f549b5ed9616da67baa8f595e9ee1d15e5e2e92aab12ec00b1a6e1e667",
-      "new_sha256": "249fe2a979f9c4a11eb3346d719dc33c01b0e80f5b6e28606d2c6d04d69b8160",
-      "source": "fix/keystore-info-qtee-devauth",
-      "class": "A",
-      "status": "committed"
-    },
-    {
       "path": "docs/reproducible-build/INPUT-INVENTORY.md",
       "old_sha256": "b5a70e1a809352c439cb398d1a262c84b41885e9bdd992706e8a6848a1c54b97",
-      "new_sha256": "a8a02af0d28af24100c638d7672964dbabb51f3dce2a0c1bc00a18340591424b",
+      "new_sha256": "ac12b3d12c8fd4c682e98335af7bba63b565053c3f8a9aa229abe5968fc318bd",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3449,14 +3433,6 @@
       "status": "committed"
     },
     {
-      "path": "drivers/PianoBluetooth/NOTICE.md",
-      "old_sha256": "62a0710c872ec0230219d08ae35c59a82b10573ab3f7e666a92a2ece228658a1",
-      "new_sha256": "7247376a69278cdbf051126ca64dcd955e51ed43ba01d7aa9e61191badd258ee",
-      "source": "public-main",
-      "class": "A",
-      "status": "committed"
-    },
-    {
       "path": "drivers/PianoBluetooth/PianoBluetooth.cpp",
       "old_sha256": "16c69a8266c0f0f8339b249a043aac722ec791f0a64cbac5f858df98d5695696",
       "new_sha256": "28156f3112f9526e6d88764be3d0f0336f71ab32f67e8c1e6e1935d8f0ad1f7f",
@@ -3468,14 +3444,6 @@
       "path": "drivers/PianoBluetooth/QcaCodec.h",
       "old_sha256": "a9171648018ee233b6f9efc65599aace7a5d45996930fa240a62e892eede351c",
       "new_sha256": "d9a851a9718e00b40163cd5671d1a1ada545ed3c72e750bc09893d426b6af591",
-      "source": "public-main",
-      "class": "A",
-      "status": "committed"
-    },
-    {
-      "path": "drivers/PianoBluetooth/UPSTREAM",
-      "old_sha256": "51e60640a837e6850c7433dc9637de83ff036487db213bb7358282838737f672",
-      "new_sha256": "9e49f4b8baf265232781519731a7752384ffd21ea4e65e3ef8aa94382a7542a8",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3905,14 +3873,6 @@
       "status": "committed"
     },
     {
-      "path": "tooling/native/bt-preflight-grade.py",
-      "old_sha256": "0e0be9219853f54cd0061cc199757e7bbf4446bbc144f3102b49b796f6191c2f",
-      "new_sha256": "4695882a55cd35bcaa7cf3f555dfa55ba7b198b2d8d69d3826491b39cd8aacb0",
-      "source": "public-main",
-      "class": "A",
-      "status": "committed"
-    },
-    {
       "path": "tools/check-piano-adt-invariants.py",
       "old_sha256": "ff2e4c76574e33343c4ce3994eeff08a02e9295565f29fe9113cbd1aae4faa6a",
       "new_sha256": "d7762cd5a395c3b048e89348456cf8b674b4d63059788f661ce287f2456f2d76",
@@ -3924,14 +3884,6 @@
       "path": "k27/patches/k273/0032-k273-launch-constraint-data-getters.patch",
       "old_sha256": null,
       "new_sha256": "2b306a647dac6e998c58afe00b5278825f0819bf7802d37c208c290c3cac2a4d",
-      "source": "fix/keystore-info-qtee-devauth",
-      "class": "A",
-      "status": "committed"
-    },
-    {
-      "path": "k27/patches/k273/0033-k273-dt-platform-preserve-nvram-options.patch",
-      "old_sha256": null,
-      "new_sha256": "992a25c2c20e7488278509e0b46d668c96cf0089a9cc67a2bac0c9726f0ddba9",
       "source": "fix/keystore-info-qtee-devauth",
       "class": "A",
       "status": "committed"

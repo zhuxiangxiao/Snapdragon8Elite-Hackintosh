@@ -112,11 +112,3 @@ Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
   package/PianoPower/FatVolume.{c,h}, BSD-2-Clause-Patent. The optional bounded
   prefix API is used by Bluetooth only; default strict mounts are unchanged.
   Local copies retain the existing byte-for-byte owner integrity checks.
-
-Stock BlueTool/bluetoothd H4 shim (`ErhaiBtHciShim.h`, 2026-12-22):
-  Ported from yzddmr6/onepluspad-2pro-macos
-  (https://github.com/yzddmr6/onepluspad-2pro-macos,
-  drivers/soc/bluetooth/ErhaiBtHciShim.h, erhai v0.7.1), BSD-2-Clause-Patent,
-  Copyright (c) 2026 breezeczz and yzddmr6. Adapted to PianoBluetooth with
-  WCN7860 PAwR bit 40 filtering and LE ACL PB normalization (`pawrCleared`,
-  `leAclPbFixed`, `vscCount`).

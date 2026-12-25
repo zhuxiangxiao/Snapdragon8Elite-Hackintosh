@@ -1024,3 +1024,6 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 ### 2026-12-25 Upstream `v0.7.4` (`827cd28`) Merge & `k273` `0032..0033` Renumbering
 - Merged `main` (`827cd28`, tag `v0.7.4`: Hexagon V79 CDSP/FastRPC/NPU Live Text, +530 MiB Region 0 memory reclaim, offline camera SystemExtension seed baking, native ALS auto-brightness toggle, universal 3/4-OS ESP multiboot, and `NativeUfs` async callback snapshot `0111b0d`).
 - Renumbered local `26C62` XNU `k273` patches `0029..0030` to `0032-k273-launch-constraint-data-getters.patch` and `0033-k273-dt-platform-preserve-nvram-options.patch` after upstream `0029..0031`, combined `PianoScmTagCdsp` + `PianoScmTagDevAuth` in `drivers/include/PianoScmLock.h`, restored `0755` executable mode bits on `tools/check-piano-adt-invariants.py` and `drivers/PianoVideo/tests/run-bringup-host.sh`, and synced `docs/reproducible-build/inventory.json`.
+
+### 2026-12-25 Post-`v0.7.4` Branch Hygiene Cleanup
+- Removed superseded `k27/patches/k273/0033-k273-dt-platform-preserve-nvram-options.patch` (covered upstream by `k27/patches/platform/0001-armdt-exclude-options.patch`) and reverted stale `ErhaiBtHciShim` / `piano-bt-shim` diffs in `NOTICE`, `drivers/PianoBluetooth/{NOTICE.md,UPSTREAM}`, `docs/archive/apple-ecosystem/ble-continuity/BLE-CONTINUITY-DESIGN.md`, and `tooling/native/bt-preflight-grade.py` to `main`.
