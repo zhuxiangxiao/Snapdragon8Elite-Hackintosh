@@ -3,10 +3,10 @@
 /* Piano's sensor policies: see SensorsPolicy.h. */
 #include "SensorsPolicy.h"
 
-/* The users of low DRAM: every reserved-memory region of the live DT below 4 GiB but the CDSP carveout
+/* The users of low DRAM: every reserved-memory region of the live DT below 4 GiB
  * (docs/hyp-evidence/memory-map-running-dt.txt), the firmware's holes in it, the UEFI regions natively still in use (pianoPkg
  * MemoryMapLib.c: the firmware volume with its stacks and heaps, the boot image's "Kernel" area, the DXE heap, Piano_Log,
- * Display_Demura), and the CDSP carveout's slices that are not the sensors' (PianoDspMemory.h). Ranges may overlap; the first match
+ * Display_Demura), and the pil-tail slices that are not the sensors' (PianoDspMemory.h). Ranges may overlap; the first match
  * names the user. */
 const PsRange ps_reserved[] = {
     {0x80000000ull, 0x1200000ull, "gunyah-hyp"},
@@ -43,12 +43,13 @@ const PsRange ps_reserved[] = {
     {0x9bb00000ull, 0x800000ull, "camera-2"},
     {0x9c300000ull, 0x800000ull, "video (PianoVideo's firmware)"},
     {0x9cb00000ull, 0x700000ull, "cvp (the native console mailbox)"},
-    {PIANO_DSP_MEMORY_AUDIO, PIANO_DSP_MEMORY_AUDIO_BYTES, "the CDSP carveout's audio slice (PianoDspMemory.h)"},
-    {PIANO_DSP_MEMORY_SPARE, PIANO_DSP_MEMORY_SPARE_BYTES, "the CDSP carveout's spare slice (PianoDspMemory.h)"},
-    {0x9eb00000ull, 0x80000ull, "q6-cdsp-dtb"},
+    {PIANO_CDSP_FW_BASE, PIANO_CDSP_FW_BYTES, "cdsp (CDSP firmware carveout)"},
+    {PIANO_CDSP_DTB_BASE, PIANO_CDSP_DTB_BYTES, "q6-cdsp-dtb"},
     {0x9eb80000ull, 0x80000ull, "reserved@9eb80000"},
     {0x9ec00000ull, 0x180000ull, "soccp"},
     {0x9ed80000ull, 0x80000ull, "q6-adsp-dtb (the DSP's)"},
+    {PIANO_DSP_MEMORY_AUDIO, PIANO_DSP_MEMORY_AUDIO_BYTES, "pil-tail audio slice (PianoDspMemory.h)"},
+    {PIANO_DSP_MEMORY_CDSP, PIANO_DSP_MEMORY_CDSP_BYTES, "pil-tail spare/CDSP slice (PianoDspMemory.h)"},
     {0xa3500000ull, 0x2c80000ull, "Display_Demura / ramoops"},
     {0xa7000000ull, 0x1000000ull, "the UEFI firmware volume, its stacks and heaps"},
     {0xa8000000ull, 0x10000000ull, "the UEFI's Kernel area (the boot image)"},

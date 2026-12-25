@@ -39,16 +39,23 @@ references only; everything compiled is first-party.
 
 ## In progress
 
-- **v0.7.3** is released and tagged (snapshot `v0.7.3-20261225`),
-  following **v0.7.2.1** (`e265bf4`, snapshot `v0.7.2.1-20261224`) and
-  **v0.7.2** (`41f2368`, snapshot `v0.7.2-20261224`). The v0.7.3 unified
-  parity cycle closed `BOOT-003` (`ArmDTPlatform` `excludeList('options')`
-  + FD skip-ESP-loader), `TOUCH-002` (`TouchMatrix` connected-domain
-  centroid + IRQ-first cutting heavy-press drag jitter 33x), `DISPLAY-005`
-  (4-tier HiDPI + `GopScale` scaled dirty rects + 22 GiB DPU page check),
-  `GPU-006` (Metal V2 `500..505` zero-copy HW YCbCr fixing neon-green live
-  wallpaper & stutter), and `USERLAND-003` (`--live` `wifi_en0_parity` +
-  `nohup` removal + `PIANO_DUMP_SEED` zero-arg `build-all-linux.sh image`).
+- **v0.7.4** is ready for release (snapshot `v0.7.4-20261225`),
+  following **v0.7.3** (snapshot `v0.7.3-20261225`), **v0.7.2.1**
+  (`e265bf4`, snapshot `v0.7.2.1-20261224`), and **v0.7.2** (`41f2368`,
+  snapshot `v0.7.2-20261224`). Verified live on dual Xiaomi Pad 8 Pro
+  (24 GB / 1 TB, stock ROM OS4.0.0 / OS4.0.5) tablets, closing five
+  major items: `BOOT-004` (`+530 MiB` region0 reclaim to **22.97 GiB**
+  usable with `pil-tail` 70 MiB DMA blacklist + universal 3/4-OS ESP
+  auto-installer `deploy-esp-multiboot.py` and read-only GPT wizard
+  `gpt-layout.py`), `STORAGE-002` (`NativeUfs` async slot callback/ctx
+  snapshot before `hostSlotGive` fixing heavy-load/Maps-drag APFS stalls
+  + `bindfs` `vfs_busy` guard), `NPU-001` (out-of-box Hexagon V79 CDSP
+  / FastRPC + `piano-npud`/`piano-aned` + Live Text & Copy Subject +
+  fail-safe rollback + `platform-name=t8132` SiriTTS fix), `DISPLAY-006`
+  (native System Settings auto-brightness toggle via `PianoAlsService :
+  IOHIDEventService` + `CoreBrightness`), and `CAM-003` (zero-click OOB
+  offline-baked camera `sysext-seed` + `PianoCameraCapture` static
+  TrustCache).
 - Pure glibc-Linux is the sole host build and install path (`BUILD-003` /
   `BUILD-005`): all 16 legacy macOS-only host scripts have been removed
   and replaced by `install-host-deps.sh`, `extract-macos-sdk.py`,
@@ -56,7 +63,7 @@ references only; everything compiled is first-party.
   standalone `make-trust.py`, pure-Linux `decrypt-aea.py` (`ipsw fw aea`),
   `decompress-kernelcache.py` (`lzfse`), `volume-manifest.py`, and
   `stage.py`.
-- Carried forward to the next cycle (`v0.7.4`):
+- Carried forward to the next cycle (`v0.7.5`):
   - **GPU-005** — Electron/ANGLE partial rendering in QQ 7.0.6
     (`in_progress`; `NM_V2_TRACE_UPLOAD=1` `stderr` trace channel landed
     in `v0.7.1` to capture sandboxed Chromium GPU traces).
@@ -64,16 +71,15 @@ references only; everything compiled is first-party.
     real-device stutter isolation pending (`in_progress`).
   - **AUDIO-003** — Siri microphone IOAudio2 DataSource controls missing
     (`in_progress`; forensics recorded, fix pending real-device verify).
-  - Universal 4-OS multiboot ESP auto-installer & adaptive GPT wizard,
-    plus specialist tracks (memory reclaim, Hexagon NPU, USB-Host/DP 4.0,
-    AirDrop throughput, CPU/GPU & charging/sleep tuning).
+  - Continued USB-Host/DP 4.0, hardware video encoding, auto-rotation,
+    sleep/wake, FaceTime, AirDrop throughput, and charging tuning.
 
 ## Issue knowledge base
 
 Recorded issues live in per-version snapshot directories with a
 subsystem-numbered scheme `<DOMAIN>-<NNN>-<slug>.md` (domains: audio,
-boot, build, bt, camera, display, gpu, kc, power, storage, usb, userland,
-video, vfs, vm, wifi). The machine
+boot, build, bt, camera, display, gpu, kc, npu, power, storage, touch,
+usb, userland, video, vfs, vm, wifi). The machine
 index is `issues.json`; the template is `templates/issue.md`. Runbooks
 for repeatable procedures are in `runbooks/`.
 

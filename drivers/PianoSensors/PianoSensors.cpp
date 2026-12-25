@@ -35,7 +35,11 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/hidevent/IOHIDEventService.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/libkern.h>
 #include <kern/clock.h>
@@ -68,6 +72,41 @@ extern unsigned long gPhysBase, gPhysSize;
 volatile int32_t piano_sensors_stage = 0;
 }
 #include "SmmuStream.h"
+#include <Sm8750SmmuLock.h>
+
+class PianoAlsService : public IOHIDEventService {
+  OSDeclareDefaultStructors(PianoAlsService)
+  IOWorkLoop *workLoop_ = nullptr;
+  OSString *transport_ = nullptr;
+  OSString *manufacturer_ = nullptr;
+  OSString *product_ = nullptr;
+  OSArray *usagePairs_ = nullptr;
+  uint32_t lux_ = 0;
+  bool hasSample_ = false;
+
+  static IOReturn publishAction(OSObject *owner, void *arg0, void *, void *, void *);
+  static IOReturn clearAction(OSObject *owner, void *, void *, void *, void *);
+  static IOReturn copyAction(OSObject *owner, void *arg0, void *, void *, void *);
+  IOHIDEvent *copyCurrentEvent();
+
+ protected:
+  void free() override;
+  bool handleStart(IOService *provider) override;
+  OSString *getTransport() override;
+  OSString *getManufacturer() override;
+  OSString *getProduct() override;
+  OSArray *getDeviceUsagePairs() override;
+  UInt32 getPrimaryUsagePage() override;
+  UInt32 getPrimaryUsage() override;
+  IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override;
+
+ public:
+  bool configure(const char *vendor, const char *product);
+  IOWorkLoop *getWorkLoop() const override;
+  IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = nullptr, IOOptionBits options = 0) override;
+  void publishReading(uint32_t lux);
+  void clearReading();
+};
 
 namespace {
 
@@ -306,6 +345,8 @@ int applySmmu()
 {
   if (!gArgs.smmu) {note("SMMU: left alone (piano-sensors-smmu=0): the streams must bypass already"); return 0;}
   if (!mapSmmu()) return -12;
+  Sm8750AppsSmmuGuard guard(0x53454e31u);
+  if (!guard.held) return -16;
   uint16_t sids[4];
   streamsOf(gArgs.bank, sids);
   int required = -19;
@@ -470,10 +511,22 @@ void loadPack()
   }
   uint32_t lun = 0;
   uint64_t first = 0, blocks = 0;
-  for (unsigned waited = 0; !native_ufs_part_find(SL_PARTITION, &lun, &first, &blocks); ++waited) {
-    if (waited >= 120) {
-      strlcpy(gPackText, "no ESP partition (NativeUfs did not publish \"" SL_PARTITION "\" within 120 s)", sizeof gPackText);
+  const char *partName = nullptr;
+  for (unsigned waited = 0; ; ++waited) {
+    if (native_ufs_part_find(SL_PARTITION, &lun, &first, &blocks)) {
+      partName = SL_PARTITION;
+      break;
+    }
+    if (native_ufs_part_find(SL_PARTITION_ALT, &lun, &first, &blocks)) {
+      partName = SL_PARTITION_ALT;
+      break;
+    }
+    if (waited >= 20) {
+      strlcpy(gPackText,
+              "no ESP partition (NativeUfs did not publish \"" SL_PARTITION "\" or \"" SL_PARTITION_ALT "\" within 20 s)",
+              sizeof gPackText);
       __atomic_store_n(&gPackState, SL_NOT_FOUND, __ATOMIC_RELEASE);
+      wake(&gRpcEvents, kEvPack);
       return;
     }
     IOSleep(1000);
@@ -510,7 +563,7 @@ void loadPack()
   }
   if (part) IOFreeType(part, Partition);
   if (volume) IOFreeType(volume, FatVolume);
-  if (rc != SL_OK) snprintf(gPackText, sizeof gPackText, "%s (%s on the ESP)", sl_error_name(rc), SL_PATH);
+  if (rc != SL_OK) snprintf(gPackText, sizeof gPackText, "%s (%s on %s)", sl_error_name(rc), SL_PATH, partName);
   note("pack: %s", gPackText);
   __atomic_store_n(&gPackState, rc, __ATOMIC_RELEASE);
   wake(&gRpcEvents, kEvPack);
@@ -669,6 +722,45 @@ SsEngine *gEngine;
 int gStreamPort[SS_STREAMS] = {-1, -1};
 PianoQrtrServer gStreamServer[SS_STREAMS];
 IOService *gSelf;
+PianoAlsService *gAlsService;
+bool gAlsFailed;
+
+void stopAlsService()
+{
+  if (!gAlsService) return;
+  gAlsService->clearReading();
+  gAlsService->terminate();
+  OSSafeReleaseNULL(gAlsService);
+}
+
+void syncAlsService()
+{
+  if (gArgs.als == 0 || gEngine->off || gEngine->light.stream.state == PAS_FAILED) {
+    stopAlsService();
+    return;
+  }
+  if (gAlsService || gAlsFailed || !gEngine->ch[SS_LIGHT].found) return;
+  const ScSensor &s = gClient->sensor[SC_LIGHT];
+  const char *vendor = s.attr == SC_ATTR_READ && s.attrs.vendor[0] ? s.attrs.vendor : "Qualcomm";
+  const char *product = s.attr == SC_ATTR_READ && s.attrs.name[0] ? s.attrs.name : "Ambient Light Sensor";
+  PianoAlsService *als = OSTypeAlloc(PianoAlsService);
+  if (!als || !als->configure(vendor, product) || !als->attach(gSelf)) {
+    OSSafeReleaseNULL(als);
+    gAlsFailed = true;
+    note("light: failed to configure native IOHIDEventService");
+    return;
+  }
+  if (!als->start(gSelf)) {
+    als->detach(gSelf);
+    OSSafeReleaseNULL(als);
+    gAlsFailed = true;
+    note("light: failed to start native IOHIDEventService");
+    return;
+  }
+  gAlsService = als;
+  note("light: native IOHIDEventService ready (vendor=%s product=%s)", vendor, product);
+}
+
 void sendAmbient(const SsOutputs &out, const pianoauto::AmbientVersion &version);
 
 // A stream's own port, following service 400 like the list's; the engine starts the stream afresh on it.
@@ -739,6 +831,10 @@ void ssPublish(void *, const SsOutputs *o)
       }
     }
     sendAmbient(*o, {seq, light.revision, uint32_t(light.curve)});
+  }
+  if (gAlsService && (o->changed & (SS_OUT_LIGHT_STATE | SS_OUT_LUX))) {
+    if (o->light_valid && !o->light_fault) gAlsService->publishReading(o->lux);
+    else gAlsService->clearReading();
   }
   gSelf->setProperty("piano-sensors-seq", o->seq, 64);
   if (o->changed & SS_OUT_EDGE) gSelf->messageClients(kIOMessageServicePropertyChange);   // piano-rotated's interest notification
@@ -858,16 +954,21 @@ SsConditions readConditions(uint64_t now)
   } else if (gArgs.als >= 2) {
     c.light_consumer = 1;
     gLightWhy = "piano-sensors-als=2";
-  } else if (gArgs.backlight < 2 || gArgs.backlightAuto != 1) {
-    c.light_consumer = 0;
-    gLightWhy = "no automatic brightness (piano-backlight=2 piano-backlight-auto=1)";
-  } else if (backlight) {
-    c.light_consumer = property(backlight, "piano-backlight-auto-requested", 0) == 1 &&
-                       property(backlight, "piano-backlight-control", 0) == 1;
-    gLightWhy = c.light_consumer ? "PianoBacklight requests automatic light" : "PianoBacklight manual or control fault";
+  } else if (gArgs.backlight >= 2 && gArgs.backlightAuto == 1) {
+    if (backlight) {
+      c.light_consumer = property(backlight, "piano-backlight-auto-requested", 0) == 1 &&
+                         property(backlight, "piano-backlight-control", 0) == 1;
+      gLightWhy = c.light_consumer ? "PianoBacklight requests automatic light" : "PianoBacklight manual or control fault";
+    } else {
+      c.light_consumer = 0;
+      gLightWhy = "no PianoBacklight service";
+    }
+  } else if (gAlsService && gAlsService->isOpen()) {
+    c.light_consumer = 1;
+    gLightWhy = "IOHIDEventService client";
   } else {
     c.light_consumer = 0;
-    gLightWhy = "no PianoBacklight service";
+    gLightWhy = gAlsService ? "no HID client" : "no ALS service yet";
   }
   // The accelerometer: piano-rotated reads the edge (piano-rotate>=1) unless it tests with its own edges (piano-rotate-test=1).
   c.accel_consumer = gArgs.rotate >= 2 || (gArgs.rotate == 1 && gArgs.rotateAgent >= 1 && gArgs.rotateTest != 1);
@@ -921,6 +1022,116 @@ void fileServiceStopped()
 }
 
 }  // namespace
+
+OSDefineMetaClassAndStructors(PianoAlsService, IOHIDEventService)
+
+bool PianoAlsService::configure(const char *vendor, const char *product)
+{
+  if (!init()) return false;
+  workLoop_ = IOWorkLoop::workLoop();
+  transport_ = OSString::withCString("SSC");
+  manufacturer_ = OSString::withCString(vendor);
+  product_ = OSString::withCString(product);
+  OSDictionary *pair = OSDictionary::withCapacity(2);
+  OSNumber *page = OSNumber::withNumber(65280ull, 32);
+  OSNumber *usage = OSNumber::withNumber(4ull, 32);
+  if (pair && page && usage &&
+      pair->setObject("DeviceUsagePage", page) &&
+      pair->setObject("DeviceUsage", usage)) {
+    const OSObject *entry = pair;
+    usagePairs_ = OSArray::withObjects(&entry, 1, 1);
+  }
+  OSSafeReleaseNULL(usage);
+  OSSafeReleaseNULL(page);
+  OSSafeReleaseNULL(pair);
+  return workLoop_ && transport_ && manufacturer_ && product_ && usagePairs_;
+}
+
+void PianoAlsService::free()
+{
+  OSSafeReleaseNULL(usagePairs_);
+  OSSafeReleaseNULL(product_);
+  OSSafeReleaseNULL(manufacturer_);
+  OSSafeReleaseNULL(transport_);
+  OSSafeReleaseNULL(workLoop_);
+  IOHIDEventService::free();
+}
+
+IOWorkLoop *PianoAlsService::getWorkLoop() const { return workLoop_; }
+OSString *PianoAlsService::getTransport() { return transport_; }
+OSString *PianoAlsService::getManufacturer() { return manufacturer_; }
+OSString *PianoAlsService::getProduct() { return product_; }
+OSArray *PianoAlsService::getDeviceUsagePairs() { return usagePairs_; }
+UInt32 PianoAlsService::getPrimaryUsagePage() { return 65280u; }
+UInt32 PianoAlsService::getPrimaryUsage() { return 4u; }
+
+bool PianoAlsService::handleStart(IOService *provider)
+{
+  if (!IOHIDEventService::handleStart(provider)) return false;
+  setProperty("HIDServiceSupport", kOSBooleanTrue);
+  setProperty("Built-In", kOSBooleanTrue);
+  return true;
+}
+
+IOReturn PianoAlsService::copyAction(OSObject *owner, void *arg0, void *, void *, void *)
+{
+  auto *self = static_cast<PianoAlsService *>(owner);
+  auto **out = static_cast<IOHIDEvent **>(arg0);
+  *out = self->hasSample_ ? IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), self->lux_) : nullptr;
+  return kIOReturnSuccess;
+}
+
+IOHIDEvent *PianoAlsService::copyCurrentEvent()
+{
+  IOHIDEvent *ev = nullptr;
+  workLoop_->runAction(&PianoAlsService::copyAction, this, &ev);
+  return ev;
+}
+
+IOHIDEvent *PianoAlsService::copyEvent(IOHIDEventType type, IOHIDEvent *, IOOptionBits)
+{
+  return type == kIOHIDEventTypeAmbientLightSensor ? copyCurrentEvent() : nullptr;
+}
+
+IOHIDEvent *PianoAlsService::copyMatchingEvent(OSDictionary *)
+{
+  return copyCurrentEvent();
+}
+
+IOReturn PianoAlsService::publishAction(OSObject *owner, void *arg0, void *, void *, void *)
+{
+  auto *self = static_cast<PianoAlsService *>(owner);
+  if (self->isInactive()) return kIOReturnOffline;
+  const uint32_t lux = uint32_t(uintptr_t(arg0));
+  self->lux_ = lux;
+  self->hasSample_ = true;
+  self->setProperty("CurrentLuxValue", uint64_t(lux), 32);
+  if (IOHIDEvent *ev = IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux)) {
+    self->dispatchEvent(ev, 0);
+    ev->release();
+  }
+  return kIOReturnSuccess;
+}
+
+void PianoAlsService::publishReading(uint32_t lux)
+{
+  workLoop_->runAction(&PianoAlsService::publishAction, this, reinterpret_cast<void *>(uintptr_t(lux)));
+}
+
+IOReturn PianoAlsService::clearAction(OSObject *owner, void *, void *, void *, void *)
+{
+  auto *self = static_cast<PianoAlsService *>(owner);
+  if (self->hasSample_) {
+    self->hasSample_ = false;
+    self->removeProperty("CurrentLuxValue");
+  }
+  return kIOReturnSuccess;
+}
+
+void PianoAlsService::clearReading()
+{
+  workLoop_->runAction(&PianoAlsService::clearAction, this);
+}
 
 // ------------------------------------------------------------------------------------------------------------ the service
 class PianoSensors : public IOService {
@@ -1208,6 +1419,7 @@ uint32_t PianoSensors::runStreams(uint64_t t, int state, int reason, const Piano
   const uint32_t asleep = __atomic_load_n(&gAsleep, __ATOMIC_ACQUIRE);
   if (state == SG_OFF && !gEngine->off) ss_off(gEngine);
   if (gEngine->off) {
+    stopAlsService();
     // The ports that carried a request are closed (the hub forgets their streams) only while the DSP may still be told: the strike
     // was ours or the charger's restart, the DSP is up without a fatal sign, the charger domain up again and PianoPower not asking
     // for quiet. A dead or dying DSP is never touched.
@@ -1244,6 +1456,7 @@ uint32_t PianoSensors::runStreams(uint64_t t, int state, int reason, const Piano
     note("streams: %s", asleep ? "system sleep: disabling them" : "awake");
   }
   ss_tick(gEngine);
+  syncAlsService();
   if (asleep && __atomic_load_n(&gAckDue, __ATOMIC_ACQUIRE)) {
     const bool idle = ss_idle(gEngine) != 0;
     if (!idle && t - sleepSince < kSleepWaitMs) return 20;

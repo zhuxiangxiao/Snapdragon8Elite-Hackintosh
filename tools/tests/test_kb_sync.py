@@ -72,7 +72,7 @@ class CheckKbSyncNegativeTests(unittest.TestCase):
                  'Subsystem / Feature | Status | Notes'),
                 ('README.zh-TW.md', '## 硬體支援與待辦', '子系統 / 功能 | 狀態 | 說明')):
             (self.repo / name).write_text(
-                f'# x\n\n{heading}\n\n| {header} |\n| --- | :---: | --- |\n'
+                f'# x ({self.TAG})\n\n{heading}\n\n| {header} |\n| --- | :---: | --- |\n'
                 f'| **A** | ✅ | a |\n| **B** | 🔧 | b |\n')
         self.git('add', '-A')
         self.git('commit', '-q', '-m', 'kb skeleton')
@@ -191,6 +191,14 @@ class CheckKbSyncNegativeTests(unittest.TestCase):
         self.assert_fails('readme-matrix')
         en.write_text(full.replace('| **A** | ✅ | a |', '| **A** | ⏳ | a |'))
         self.assert_fails('icon mismatch')
+
+    def test_stale_readme_release_tag_fails(self):
+        for name in ('README.md', 'README.en.md', 'README.zh-TW.md'):
+            p = self.repo / name
+            orig = p.read_text()
+            p.write_text(orig.replace(self.TAG, 'v0.7.0'))
+            self.assert_fails(f'readme-freshness: {name} does not mention latest release {self.TAG}')
+            p.write_text(orig)
 
     def test_duplicate_ids_fail(self):
         self.write('docs/kb/issues.json', {

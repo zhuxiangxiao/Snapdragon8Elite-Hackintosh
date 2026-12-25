@@ -91,6 +91,49 @@ def expected_extras(info):
             'ProcessType': 'Interactive', 'MachServices': {service: True}}
 
 
+def archive_cmio_extras(service):
+    """Deterministically encode CMIO launch extras as binary NSKeyedArchiver (verified via unarchive)."""
+    require(isinstance(service, str) and service, 'invalid Mach service name')
+    objects = ['$null']
+    # Reserve slot 1 for the root NSDictionary; slot 2 holds the shared NSDictionary class record.
+    objects.append(None)
+    cls_uid = plistlib.UID(len(objects))
+    objects.append({'$classes': ['NSDictionary', 'NSObject'], '$classname': 'NSDictionary'})
+
+    def add_val(value):
+        if isinstance(value, dict):
+            uid = plistlib.UID(len(objects))
+            objects.append(None)
+            keys = [add_val(k) for k in sorted(value)]
+            vals = [add_val(value[k]) for k in sorted(value)]
+            objects[uid.data] = {'$class': cls_uid, 'NS.keys': keys, 'NS.objects': vals}
+            return uid
+        require(type(value) in (str, bool), 'unsupported archive value type')
+        uid = plistlib.UID(len(objects))
+        objects.append(value)
+        return uid
+
+    payload = {
+        'LaunchEvents': {
+            'com.apple.cmio.registerassistantservice.system-extensions.matching': {
+                EXT: {'CMIOExtensionBundleIdentifier': EXT}
+            }
+        },
+        'ProcessType': 'Interactive',
+        'MachServices': {service: True},
+    }
+    keys = [add_val(k) for k in sorted(payload)]
+    vals = [add_val(payload[k]) for k in sorted(payload)]
+    objects[1] = {'$class': cls_uid, 'NS.keys': keys, 'NS.objects': vals}
+    blob = plistlib.dumps(
+        {'$archiver': 'NSKeyedArchiver', '$version': 100000, '$top': {'root': plistlib.UID(1)}, '$objects': objects},
+        fmt=plistlib.FMT_BINARY,
+        sort_keys=False,
+    )
+    require(unarchive(blob) == payload, 'encoded launch archive failed round-trip check')
+    return blob
+
+
 def load_capture(folder):
     """Every key is retained; unfamiliar schema or incomplete capture fails closed."""
     folder = Path(folder)
@@ -264,6 +307,83 @@ def prepare(folder, package, package_record):
             'preserved_fields': sorted(ENTRY_KEYS & set(e) - {p.split('/')[3] for p in changes}),
             'database_sha256': digest(tree[ROOT + '/db.plist'][0]),
             'files': {p: digest(data) for p, (data, _) in tree.items()}}}
+
+
+def prepare_linux_runtime(runtime_root, report, *, team_id=''):
+    """Deterministically bake a Linux zero-cert camera SystemExtension db.plist and staged tree (no private capture)."""
+    root = Path(runtime_root)
+    ext_rel_prefix = ORIGIN.removeprefix('/Applications/')
+    host_key = 'PianoCamera.app/Contents/MacOS/PianoCamera'
+    ext_key = ext_rel_prefix + '/Contents/MacOS/' + EXT
+    files_meta = report.get('files') or {}
+    require(host_key in files_meta and ext_key in files_meta, 'missing camera executable metadata in report.json')
+    host_rec, ext_rec = files_meta[host_key], files_meta[ext_key]
+    host_cdhash, ext_cdhash = host_rec.get('cdhash', ''), ext_rec.get('cdhash', '')
+    require(isinstance(host_cdhash, str) and HEX.fullmatch(host_cdhash), 'invalid host CDHash')
+    require(isinstance(ext_cdhash, str) and HEX.fullmatch(ext_cdhash), 'invalid extension CDHash')
+    bundle = root / ext_rel_prefix
+    info = read_plist((bundle / 'Contents/Info.plist').read_bytes(), 'signed Info.plist')
+    extras = expected_extras(info)
+    service = info['CMIOExtension']['CMIOExtensionMachServiceName']
+    require(info.get('CFBundleExecutable', EXT) == EXT, 'unexpected signed executable name')
+    version_keys = ('CFBundleShortVersionString', 'CFBundleVersion')
+    require(all(isinstance(info.get(key), str) and info[key] for key in version_keys), 'invalid signed bundle version')
+    executable = bundle / 'Contents/MacOS' / EXT
+    require(not executable.is_symlink() and executable.is_file(), 'missing extension executable')
+    require(digest(executable.read_bytes()) == ext_rec.get('sha256'), 'extension executable differs from report.json')
+    archive = archive_cmio_extras(service)
+    require(unarchive(archive) == extras, 'launch archive differs from signed package')
+    new_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f'unixnu-piano-camera-linux:{ext_cdhash}:{host_cdhash}')).upper()
+    new_parent = ROOT + '/' + new_id
+    new_path = new_parent + '/' + EXTNAME
+    db = {
+        'version': 1,
+        'developerMode': False,
+        'extensionPolicies': [],
+        'extensions': [{
+            'uniqueID': new_id,
+            'teamID': team_id,
+            'identifier': EXT,
+            'bundleVersion': {key: info[key] for key in version_keys},
+            'categories': ['com.apple.system_extension.cmio'],
+            'originPath': ORIGIN,
+            'container': {'bundlePath': APP},
+            'stagedBundleURL': {'relative': 'file://' + new_path},
+            'stagedCdhashes': {ext_cdhash: {'cputype': 16777228, 'cpusubtype': 0}},
+            'stagedCdhash': ext_cdhash,
+            'state': 'activated_enabled',
+            'references': [{'teamID': team_id, 'appIdentifier': HOST, 'appRef': 'file://' + APP + '/'}],
+            'additionalLaunchdPlistEntries': archive,
+        }],
+    }
+    tree = {}
+    root_modes = {ROOT: 0o755, ROOT + '/.staging': 0o755, new_parent: 0o755, new_path: 0o755}
+    for path in sorted(bundle.rglob('*')):
+        require(not path.is_symlink(), 'symlink in signed bundle')
+        rel_path = path.relative_to(bundle).as_posix()
+        dest = new_path + '/' + rel_path
+        if path.is_dir():
+            root_modes[dest] = 0o755
+        elif path.is_file():
+            data = path.read_bytes()
+            is_exec = rel_path == 'Contents/MacOS/' + EXT
+            tree[dest] = (data, 0o755 if is_exec else 0o644)
+    db_bytes = plistlib.dumps(db, fmt=plistlib.FMT_XML, sort_keys=False)
+    tree[ROOT + '/db.plist'] = (db_bytes, 0o644)
+    return {
+        'tree': tree,
+        'modes': root_modes,
+        'record': {
+            'format': 1,
+            'source': 'linux-runtime',
+            'team_id': team_id,
+            'unique_id': new_id,
+            'staged_cdhash': ext_cdhash,
+            'staged_path': new_path,
+            'database_sha256': digest(db_bytes),
+            'files': {p: digest(data) for p, (data, _) in sorted(tree.items())},
+        },
+    }
 
 
 def seed(mount, prepared):

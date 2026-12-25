@@ -1,5 +1,5 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 2aa4caa..a961ff0 100644
+index 2aa4caa..7aca458 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
 @@ -17,6 +17,7 @@
@@ -89,7 +89,7 @@ index 2aa4caa..a961ff0 100644
    }
    return TRUE;
  }
-@@ -543,6 +575,182 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
+@@ -543,6 +575,183 @@ DiagDraw (CONST CHAR16 *Text, UINTN Row)
    }
  }
  
@@ -231,7 +231,7 @@ index 2aa4caa..a961ff0 100644
 +// is unusable), and the board's DDR banks. Zero heap; the final map is the
 +// one taken before EBS.
 +STATIC VOID DarwinPublishAdoption (UINT64 TreeAddress, VOID *Map, UINTN MapSize, UINTN Stride,
-+                                   CONST CHAR8 *CommandLine,
++                                   CONST CHAR8 *CommandLine, UINT64 WindowBase,
 +                                   UINTN ExcludedOffset, UINTN OutsideOffset, UINTN DramBanksOffset,
 +                                   CONST DARWIN_MEM_PAIR *AdoptedHoles, UINTN AdoptedHoleCount,
 +                                   DARWIN_ABL_LIST *AblMemory, DARWIN_ABL_LIST *AblReserved) {
@@ -266,13 +266,14 @@ index 2aa4caa..a961ff0 100644
 +  DarwinMemFinalizeOutside (AblMemory->ranges, (unsigned)AblMemory->count,
 +                            AblReserved->ranges, (unsigned)AblReserved->count,
 +                            DarwinOutsidePilEnabled (CommandLine),
++                            (WindowBase >= DARWIN_REGION1_BASE) && DarwinOutsideKernelEnabled (CommandLine),
 +                            mAblRegions, (unsigned)region_count,
 +                            (UINT8 *)(UINTN)(TreeAddress + OutsideOffset), DARWIN_OUTSIDE_MAX_RUNS);
 +}
  STATIC
  EFI_STATUS
  AllocateWindow (KERNEL *Kernel, UINT64 *WindowSizeInOut, EFI_PHYSICAL_ADDRESS *Address)
-@@ -680,6 +888,11 @@ Boot (
+@@ -680,6 +889,11 @@ Boot (
    UINTN                           ExtraCount;
    UINTN                           ExtraIndex;
    UINT8                           ExtraProp[DARWIN_EXTRA_RAM_PROP_BYTES];
@@ -284,7 +285,7 @@ index 2aa4caa..a961ff0 100644
    UINT64                          PolicyAddress;
    DARWIN_BOOT_ARGS                *Args;
    EFI_MEMORY_DESCRIPTOR           *Map;
-@@ -747,15 +960,38 @@ Boot (
+@@ -747,15 +961,38 @@ Boot (
    AddonOffset = MAX_UINTN;
    PolicyOffset = MAX_UINTN;
    ExtraOffset = MAX_UINTN;
@@ -324,7 +325,7 @@ index 2aa4caa..a961ff0 100644
    if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
    if (WindowSize == 0) { WindowSize = WINDOW_SIZE; }
    if (Kernel.Base > MAX_UINT64 - WindowSize) { Status = EFI_LOAD_ERROR; goto Fail; }
-@@ -819,10 +1055,106 @@ Boot (
+@@ -819,10 +1056,106 @@ Boot (
    }
    Status = ReadBootVideo (Video);
    if (EFI_ERROR (Status)) { goto Fail; }
@@ -435,7 +436,7 @@ index 2aa4caa..a961ff0 100644
      unsigned Dropped = 0;
      UINTN Stage = ExtraRamStage (CommandLine);
      Status = GetMap (&Map, &Capacity, &MapSize, &Key, &Stride);
-@@ -885,6 +1217,9 @@ Boot (
+@@ -885,6 +1218,9 @@ Boot (
             DarwinExtraRamTotal (ExtraRuns, (unsigned)ExtraCount) >> 20, Address);
      DarwinExtraRamEncode (ExtraRuns, (unsigned)ExtraCount, ExtraProp);
    }
@@ -445,7 +446,7 @@ index 2aa4caa..a961ff0 100644
    ArgsAddress = ALIGN_VALUE (Address + Kernel.End - Kernel.Base, SIZE_16KB);
    TreeAddress = ArgsAddress + EFI_PAGE_SIZE;
    RamdiskAddress = ALIGN_VALUE (TreeAddress + TreeSize, EFI_PAGE_SIZE);
-@@ -910,6 +1245,15 @@ Boot (
+@@ -910,6 +1246,15 @@ Boot (
    Args->PhysicalBase = Address;
    Args->MemorySize = WindowSize;
    Args->MemorySizeActual = WindowSize;
@@ -461,10 +462,11 @@ index 2aa4caa..a961ff0 100644
    Args->TopOfKernelData = Address + Used;
    CopyMem (Args->Video, Video, sizeof (Video));
    Args->DeviceTree = Kernel.Base + TreeAddress - Address;
-@@ -974,6 +1318,24 @@ Boot (
+@@ -974,7 +1319,45 @@ Boot (
            READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
    DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
    DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
+-  for (Attempt = 0; Attempt < 3; Attempt++) {
 +  //
 +  // The live ABL device tree bounds what region0 memory may be adopted: parse
 +  // it into fixed arrays now (post-EBS there is no allocator). An absent or
@@ -477,21 +479,42 @@ index 2aa4caa..a961ff0 100644
 +    if (Fdt != NULL) {
 +      DarwinMemParseAblFdt (Fdt, (unsigned long long)FdtSize, &mAblMemory, &mAblReserved);
 +    }
-+    Print (L"DARWINBOOT: abl-fdt src=%a pa=0x%lx size=%u mem=%u rsv=%u ok=%u\n",
++    Print (L"DARWINBOOT: abl-fdt src=%a pa=0x%lx size=%u mem=%u rsv=%u ok=%u pil=%u kern=%u\n",
 +           FdtSource, (UINT64)(UINTN)Fdt, (UINT32)FdtSize,
 +           (UINT32)mAblMemory.count, (UINT32)mAblReserved.count,
-+           (UINT32)(mAblMemory.valid && mAblReserved.valid));
++           (UINT32)(mAblMemory.valid && mAblReserved.valid),
++           (UINT32)DarwinOutsidePilEnabled (CommandLine),
++           (UINT32)((Address >= DARWIN_REGION1_BASE) && DarwinOutsideKernelEnabled (CommandLine)));
++    // Read-only diagnostics: the non-reclaimable descriptors held inside
++    // [0xBD980000, 0xD8000000) (at most 12 lines), first-hand evidence for
++    // unlocking the DXE_Heap region on the next real-machine pass.
++    {
++      UINTN HoldPrinted = 0;
++      for (Index = 0; (Index + Stride <= MapSize) && (HoldPrinted < 12); Index += Stride) {
++        CONST EFI_MEMORY_DESCRIPTOR *D = (CONST EFI_MEMORY_DESCRIPTOR *)((CONST UINT8 *)Map + Index);
++        UINT64 S, E;
++        if ((D->NumberOfPages == 0) || (D->NumberOfPages > ((MAX_UINT64 - D->PhysicalStart) >> EFI_PAGE_SHIFT))) { continue; }
++        S = D->PhysicalStart;
++        E = S + ((UINT64)D->NumberOfPages << EFI_PAGE_SHIFT);
++        if ((E <= 0xbd980000ULL) || (S >= 0xd8000000ULL)) { continue; }
++        if (!DarwinMemReclaimableEfiType (D->Type, D->Attribute)) {
++          Print (L"DARWINBOOT: r0-hold 0x%lx+0x%lx type=%u attr=0x%lx\n", S, E - S, (UINT32)D->Type, (UINT64)D->Attribute);
++          HoldPrinted++;
++        }
++      }
++    }
 +  }
 +
-   for (Attempt = 0; Attempt < 3; Attempt++) {
++  for (Attempt = 0; Attempt < 16; Attempt++) {
      MapSize = Capacity;
      Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
-@@ -983,6 +1345,24 @@ Boot (
+     if (EFI_ERROR (Status)) {
+@@ -983,6 +1366,24 @@ Boot (
      }
      Status = gBS->ExitBootServices (mImage, Key);
      if (!EFI_ERROR (Status)) {
 +      if (AdoptedWindow) {
-+        DarwinPublishAdoption (TreeAddress, Map, MapSize, Stride, CommandLine,
++        DarwinPublishAdoption (TreeAddress, Map, MapSize, Stride, CommandLine, Address,
 +                               ExcludedOffset, OutsideOffset, DramBanksOffset,
 +                               mAdoptedHoles, mAdoptedHoleCount,
 +                               &mAblMemory, &mAblReserved);
@@ -511,7 +534,7 @@ index 2aa4caa..a961ff0 100644
        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
        CpuDeadLoop ();
      }
-@@ -999,7 +1379,16 @@ Fail:
+@@ -999,7 +1400,16 @@ Fail:
    if (Policies != NULL) { FreePool (Policies); }
    if (TreePath != NULL) { FreePool (TreePath); }
    if (Map != NULL) { FreePool (Map); }
@@ -561,10 +584,10 @@ index a7a55c2..2d34e4a 100644
  ASM_FUNC(DarwinEnter)
 diff --git a/DarwinBootPkg/Driver/MemoryAdoption.h b/DarwinBootPkg/Driver/MemoryAdoption.h
 new file mode 100644
-index 0000000..1cc3335
+index 0000000..9b6d1be
 --- /dev/null
 +++ b/DarwinBootPkg/Driver/MemoryAdoption.h
-@@ -0,0 +1,871 @@
+@@ -0,0 +1,975 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#ifndef DARWINBOOT_MEMORY_ADOPTION_H
 +#define DARWINBOOT_MEMORY_ADOPTION_H
@@ -625,12 +648,13 @@ index 0000000..1cc3335
 +
 +// Region0's static black list: the boot artifacts and firmware carves the
 +// board never adopts. Ascending, disjoint, and each entry ends at or before
-+// the next begins. Entry 4's upper bound is locked to 0xbd980000: it seals
++// the next begins. Entry 2's upper bound is locked to 0xbd980000: it seals
 +// the 320 KiB overlap with the DXE_Heap start at 0xbd930000.
-+static const DARWIN_MEM_RANGE DarwinPianoRegion0Blacklist[8] = {
++// pil-tail (0x9ee00000..0xa3400000, 70 MiB) is merged into entry 1 because
++// PianoDspMemory.h dedicates it to PianoSensors, PianoAudio, and PianoCdsp.
++static const DARWIN_MEM_RANGE DarwinPianoRegion0Blacklist[7] = {
 +  {0x80000000ULL, 0x89e00000ULL},    // Gunyah / AOP / SMEM / QDSS / dsm
-+  {0x9b000000ULL, 0x9ee00000ULL},    // subsystem carves: ipa/zap/camera/video/cvp/cdsp/soccp
-+  {0xa3400000ULL, 0xa7000000ULL},    // ramoops + Display_Demura
++  {0x9b000000ULL, 0xa7000000ULL},    // subsystem carves + pil-tail (DSP) + ramoops + Display_Demura
 +  {0xb8000000ULL, 0xbd980000ULL},    // xbl_ramdump + ADSP/SLPI (DXE_Heap overlap sealed)
 +  {0xd4e00000ULL, 0xd4f00000ULL},    // hwfence
 +  {0xd7f00000ULL, 0xd8000000ULL},    // Piano_Log
@@ -647,13 +671,23 @@ index 0000000..1cc3335
 +
 +// The opt-in PIL-reserved whitelist (piano-outside-pil=1): adopted only when
 +// the ABL names them, the black list misses them, and the final map is full
-+// EfiReservedMemoryType without EFI_MEMORY_RUNTIME. They fill the gaps the
-+// black list leaves between entry 1 and 2 (modem) and between 2 and 3
-+// (pil-tail).
-+static const DARWIN_MEM_PAIR DarwinPianoPilCandidates[2] = {
-+  {0x89e00000ULL, 0x11200000ULL},    // modem, 274 MiB
-+  {0x9ee00000ULL, 0x4600000ULL}      // pil-tail, 70 MiB
++// EfiReservedMemoryType without EFI_MEMORY_RUNTIME. Only modem remains
++// eligible; pil-tail (0x9ee00000..0xa3400000) is blacklisted for DSP DMA.
++static const DARWIN_MEM_PAIR DarwinPianoPilCandidates[1] = {
++  {0x89e00000ULL, 0x11200000ULL}     // modem, 274 MiB
 +};
++
++// The post-EBS reclaimable "Kernel" region (piano-outside-kernel=1, default 1
++// under an adopted window; opt-out via piano-outside-kernel=0): pianoPkg's
++// MemoryMapLib.c marks 0xA8000000 + 256 MiB as EfiReservedMemoryType for
++// Android boot.img staging. Under an adopted window (Address >= Region 1),
++// DarwinBoot copies every payload into Region 1 before ExitBootServices, so
++// nothing accesses 0xA8000000..0xB8000000 after EBS. Adopted only when ABL
++// /memory covers it, neither active ABL /reserved-memory nor the static black
++// list overlaps it, and the final UEFI map covers it wholly with non-runtime
++// EfiReservedMemoryType or reclaimable descriptors.
++#define DARWIN_KERNEL_REGION_BASE 0xa8000000ULL
++#define DARWIN_KERNEL_REGION_END  0xb8000000ULL
 +
 +// EFI memory types and attributes the adoption check knows.
 +#define DARWIN_EFI_RESERVED_MEMORY_TYPE   0u
@@ -724,6 +758,34 @@ index 0000000..1cc3335
 +      if (value < 1000000ULL) { value = value * 10ULL + (unsigned long long)(tok[i] - '0'); }
 +    }
 +    enabled = (digits && value != 0) ? 1 : 0;
++  }
++  return enabled;
++}
++
++// piano-outside-kernel=: the default is 1 (the post-EBS reclaimable Kernel
++// region is adopted under an adopted window unless turned off); the last
++// occurrence wins. A valid decimal value sets it (nonzero -> 1, 0 -> 0); a
++// non-number fails closed to 0. NULL returns 1.
++static inline int DarwinOutsideKernelEnabled(const char *cmdline) {
++  static const char Key[] = "piano-outside-kernel=";
++  const unsigned long long KeyLen = sizeof(Key) - 1;
++  int enabled = 1;
++  if (cmdline == NULL) { return 1; }
++  for (const char *p = cmdline; *p != '\0'; ) {
++    while (*p == ' ') { p++; }
++    const char *tok = p;
++    while (*p != '\0' && *p != ' ') { p++; }
++    const unsigned long long toklen = (unsigned long long)(p - tok);
++    if (toklen <= KeyLen || !DarwinMemKeyMatches(tok, Key, KeyLen)) { continue; }
++    unsigned long long value = 0;
++    int digits = 0;
++    unsigned long long i;
++    for (i = KeyLen; i < toklen; i++) {
++      if (tok[i] < '0' || tok[i] > '9') { break; }
++      digits = 1;
++      if (value < 1000000ULL) { value = value * 10ULL + (unsigned long long)(tok[i] - '0'); }
++    }
++    enabled = digits ? (value != 0 ? 1 : 0) : 0;
 +  }
 +  return enabled;
 +}
@@ -817,28 +879,31 @@ index 0000000..1cc3335
 +// touches; FALSE on overflow -- the count is left untouched).
 +static inline int DarwinMemSubtract(DARWIN_MEM_RANGE *cand, unsigned *count, unsigned max,
 +                                    unsigned long long base, unsigned long long end) {
++  DARWIN_MEM_RANGE tmp[DARWIN_OUTSIDE_MAX_RUNS * 2];
++  unsigned cap = (max < DARWIN_OUTSIDE_MAX_RUNS * 2) ? max : (DARWIN_OUTSIDE_MAX_RUNS * 2);
 +  unsigned write = 0;
 +  unsigned i;
 +  for (i = 0; i < *count; i++) {
 +    DARWIN_MEM_RANGE piece = cand[i];
 +    if (piece.end <= base || piece.base >= end) {
-+      if (write >= max) { return 0; }
-+      cand[write++] = piece;
++      if (write >= cap) { return 0; }
++      tmp[write++] = piece;
 +      continue;
 +    }
 +    if (piece.base < base) {
-+      if (write >= max) { return 0; }
-+      cand[write].base = piece.base;
-+      cand[write].end = base;
++      if (write >= cap) { return 0; }
++      tmp[write].base = piece.base;
++      tmp[write].end = base;
 +      write++;
 +    }
 +    if (piece.end > end) {
-+      if (write >= max) { return 0; }
-+      cand[write].base = end;
-+      cand[write].end = piece.end;
++      if (write >= cap) { return 0; }
++      tmp[write].base = end;
++      tmp[write].end = piece.end;
 +      write++;
 +    }
 +  }
++  for (i = 0; i < write; i++) { cand[i] = tmp[i]; }
 +  *count = write;
 +  return 1;
 +}
@@ -887,13 +952,16 @@ index 0000000..1cc3335
 +// merged; at most max_pairs (base, size) pairs are little-endian encoded
 +// into out (the caller's DARWIN_OUTSIDE_PROP_BYTES buffer), the tail zeroed.
 +// On overflow nothing is written and 0 is returned. allow_pil adds the two
-+// PIL-reserved candidates when the ABL names them, the black list misses
-+// them, and the final map is full EfiReservedMemoryType without
-+// EFI_MEMORY_RUNTIME. Zero heap, in place, after EBS.
++// PIL-reserved candidates when the ABL names them, no active ABL
++// /reserved-memory overlaps them, the black list misses them, and the final
++// map is full EfiReservedMemoryType without EFI_MEMORY_RUNTIME. allow_kernel
++// adds the post-EBS reclaimable Kernel region under the same four-way
++// intersection (non-runtime reserved or reclaimable map entries only). Zero
++// heap, in place, after EBS.
 +static inline unsigned
 +DarwinMemFinalizeOutside(const DARWIN_MEM_RANGE *abl_memory, unsigned abl_memory_count,
 +                         const DARWIN_MEM_RANGE *abl_reserved, unsigned abl_reserved_count,
-+                         int allow_pil,
++                         int allow_pil, int allow_kernel,
 +                         const DARWIN_EFI_REGION *map, unsigned map_count,
 +                         unsigned char *out, unsigned max_pairs) {
 +  DARWIN_MEM_RANGE cand[DARWIN_OUTSIDE_MAX_RUNS * 2];
@@ -941,6 +1009,7 @@ index 0000000..1cc3335
 +      unsigned long long base = DarwinPianoPilCandidates[i].base;
 +      unsigned long long end = base + DarwinPianoPilCandidates[i].size;
 +      int ok = DarwinMemCovered(abl_memory, abl_memory_count, base, end) &&
++               !DarwinMemOverlaps(abl_reserved, abl_reserved_count, base, end) &&
 +               !DarwinMemOverlaps(DarwinPianoRegion0Blacklist,
 +                                  (unsigned)(sizeof(DarwinPianoRegion0Blacklist) / sizeof(DarwinPianoRegion0Blacklist[0])),
 +                                  base, end);
@@ -974,6 +1043,51 @@ index 0000000..1cc3335
 +      } else if (ok) {
 +        goto zero;
 +      }
++    }
++  }
++
++  // The post-EBS reclaimable Kernel region: the same four-way fail-closed
++  // intersection (ABL /memory covers it, no active ABL /reserved-memory, no
++  // static black list, final map wholly non-runtime reserved or reclaimable).
++  // It joins the sorted set whole after the walk below, like the PIL candidates.
++  if (allow_kernel) {
++    unsigned long long base = DARWIN_KERNEL_REGION_BASE;
++    unsigned long long end = DARWIN_KERNEL_REGION_END;
++    int ok = DarwinMemCovered(abl_memory, abl_memory_count, base, end) &&
++             !DarwinMemOverlaps(abl_reserved, abl_reserved_count, base, end) &&
++             !DarwinMemOverlaps(DarwinPianoRegion0Blacklist,
++                                (unsigned)(sizeof(DarwinPianoRegion0Blacklist) / sizeof(DarwinPianoRegion0Blacklist[0])),
++                                base, end);
++    if (ok) {
++      // Full coverage by non-runtime reserved or reclaimable entries only.
++      cursor = base;
++      while (cursor < end && ok) {
++        int present = 0;
++        unsigned long long next = end;
++        for (m = 0; m < map_count; m++) {
++          const DARWIN_EFI_REGION *d = &map[m];
++          unsigned long long start, dend;
++          if (d->size == 0) { continue; }
++          start = d->base;
++          dend = start + d->size;
++          if (dend <= cursor || start >= end) { continue; }
++          if (start > cursor) { if (start < next) { next = start; } continue; }
++          present = 1;
++          if (d->attr & DARWIN_EFI_MEMORY_RUNTIME ||
++              (d->type != DARWIN_EFI_RESERVED_MEMORY_TYPE && !DarwinMemReclaimableEfiType(d->type, d->attr))) { ok = 0; break; }
++          if (dend < next) { next = dend; }
++        }
++        if (!ok) { break; }
++        if (!present || next <= cursor) { ok = 0; break; }   // a gap: not fully covered
++        cursor = next;
++      }
++    }
++    if (ok && pil_n < DARWIN_OUTSIDE_MAX_RUNS) {
++      pil[pil_n].base = base;
++      pil[pil_n].end = end;
++      pil_n++;
++    } else if (ok) {
++      goto zero;
 +    }
 +  }
 +
@@ -1307,6 +1421,15 @@ index 0000000..1cc3335
 +// non-reusable or no-map /reserved-memory children). Android-only reusable CMA
 +// pools (reusable without no-map) are not added to reserved so macOS can adopt
 +// them subject to the static blacklist, UEFI post-EBS map, and XNU probe.
++// A child node's status property value: "disabled" (trailing NULs trimmed)
++// marks the carveout inactive, so it is not collected as ABL /reserved-memory.
++static inline int
++DarwinMemFdtStatusDisabled(const unsigned char *data, unsigned len) {
++  static const unsigned char Disabled[8] = { 'd', 'i', 's', 'a', 'b', 'l', 'e', 'd' };
++  while (len > 0u && data[len - 1u] == 0) { len--; }
++  return len == 8u && DarwinMemBytesEqual(data, Disabled, 8ULL);
++}
++
 +// Fail-closed (returns 0 with valid=0) on any structural error or empty memory.
 +static inline int
 +DarwinMemParseAblFdt(const unsigned char *fdt, unsigned long long max_bytes,
@@ -1316,6 +1439,7 @@ index 0000000..1cc3335
 +  unsigned roles[DARWIN_ABL_MAX_DEPTH];
 +  int saw_end = 0;
 +  int child_has_reg = 0, child_reusable = 0, child_no_map = 0;
++  int child_disabled = 0;
 +  unsigned child_reg_off = 0, child_reg_len = 0;
 +  const unsigned char *strings;
 +
@@ -1376,6 +1500,7 @@ index 0000000..1cc3335
 +        child_has_reg = 0;
 +        child_reusable = 0;
 +        child_no_map = 0;
++        child_disabled = 0;
 +        child_reg_off = 0;
 +        child_reg_len = 0;
 +      } else if (depth == 1u && DarwinMemFdtNameIsMemory(fdt + name_start, (unsigned long long)name_len)) {
@@ -1412,6 +1537,8 @@ index 0000000..1cc3335
 +          child_reusable = 1;
 +        } else if (DarwinMemFdtPropEq(strings, size_strings, nameoff, "no-map", 7u)) {
 +          child_no_map = 1;
++        } else if (DarwinMemFdtPropEq(strings, size_strings, nameoff, "status", 7u)) {
++          child_disabled = DarwinMemFdtStatusDisabled(fdt + pos, len);
 +        }
 +      }
 +      pos += padded;
@@ -1420,7 +1547,7 @@ index 0000000..1cc3335
 +    if (tag == 0x2u) {                                   // FDT_END_NODE
 +      if (depth == 0) { return 0; }
 +      if (depth == 3u && roles[2] == 2u && child_has_reg) {
-+        if (child_no_map || !child_reusable) {
++        if (!child_disabled && (child_no_map || !child_reusable)) {
 +          if (!DarwinMemFdtAddReg(fdt, child_reg_off, child_reg_len, reserved)) { return 0; }
 +        }
 +      }
@@ -1456,10 +1583,10 @@ index 40725cc..091f471 100644
  // window every board ran with before the bound was raised.
 diff --git a/Test/memory-adoption.c b/Test/memory-adoption.c
 new file mode 100644
-index 0000000..05f8eb2
+index 0000000..c209546
 --- /dev/null
 +++ b/Test/memory-adoption.c
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,769 @@
 +// SPDX-License-Identifier: BSD-2-Clause-Patent
 +#include <assert.h>
 +#include <stdio.h>
@@ -1514,7 +1641,7 @@ index 0000000..05f8eb2
 +static void testBlacklist(void) {
 +  const unsigned n = (unsigned)(sizeof(DarwinPianoRegion0Blacklist) / sizeof(DarwinPianoRegion0Blacklist[0]));
 +  unsigned i;
-+  assert(n == 8);
++  assert(n == 7);
 +  for (i = 0; i < n; i++) {
 +    const DARWIN_MEM_RANGE *r = &DarwinPianoRegion0Blacklist[i];
 +    assert(r->base >= DARWIN_REGION0_BASE && r->end <= DARWIN_REGION0_END);
@@ -1524,13 +1651,16 @@ index 0000000..05f8eb2
 +      assert(DarwinPianoRegion0Blacklist[i - 1].end <= r->base);   // ascending, disjoint
 +    }
 +  }
-+  // The ADSP boundary: entry 4's upper bound is locked to 0xbd980000, sealing
++  // The ADSP boundary: entry 2's upper bound is locked to 0xbd980000, sealing
 +  // the 320 KiB overlap with the DXE_Heap start at 0xbd930000.
-+  assert(DarwinPianoRegion0Blacklist[3].base == 0xb8000000ULL);
-+  assert(DarwinPianoRegion0Blacklist[3].end == 0xbd980000ULL);
-+  assert(0xbd930000ULL >= DarwinPianoRegion0Blacklist[3].base);
-+  assert(0xbd980000ULL <= DarwinPianoRegion0Blacklist[3].end);
++  assert(DarwinPianoRegion0Blacklist[2].base == 0xb8000000ULL);
++  assert(DarwinPianoRegion0Blacklist[2].end == 0xbd980000ULL);
++  assert(0xbd930000ULL >= DarwinPianoRegion0Blacklist[2].base);
++  assert(0xbd980000ULL <= DarwinPianoRegion0Blacklist[2].end);
 +  assert(0xbd980000ULL - 0xbd930000ULL == 0x50000ULL);            // 320 KiB
++  // pil-tail (0x9ee00000..0xa3400000) is sealed inside entry 1 for DSP DMA.
++  assert(DarwinPianoRegion0Blacklist[1].base <= 0x9ee00000ULL);
++  assert(DarwinPianoRegion0Blacklist[1].end >= 0xa3400000ULL);
 +}
 +
 +static void testDynamicAdoptedWindow(void) {
@@ -1724,6 +1854,14 @@ index 0000000..05f8eb2
 +  assert(DarwinOutsidePilEnabled("piano-outside-pil=1"));
 +  assert(DarwinOutsidePilEnabled("piano-outside-pil=2"));
 +  assert(DarwinOutsidePilEnabled("x piano-outside-pil=0 y piano-outside-pil=1"));
++  // piano-outside-kernel=: default 1; last occurrence wins; non-number fails closed.
++  assert(DarwinOutsideKernelEnabled(NULL));
++  assert(DarwinOutsideKernelEnabled(""));
++  assert(!DarwinOutsideKernelEnabled("piano-outside-kernel=0"));
++  assert(!DarwinOutsideKernelEnabled("piano-outside-kernel=abc"));
++  assert(DarwinOutsideKernelEnabled("piano-outside-kernel=1"));
++  assert(DarwinOutsideKernelEnabled("x piano-outside-kernel=0 y piano-outside-kernel=1"));
++  assert(!DarwinOutsideKernelEnabled("x piano-outside-kernel=1 y piano-outside-kernel=0"));
 +}
 +
 +static void testFinalizeOutside(void) {
@@ -1733,7 +1871,7 @@ index 0000000..05f8eb2
 +
 +  // Default: the four conventional fragments, 948.5 MiB; the two PIL
 +  // candidates stay out (EfiReservedMemoryType is not reclaimable).
-+  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, TestMap, TESTMAP_COUNT,
++  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, 0, TestMap, TESTMAP_COUNT,
 +                                   out, DARWIN_OUTSIDE_MAX_RUNS);
 +  assert(count == 4);
 +  assert(pair_total_from_out(out, count) == 948 * MiB + HALF_MiB);
@@ -1748,17 +1886,20 @@ index 0000000..05f8eb2
 +    assert(p.base + p.size <= 0xbd930000ULL || p.base >= 0xbd980000ULL);
 +  }
 +
-+  // piano-outside-pil=1: modem (274 MiB) + pil-tail (70 MiB) join, 1292.5 MiB.
-+  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 1, TestMap, TESTMAP_COUNT,
++  // piano-outside-pil=1: modem (274 MiB) joins, 1222.5 MiB; pil-tail (70 MiB) stays blacklisted for DSP DMA.
++  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 1, 0, TestMap, TESTMAP_COUNT,
 +                                   out, DARWIN_OUTSIDE_MAX_RUNS);
-+  assert(count == 6);
-+  assert(pair_total_from_out(out, count) == 1292 * MiB + HALF_MiB);
++  assert(count == 5);
++  assert(pair_total_from_out(out, count) == 1222 * MiB + HALF_MiB);
 +  assert(read_pair(out, 0).base == 0x89e00000ULL && read_pair(out, 0).size == 0x11200000ULL);
-+  assert(read_pair(out, 1).base == 0x9ee00000ULL && read_pair(out, 1).size == 0x4600000ULL);
++  for (i = 0; i < count; i++) {
++    DARWIN_MEM_PAIR p = read_pair(out, i);
++    assert(p.base + p.size <= 0x9ee00000ULL || p.base >= 0xa3400000ULL);
++  }
 +
 +  // Missing FDT (/memory empty): fail closed, zero runs, zeroed buffer.
 +  memset(out, 0xa5, sizeof(out));
-+  count = DarwinMemFinalizeOutside(NULL, 0, NULL, 0, 1, TestMap, TESTMAP_COUNT,
++  count = DarwinMemFinalizeOutside(NULL, 0, NULL, 0, 1, 0, TestMap, TESTMAP_COUNT,
 +                                   out, DARWIN_OUTSIDE_MAX_RUNS);
 +  assert(count == 0);
 +  for (i = 0; i < sizeof(out); i++) { assert(out[i] == 0); }
@@ -1771,7 +1912,7 @@ index 0000000..05f8eb2
 +      {0xd4f00000ULL, 0x3000000ULL, DARWIN_EFI_CONVENTIONAL_MEMORY, 0},
 +      {0xe3800000ULL, 0x10000000ULL, DARWIN_EFI_CONVENTIONAL_MEMORY, 0}
 +    };
-+    count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, runtime_map,
++    count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, 0, runtime_map,
 +                                     (unsigned)(sizeof(runtime_map) / sizeof(runtime_map[0])),
 +                                     out, DARWIN_OUTSIDE_MAX_RUNS);
 +    assert(count == 3);
@@ -1783,10 +1924,131 @@ index 0000000..05f8eb2
 +    const DARWIN_MEM_RANGE reserved[] = {
 +      {0xe3800000ULL, 0xf3800000ULL}
 +    };
-+    count = DarwinMemFinalizeOutside(AblMemory, 1, reserved, 1, 0, TestMap, TESTMAP_COUNT,
++    count = DarwinMemFinalizeOutside(AblMemory, 1, reserved, 1, 0, 0, TestMap, TESTMAP_COUNT,
 +                                     out, DARWIN_OUTSIDE_MAX_RUNS);
 +    assert(count == 3);
 +    assert(pair_total_from_out(out, count) == 692 * MiB + HALF_MiB);   // 948.5 - 256
++  }
++}
++
++// End-to-end arithmetic over the real pianoPkg MemoryMapLib.c Region 0
++// layout: PIL_Reserved 0x89E00000+274 MiB and 0x9EE00000+70 MiB are
++// EfiReserved; the 16 MiB boot FD window 0xA7000000..0xA8000000 is BsData
++// except 4 KiB Info_Blk + 32 KiB Log_Buffer RtData(6); the 256 MiB Kernel
++// staging window 0xA8000000..0xB8000000 is EfiReserved; the 256 MiB CMA pool
++// 0xE3800000..0xF3800000 is Conventional. This reproduces the v0.7.2 live
++// 272 MiB (FD 15.96 MiB + CMA 256 MiB) and prices the opt-in candidates.
++static void testPianoRealMemoryMap(void) {
++  const DARWIN_EFI_REGION piano_map[] = {
++    {0x89e00000ULL, 0x11200000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, 0},   // PIL_Reserved modem
++    {0x9ee00000ULL, 0x4600000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, 0},    // PIL_Reserved tail
++    {0xa7000000ULL, 0x1000ULL, 6u, 0},                                    // FD Info_Blk RtData
++    {0xa7001000ULL, 0xff7000ULL, DARWIN_EFI_BOOT_SERVICES_DATA, 0},       // FD body BsData
++    {0xa7ff8000ULL, 0x8000ULL, 6u, 0},                                    // FD Log_Buffer RtData
++    {0xa8000000ULL, 0x10000000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, 0},   // Kernel staging
++    {0xe3800000ULL, 0x10000000ULL, DARWIN_EFI_CONVENTIONAL_MEMORY, 0}     // CMA pool
++  };
++  const unsigned piano_map_count = (unsigned)(sizeof(piano_map) / sizeof(piano_map[0]));
++  unsigned char out[DARWIN_OUTSIDE_PROP_BYTES];
++  unsigned count, i;
++  // 272 MiB - 36 KiB: FD body (16 MiB - 4 KiB - 32 KiB RtData) + CMA 256 MiB.
++  const unsigned long long base_bytes = 272 * MiB - 0x9000ULL;
++
++  // piano-outside-kernel=0: the v0.7.2 live result, fail closed on the
++  // EfiReserved Kernel window and the two EfiReserved PIL candidates.
++  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, 0, piano_map, piano_map_count,
++                                   out, DARWIN_OUTSIDE_MAX_RUNS);
++  assert(count == 2);
++  assert(pair_total_from_out(out, count) == base_bytes);
++  assert(read_pair(out, 0).base == 0xa7001000ULL && read_pair(out, 0).size == 0xff7000ULL);
++  assert(read_pair(out, 1).base == 0xe3800000ULL && read_pair(out, 1).size == 0x10000000ULL);
++
++  // piano-outside-kernel=1: +256 MiB Kernel staging window, 528 MiB - 36 KiB.
++  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, 1, piano_map, piano_map_count,
++                                   out, DARWIN_OUTSIDE_MAX_RUNS);
++  assert(count == 3);
++  assert(pair_total_from_out(out, count) == base_bytes + 256 * MiB);
++  assert(read_pair(out, 1).base == 0xa8000000ULL && read_pair(out, 1).size == 0x10000000ULL);
++
++  // piano-outside-pil=1 piano-outside-kernel=1: +274 MiB modem PIL + 256 MiB Kernel = +530 MiB
++  // (802 MiB - 36 KiB), all four runs sorted ascending; pil-tail (70 MiB) stays blacklisted.
++  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 1, 1, piano_map, piano_map_count,
++                                   out, DARWIN_OUTSIDE_MAX_RUNS);
++  assert(count == 4);
++  assert(pair_total_from_out(out, count) == base_bytes + 530 * MiB);
++  assert(read_pair(out, 0).base == 0x89e00000ULL && read_pair(out, 0).size == 0x11200000ULL);
++  assert(read_pair(out, 1).base == 0xa7001000ULL && read_pair(out, 1).size == 0xff7000ULL);
++  assert(read_pair(out, 2).base == 0xa8000000ULL && read_pair(out, 2).size == 0x10000000ULL);
++  assert(read_pair(out, 3).base == 0xe3800000ULL && read_pair(out, 3).size == 0x10000000ULL);
++  for (i = 0; i < count; i++) {
++    DARWIN_MEM_PAIR p = read_pair(out, i);
++    assert(p.base + p.size <= 0x9ee00000ULL || p.base >= 0xa3400000ULL);
++  }
++
++  // An active ABL /reserved-memory over the modem candidate rejects it alone;
++  // the FD body, Kernel and CMA runs survive (528 MiB - 36 KiB), and pil-tail stays blacklisted.
++  {
++    const DARWIN_MEM_RANGE reserved[] = { {0x89e00000ULL, 0x9b000000ULL} };
++    count = DarwinMemFinalizeOutside(AblMemory, 1, reserved, 1, 1, 1, piano_map, piano_map_count,
++                                     out, DARWIN_OUTSIDE_MAX_RUNS);
++    assert(count == 3);
++    assert(pair_total_from_out(out, count) == base_bytes + 256 * MiB);
++    for (i = 0; i < count; i++) {
++      DARWIN_MEM_PAIR p = read_pair(out, i);
++      assert(p.base != 0x89e00000ULL);
++      assert(p.base + p.size <= 0x9ee00000ULL || p.base >= 0xa3400000ULL);
++    }
++    assert(read_pair(out, 0).base == 0xa7001000ULL);
++  }
++
++  // An active ABL /reserved-memory over the Kernel window rejects it alone;
++  // the modem PIL candidate, FD body and CMA survive (546 MiB - 36 KiB).
++  {
++    const DARWIN_MEM_RANGE reserved[] = { {0xa8000000ULL, 0xb8000000ULL} };
++    count = DarwinMemFinalizeOutside(AblMemory, 1, reserved, 1, 1, 1, piano_map, piano_map_count,
++                                     out, DARWIN_OUTSIDE_MAX_RUNS);
++    assert(count == 3);
++    assert(pair_total_from_out(out, count) == base_bytes + 274 * MiB);
++    for (i = 0; i < count; i++) { assert(read_pair(out, i).base != 0xa8000000ULL); }
++  }
++
++  // EFI_MEMORY_RUNTIME anywhere in the Kernel window fails the whole region
++  // closed: only the FD body and CMA remain (272 MiB - 36 KiB).
++  {
++    const DARWIN_EFI_REGION runtime_kernel[] = {
++      {0x89e00000ULL, 0x11200000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, 0},
++      {0x9ee00000ULL, 0x4600000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, 0},
++      {0xa7000000ULL, 0x1000ULL, 6u, 0},
++      {0xa7001000ULL, 0xff7000ULL, DARWIN_EFI_BOOT_SERVICES_DATA, 0},
++      {0xa7ff8000ULL, 0x8000ULL, 6u, 0},
++      {0xa8000000ULL, 0x10000000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, DARWIN_EFI_MEMORY_RUNTIME},
++      {0xe3800000ULL, 0x10000000ULL, DARWIN_EFI_CONVENTIONAL_MEMORY, 0}
++    };
++    count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, 1, runtime_kernel,
++                                     (unsigned)(sizeof(runtime_kernel) / sizeof(runtime_kernel[0])),
++                                     out, DARWIN_OUTSIDE_MAX_RUNS);
++    assert(count == 2);
++    assert(pair_total_from_out(out, count) == base_bytes);
++  }
++
++  // An RtData(6) segment inside the Kernel window fails the whole region
++  // closed as well (272 MiB - 36 KiB).
++  {
++    const DARWIN_EFI_REGION rtdata_kernel[] = {
++      {0x89e00000ULL, 0x11200000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, 0},
++      {0x9ee00000ULL, 0x4600000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, 0},
++      {0xa7000000ULL, 0x1000ULL, 6u, 0},
++      {0xa7001000ULL, 0xff7000ULL, DARWIN_EFI_BOOT_SERVICES_DATA, 0},
++      {0xa7ff8000ULL, 0x8000ULL, 6u, 0},
++      {0xa8000000ULL, 0x1000000ULL, 6u, 0},                                // RtData inside Kernel
++      {0xa9000000ULL, 0xf000000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, 0},
++      {0xe3800000ULL, 0x10000000ULL, DARWIN_EFI_CONVENTIONAL_MEMORY, 0}
++    };
++    count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, 1, rtdata_kernel,
++                                     (unsigned)(sizeof(rtdata_kernel) / sizeof(rtdata_kernel[0])),
++                                     out, DARWIN_OUTSIDE_MAX_RUNS);
++    assert(count == 2);
++    assert(pair_total_from_out(out, count) == base_bytes);
 +  }
 +}
 +
@@ -1827,12 +2089,11 @@ index 0000000..05f8eb2
 +
 +// Out-of-order EFI_MEMORY_RUNTIME sub-segment: a runtime sub-entry listed
 +// before the covering reserved entry. The atomic-shrink walk rejects the
-+// modem candidate whole and keeps the clean pil-tail candidate.
++// modem candidate whole; pil-tail remains blacklisted for DSP DMA.
 +static void testPilOutOfOrderRuntime(void) {
 +  unsigned char out[DARWIN_OUTSIDE_PROP_BYTES];
 +  unsigned count;
 +  unsigned i;
-+  int saw_pil_tail = 0;
 +  const DARWIN_EFI_REGION map[] = {
 +    {0x8a200000ULL, 0x200000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, DARWIN_EFI_MEMORY_RUNTIME},
 +    {0x89e00000ULL, 0x11200000ULL, DARWIN_EFI_RESERVED_MEMORY_TYPE, 0},
@@ -1842,17 +2103,16 @@ index 0000000..05f8eb2
 +    {0xd4f00000ULL, 0x3000000ULL, DARWIN_EFI_CONVENTIONAL_MEMORY, 0},
 +    {0xe3800000ULL, 0x10000000ULL, DARWIN_EFI_CONVENTIONAL_MEMORY, 0}
 +  };
-+  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 1, map,
++  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 1, 0, map,
 +                                   (unsigned)(sizeof(map) / sizeof(map[0])),
 +                                   out, DARWIN_OUTSIDE_MAX_RUNS);
-+  assert(count == 5);
-+  assert(pair_total_from_out(out, count) == 948 * MiB + HALF_MiB + 70 * MiB);
++  assert(count == 4);
++  assert(pair_total_from_out(out, count) == 948 * MiB + HALF_MiB);
 +  for (i = 0; i < count; i++) {
 +    DARWIN_MEM_PAIR p = read_pair(out, i);
 +    assert(p.base != 0x89e00000ULL);                       // modem excised
-+    if (p.base == 0x9ee00000ULL && p.size == 0x4600000ULL) { saw_pil_tail = 1; }
++    assert(p.base + p.size <= 0x9ee00000ULL || p.base >= 0xa3400000ULL); // pil-tail stays blacklisted
 +  }
-+  assert(saw_pil_tail);                                    // pil-tail kept
 +}
 +
 +// Fragmented final map: 272 adjacent 1 MiB conventional descriptors tile the
@@ -1877,7 +2137,7 @@ index 0000000..05f8eb2
 +  map[n].type = DARWIN_EFI_CONVENTIONAL_MEMORY; map[n].attr = 0; n++;
 +  map[n].base = 0xe3800000ULL; map[n].size = 0x10000000ULL;
 +  map[n].type = DARWIN_EFI_CONVENTIONAL_MEMORY; map[n].attr = 0; n++;
-+  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, map, n,
++  count = DarwinMemFinalizeOutside(AblMemory, 1, NULL, 0, 0, 0, map, n,
 +                                   out, DARWIN_OUTSIDE_MAX_RUNS);
 +  assert(n == 275);
 +  assert(count == 4);
@@ -1981,11 +2241,14 @@ index 0000000..05f8eb2
 +  //   (b) cma@e3800000 (reusable, no no-map) -> NOT reserved (Android CMA)
 +  //   (c) mixed@d4e00000 (reusable + no-map) -> reserved (no-map wins)
 +  //   (d) placeholder@0 (reg 0,0) -> skipped, does NOT reject FDT
++  //   (e) mpss@8ba00000 (no-map + status="disabled") -> NOT reserved
++  //   (f) active@8c000000 (no-map + status="okay") -> reserved
 +  unsigned char fdt[2048];
-+  static const char strings[] = "reg\0reusable\0no-map\0";
++  static const char strings[] = "reg\0reusable\0no-map\0status\0";
 +  const unsigned off_reg = 0u;
 +  const unsigned off_reusable = 4u;
 +  const unsigned off_nomap = 13u;
++  const unsigned off_status = 20u;
 +  unsigned char regbuf[32];
 +  unsigned pos = 0;
 +  unsigned off_rsvmap = 40u;
@@ -2030,6 +2293,20 @@ index 0000000..05f8eb2
 +  put_be64(regbuf, 0ULL); put_be64(regbuf + 8, 0ULL);
 +  pos = fdt_append_prop(fdt + off_struct, pos, off_reg, regbuf, 16u);
 +  put_be32(fdt + off_struct + pos, 2u); pos += 4u;
++  // (e) no-map but status="disabled" -> inactive carveout, NOT reserved
++  pos = fdt_append_node(fdt + off_struct, pos, "mpss@8ba00000");
++  put_be64(regbuf, 0x8ba00000ULL); put_be64(regbuf + 8, 0x100000ULL);
++  pos = fdt_append_prop(fdt + off_struct, pos, off_reg, regbuf, 16u);
++  pos = fdt_append_prop(fdt + off_struct, pos, off_status, (const unsigned char *)"disabled", 9u);
++  pos = fdt_append_prop(fdt + off_struct, pos, off_nomap, regbuf, 0u);
++  put_be32(fdt + off_struct + pos, 2u); pos += 4u;
++  // (f) no-map with status="okay" -> active carveout, reserved
++  pos = fdt_append_node(fdt + off_struct, pos, "active@8c000000");
++  put_be64(regbuf, 0x8c000000ULL); put_be64(regbuf + 8, 0x100000ULL);
++  pos = fdt_append_prop(fdt + off_struct, pos, off_reg, regbuf, 16u);
++  pos = fdt_append_prop(fdt + off_struct, pos, off_status, (const unsigned char *)"okay", 5u);
++  pos = fdt_append_prop(fdt + off_struct, pos, off_nomap, regbuf, 0u);
++  put_be32(fdt + off_struct + pos, 2u); pos += 4u;
 +  put_be32(fdt + off_struct + pos, 2u); pos += 4u;       // end reserved-memory
 +  put_be32(fdt + off_struct + pos, 2u); pos += 4u;       // end root
 +  put_be32(fdt + off_struct + pos, 9u); pos += 4u;       // FDT_END
@@ -2052,9 +2329,11 @@ index 0000000..05f8eb2
 +  assert(mem.valid && rsv.valid);
 +  assert(mem.count == 1u);
 +  assert(mem.ranges[0].base == 0x80000000ULL && mem.ranges[0].end == 0x100000000ULL);
-+  assert(rsv.count == 2u);
++  // Walk order: gunyah, mixed, active. mpss (status="disabled") is skipped.
++  assert(rsv.count == 3u);
 +  assert(rsv.ranges[0].base == 0x80000000ULL && rsv.ranges[0].end == 0x81200000ULL);
 +  assert(rsv.ranges[1].base == 0xd4e00000ULL && rsv.ranges[1].end == 0xd4f00000ULL);
++  assert(rsv.ranges[2].base == 0x8c000000ULL && rsv.ranges[2].end == 0x8c100000ULL);
 +  // Truncated max_bytes fails closed.
 +  assert(!DarwinMemParseAblFdt(fdt, totalsize - 1u, &mem, &rsv));
 +  assert(!mem.valid && !rsv.valid);
@@ -2067,6 +2346,7 @@ index 0000000..05f8eb2
 +  testReclaimable();
 +  testMode();
 +  testFinalizeOutside();
++  testPianoRealMemoryMap();
 +  testPilOutOfOrderRuntime();
 +  testFragmentedMapMerge();
 +  testEncodePairs();

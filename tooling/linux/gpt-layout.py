@@ -50,6 +50,8 @@ SEED_PAGES_PER_GIB = 256 * 1024  # 4 KiB pages per GiB (PIANO_DATA_SEED_PAGES = 
 MICROSOFT_BASIC_DATA_GUID = 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7'
 MICROSOFT_RESERVED_GUID = 'E3C9E316-0B5C-4DB8-817D-F92DF00215AE'
 WINDOWS_RECOVERY_GUID = 'DE94BBA4-06D1-4D40-A16A-BFD50179D6AC'
+EFI_SYSTEM_GUID = 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
+LINUX_FS_GUID = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
 WINDOWS_TYPE_GUIDS = frozenset({
     MICROSOFT_RESERVED_GUID,
     WINDOWS_RECOVERY_GUID,
@@ -60,7 +62,7 @@ FORBIDDEN_EXACT = frozenset({
     'rawdump', 'storsec', 'cache', 'recovery', 'fsc', 'fsg', 'modemst1',
     'modemst2', 'ddr', 'cdt', 'ssd', 'keystore', 'limits', 'logfs',
     'windows', 'win', 'win11', 'win10', 'winpe', 'winre', 'msr',
-    'esp', 'efi', 'sunuefi_root', 'linux_rootfs',
+    'esp', 'efi', 'sunuefi_esp', 'sunuefi_root', 'linux_rootfs',
 })
 
 FORBIDDEN_PREFIXES = (
@@ -82,6 +84,8 @@ def is_protected_partition(name: str, type_guid: str) -> tuple[bool, str]:
     """Return (is_protected, reason). Any Android, firmware, EFI, or Windows partition is forbidden."""
     low = name.strip().lower()
     tguid = type_guid.upper()
+    if tguid == EFI_SYSTEM_GUID:
+        return True, f'EFI System Partition type GUID ({tguid})'
     if tguid in WINDOWS_TYPE_GUIDS:
         return True, f'Windows system partition type GUID ({tguid})'
     if tguid == MICROSOFT_BASIC_DATA_GUID and (low == 'windows' or low.startswith('win')):
@@ -227,6 +231,137 @@ def partition_device_node(device_path: Path | None, part_number: int, part_name:
     }
 
 
+def _capacity_tier(total_bytes: int) -> str:
+    """Classify storage capacity cleanly for user display."""
+    total_gb = total_bytes / 1e9
+    if total_gb >= 800:
+        return '1TB'
+    if total_gb >= 400:
+        return '512GB'
+    if total_gb >= 200:
+        return '256GB'
+    return f'{total_gb:.0f}GB'
+
+
+def _part_summary(part: dict) -> dict:
+    return {
+        'number': part['number'],
+        'name': part['name'],
+        'type_guid': part['type_guid'],
+        'first_lba': part['first_lba'],
+        'last_lba': part['last_lba'],
+        'size_bytes': part['size_bytes'],
+    }
+
+
+def detect_multiboot_partitions(gpt: dict) -> dict:
+    """Read-only summary of ESP, Linux root, Windows, and macOS partition roles."""
+    parts = gpt['partitions']
+    by_low = {p['name'].strip().lower(): p for p in parts}
+
+    esp = None
+    for cand in ('sunuefi_esp', 'esp', 'efi'):
+        if cand in by_low:
+            esp = by_low[cand]
+            break
+    if esp is None:
+        esp = next((p for p in parts if p['type_guid'].upper() == EFI_SYSTEM_GUID), None)
+
+    macos = next((p for p in parts if p['name'].strip().lower() == 'macos'), None)
+    if macos is None and 'linux_data' in by_low:
+        macos = by_low['linux_data']
+    macos_num = macos['number'] if macos else None
+
+    linux_root = None
+    for cand in ('sunuefi_root', 'linux_rootfs', 'linux_data'):
+        if cand in by_low and by_low[cand]['number'] != macos_num:
+            linux_root = by_low[cand]
+            break
+    if linux_root is None:
+        linux_root = next(
+            (p for p in parts
+             if p['type_guid'].upper() == LINUX_FS_GUID
+             and p['number'] != macos_num
+             and p['name'].strip().lower() not in ('macos', 'userdata')),
+            None,
+        )
+
+    windows = next(
+        (p for p in parts
+         if p['name'].strip().lower() in ('windows', 'win', 'win11', 'win10')
+         or (p['type_guid'].upper() == MICROSOFT_BASIC_DATA_GUID
+             and p['name'].strip().lower().startswith('win'))),
+        None,
+    )
+
+    return {
+        'esp': _part_summary(esp) if esp else None,
+        'linux_root': _part_summary(linux_root) if linux_root else None,
+        'windows': _part_summary(windows) if windows else None,
+        'macos': _part_summary(macos) if macos else None,
+    }
+
+
+def multiboot_wizard(gpt: dict) -> dict:
+    """Read-only adaptive 3/4-OS partition layout recommendation (never modifies disk)."""
+    total_bytes = gpt['total_bytes']
+    tier = _capacity_tier(total_bytes)
+    roles = detect_multiboot_partitions(gpt)
+
+    if tier == '256GB':
+        recommended_os_count = 3
+        layout = [
+            {'role': 'userdata', 'label': 'userdata', 'recommended_gib': 80, 'notes': 'Android'},
+            {'role': 'esp', 'label': 'esp', 'recommended_gib': 1, 'notes': 'Shared FAT32 EFI System Partition'},
+            {'role': 'linux', 'label': 'linux_rootfs', 'recommended_gib': 32, 'notes': 'Linux rootfs'},
+            {'role': 'macos', 'label': 'macos', 'recommended_gib': 96, 'notes': 'macOS root + persistent Data'},
+        ]
+        notes = [
+            '256GB storage is best suited for a 3-OS layout (Android + Linux + macOS).',
+            'A 4-OS layout with Windows is tight on 256GB and would require shrinking Android/Linux/macOS below comfortable minimums.',
+        ]
+    elif tier == '512GB':
+        recommended_os_count = 4
+        layout = [
+            {'role': 'userdata', 'label': 'userdata', 'recommended_gib': 128, 'notes': 'Android'},
+            {'role': 'esp', 'label': 'esp', 'recommended_gib': 1, 'notes': 'Shared FAT32 EFI System Partition'},
+            {'role': 'linux', 'label': 'linux_rootfs', 'recommended_gib': 64, 'notes': 'Linux rootfs'},
+            {'role': 'windows', 'label': 'windows', 'recommended_gib': 100, 'optional': True, 'notes': 'Optional Windows partition'},
+            {'role': 'macos', 'label': 'macos', 'recommended_gib': 180, 'notes': 'macOS root + persistent Data'},
+        ]
+        notes = ['512GB storage comfortably supports 3-OS or 4-OS (Android + Linux + optional Windows + macOS).']
+    elif tier == '1TB':
+        recommended_os_count = 4
+        layout = [
+            {'role': 'userdata', 'label': 'userdata', 'recommended_gib': 200, 'notes': 'Android'},
+            {'role': 'esp', 'label': 'esp', 'recommended_gib': 1, 'notes': 'Shared FAT32 EFI System Partition'},
+            {'role': 'linux', 'label': 'linux_rootfs', 'recommended_gib': 128, 'notes': 'Linux rootfs'},
+            {'role': 'windows', 'label': 'windows', 'recommended_gib': 200, 'optional': True, 'notes': 'Optional Windows partition'},
+            {'role': 'macos', 'label': 'macos', 'recommended_gib': 400, 'notes': 'macOS root + persistent Data'},
+        ]
+        notes = ['1TB storage supports a roomy 4-OS layout (Android + Linux + optional Windows + macOS).']
+    else:
+        recommended_os_count = 2
+        layout = [
+            {'role': 'userdata', 'label': 'userdata', 'recommended_gib': None, 'notes': 'Keep Android intact'},
+            {'role': 'esp', 'label': 'esp', 'recommended_gib': 1, 'notes': 'Shared FAT32 EFI System Partition'},
+            {'role': 'macos', 'label': 'macos', 'recommended_gib': 64, 'notes': 'Minimum macOS root + Data'},
+        ]
+        notes = [f'Detected {tier} capacity; review available space carefully before adding Linux or Windows.']
+
+    return {
+        'read_only': True,
+        'capacity_tier': tier,
+        'total_bytes': total_bytes,
+        'lba_bytes': gpt['lba_bytes'],
+        'recommended_os_count': recommended_os_count,
+        'detected_roles': roles,
+        'recommended_layout': layout,
+        'notes': notes,
+        'warning': 'Read-only suggestion only. Never modify partition tables automatically; back up all data before repartitioning.',
+    }
+
+
 def plan_macos_layout(
     gpt: dict,
     *,
@@ -353,15 +488,7 @@ def plan_macos_layout(
         )
 
     # Classify capacity tier cleanly for user display
-    total_gb = gpt['total_bytes'] / 1e9
-    if total_gb >= 800:
-        capacity_tier = '1TB'
-    elif total_gb >= 400:
-        capacity_tier = '512GB'
-    elif total_gb >= 200:
-        capacity_tier = '256GB'
-    else:
-        capacity_tier = f'{total_gb:.0f}GB'
+    capacity_tier = _capacity_tier(gpt['total_bytes'])
 
     dev_nodes = partition_device_node(device_path, target['number'], target['name'])
     plan = {
@@ -389,6 +516,7 @@ def plan_macos_layout(
         'persist_fits': persist_fits,
         'boot_args_fragment': f'native-ufs-root-part={target["name"]} data-store-lba={data_store_lba}',
         'protected_partitions': protected,
+        'multiboot': detect_multiboot_partitions(gpt),
     }
     if auto_data or data_gib is not None:
         plan['PIANO_DATA_GIB'] = gib
@@ -419,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--data-gib', type=int, default=None, metavar='N',
                     help='manual Data-volume size in GiB (override; still bounds-checked '
                          'against the partition capacity)')
+    ap.add_argument('--wizard', action='store_true',
+                    help='Read-only adaptive 3/4-OS partition layout wizard (never modifies disk)')
     fmt = ap.add_mutually_exclusive_group()
     fmt.add_argument('--json', action='store_true', help='Output JSON (default)')
     fmt.add_argument('--shell-env', action='store_true', help='Output export KEY=VALUE lines for source')
@@ -429,6 +559,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f'{target_path}: not found')
 
     gpt = read_gpt(target_path, lba_bytes=args.lba_bytes)
+    if args.wizard:
+        print(json.dumps(multiboot_wizard(gpt), indent=2))
+        return 0
     plan = plan_macos_layout(
         gpt,
         partition_name=args.partition,

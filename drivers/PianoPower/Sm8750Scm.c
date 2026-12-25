@@ -200,18 +200,21 @@ static Sm8750ScmStatus judge(const Sm8750SmcResult *r, Policy policy)
     return code == Sm8750ScmX0Busy ? Sm8750ScmBusy : Sm8750ScmError;
 }
 
-/* Linux __scm_smc_do: locked attempts; EBUSY sleeps 30 ms outside the lock and retries, 20 times. */
-static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
-                               Sm8750SmcResult *out, Policy policy)
+/* Linux __scm_smc_do: locked attempts; EBUSY sleeps 30 ms outside the lock and retries, 20 times.
+ * When allow_ext is nonzero, count may be up to 10 and args[3] carries ext_args_phys in x5. */
+static Sm8750ScmStatus request_common(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                                      Sm8750SmcResult *out, Policy policy, int allow_ext)
 {
     Sm8750SmcResult local, *r = out ? out : &local;
     const unsigned count = arginfo & 0xf;
+    const unsigned max_count = allow_ext ? 10u : 4u;
+    const unsigned reg_count = count > 4u ? 4u : count;
     *r = (Sm8750SmcResult){.fid = fid, .arginfo = arginfo};
-    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || count > 4 || (count && !args)) {
+    if (!scm || !ops_valid(scm->ops) || (fid & CALL_FAST) || !(fid & CALL_SMC64) || count > max_count || (count && !args)) {
         r->status = Sm8750ScmArgument;
         return Sm8750ScmArgument;
     }
-    for (unsigned i = 0; i < count; i++)
+    for (unsigned i = 0; i < reg_count; i++)
         r->args[i] = args[i];
     const Sm8750ScmOps *ops = scm->ops;
     const uint64_t start = ops->now_us(ops->cookie);
@@ -238,6 +241,12 @@ static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, c
     return s;
 }
 
+static Sm8750ScmStatus request(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                               Sm8750SmcResult *out, Policy policy)
+{
+    return request_common(scm, fid, arginfo, args, out, policy, 0);
+}
+
 void Sm8750ScmInit(Sm8750Scm *scm, const Sm8750ScmOps *ops)
 {
     if (!scm)
@@ -257,6 +266,12 @@ Sm8750ScmStatus Sm8750ScmCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, co
                               Sm8750SmcResult *out)
 {
     return request(scm, fid, arginfo, args, out, NeedX0);
+}
+
+Sm8750ScmStatus Sm8750ScmCallExt(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
+                                 Sm8750SmcResult *out)
+{
+    return request_common(scm, fid, arginfo, args, out, NeedX0, 1);
 }
 
 Sm8750ScmStatus Sm8750ScmFastCall(Sm8750Scm *scm, uint32_t fid, uint32_t arginfo, const uint64_t args[4],
@@ -393,6 +408,27 @@ Sm8750ScmStatus Sm8750ScmPasAuthAndReset(Sm8750Scm *scm, uint32_t pas_id, Sm8750
 {
     const uint64_t args[4] = {pas_id};
     return request(scm, SM8750_SCM_PAS_AUTH_AND_RESET, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0AndX1);
+}
+
+Sm8750ScmStatus Sm8750ScmPasShutdown(Sm8750Scm *scm, uint32_t pas_id, Sm8750SmcResult *out)
+{
+    const uint64_t args[4] = {pas_id};
+    return request(scm, SM8750_SCM_PAS_SHUTDOWN, SM8750_SCM_ARGS(1, 0, 0, 0, 0), args, out, NeedX0AndX1);
+}
+
+Sm8750ScmStatus Sm8750ScmAssignMem(Sm8750Scm *scm, uint64_t mem_to_map_phys, uint64_t mem_to_map_sz,
+                                   uint64_t src_vm_phys, uint64_t ext_args_phys, Sm8750SmcResult *out)
+{
+    if (!mem_to_map_phys || !mem_to_map_sz || !src_vm_phys || !ext_args_phys) {
+        if (out)
+            *out = (Sm8750SmcResult){.fid = SM8750_SCM_MP_ASSIGN, .status = Sm8750ScmArgument};
+        return Sm8750ScmArgument;
+    }
+    /* QCOM_SCM_ARGS(7, RO, VAL, RO, VAL, RO, VAL, VAL) = 0x00001117 */
+    const uint32_t arginfo = 7u | (Sm8750ScmRo << 4) | (Sm8750ScmVal << 6) | (Sm8750ScmRo << 8)
+                           | (Sm8750ScmVal << 10) | (Sm8750ScmRo << 12) | (Sm8750ScmVal << 14) | (Sm8750ScmVal << 16);
+    const uint64_t args[4] = {mem_to_map_phys, mem_to_map_sz, src_vm_phys, ext_args_phys};
+    return request_common(scm, SM8750_SCM_MP_ASSIGN, arginfo, args, out, NeedX0AndX1, 1);
 }
 
 Sm8750ScmStatus Sm8750ScmPasSetRemoteState(Sm8750Scm *scm, uint32_t state, uint32_t pas_id, Sm8750SmcResult *out)

@@ -767,39 +767,48 @@ ls -ldO /Library/GPUBundles/NativeAdrenoMetalV2.bundle
 
 ---
 
-## 第 8 章：接入纯 UniXNU ESP 多系统菜单（`tooling/linux/deploy-esp-multiboot.py`，免电脑直启，与 HyperOS / Linux 共存）
+## 第 8 章：接入纯 UniXNU ESP 多系统菜单（`tooling/linux/deploy-esp-multiboot.py`，三/四系统自动探测）
 
-> 不必每次 `fastboot boot`：把 27.3 载荷部署到平板 ESP 的 `EFI/UniXNU/`，由我们打过补丁的 UniXNU UEFI FD
+> 不必每次 `fastboot boot`：把 27.3 载荷部署到平板 ESP 的 `EFI/UniXNU/`，由打过补丁的 UniXNU UEFI FD
 > （`firmware/patches/unixnu/0003-UniXNULib-piano-boot-flag-menu-actions.patch`）原生菜单在
-> **macOS / HyperOS / Linux / Fastboot** 之间直启切换，与原厂 HyperOS 和 Linux 共存。
+> **macOS / HyperOS / Linux / Windows（自动接入）/ Fastboot** 之间直启切换。
 
-### 8.1 一键部署（纯 Python、零第三方依赖、安全幂等）
+### 8.1 只读分区规划向导（自适应 256 GB / 512 GB / 1 TB）
+
+```bash
+# 100% 只读，绝不修改 GPT 分区表或写入任何块设备：
+python3 tooling/linux/gpt-layout.py --device /dev/sda --wizard
+# 输出推荐的三/四系统容量布局（256 GB 自动推荐三系统并提示四系统空间紧张；512 GB / 1 TB 支持四系统）
+```
+
+### 8.2 一键部署（纯 Python、零第三方依赖、自动探测 LBA / Linux / Windows）
 
 ```bash
 # 前提：第 4–6 章已构建 KC/ADT，且全量一致用户态暂存已完成
 #（bash tooling/linux/stage-full-parity-linux.sh -> out/userland/full-parity/）
 python3 tooling/linux/deploy-esp-multiboot.py \
   --esp-mount /boot/efi \
+  --gpt-device /dev/sda \
   --kc out/k273/kc-k273-native.bin \
   --adt out/adt/piano.adt \
   --trust out/userland/full-parity/kernel.macho.trustcache \
   --seed out/userland/full-parity/scratch-data.img \
-  --firmware-dir out/firmware \
-  --root-part macos \
-  --data-store-lba "$PIANO_DATA_STORE_LBA"   # 来自第 6.2 节 source 的 out/gpt-plan.env（省略则 data-persist=0 易失安全）
-# 可选：--keep-prev（上一版载荷备份到 Payloads/previous/ 并加 macos-prev 回滚项）、--logo-bmp <bmp>、
-#       --linux-kernel/--linux-dtb（或自动探测 ESP 内 Linux-yz/vmlinuz + .dtb）、--dry-run 预览
+  --firmware-dir out/firmware
+# 也可显式覆盖：--root-part macos、--data-store-lba "$PIANO_DATA_STORE_LBA"、--linux-root sunuefi_root、
+#              --windows-efi '\EFI\Microsoft\Boot\bootmgfw.efi' 或 --no-windows、--keep-prev、--logo-bmp <bmp>、--dry-run
 ```
 
-### 8.2 部署器保证
+### 8.3 部署器保证
 
-- 绝不触碰 `EFI/Microsoft`、`EFI/systemd`、`EFI/ubuntu`、`EFI/debian`、`loader/`（所有写入限定在 `EFI/UniXNU/` 下）；
-- 写 `unixnu.toml` 前自动备份为 `unixnu.toml.bak-<时间戳>`；
-- 每个载荷（`kernel.macho`/`.adt`/`.trustcache`/`scratch-data.img`/固件）都原子临时文件写入 + SHA-256 回读校验；
-- 生成的 `EFI/UniXNU/unixnu.toml`：`[boot] timeout = 5`、`default = "macos"`、`connect_all = true`；`[ui]` 横屏启动图（`title = "Xiaomi Pad 8 Pro"`）；`[kits] autoload = false`；条目 `macos`（默认）、可选 `macos-prev` 回滚、`android`（HyperOS）、可选 `linux`、`fastboot`（Reboot to Bootloader）；
-- 零硬编码三码或 LBA：存储 LBA 只能经 `--data-store-lba` 显式给出（本机值来自第 6.2 节自适应规划）。
+- 绝不触碰 `EFI/Microsoft`、`EFI/systemd`、`EFI/ubuntu`、`EFI/debian`、`loader/`（所有写入严格限定在 `EFI/UniXNU/` 下）；
+- 大小写不敏感自动探测 ESP 内 `EFI/Microsoft/Boot/bootmgfw.efi` 并生成 `windows` 菜单项（`type = "efi"`），可通过 `--no-windows` 显式关闭；
+- 按优先级 `EFI/UniXNU/Linux-yz/` → `Linux-yz/` → `EFI/linux/` → `Linux/` 自动探测 `vmlinuz` + `*.dtb` + 可选 `initrd`/`initrd.img`；
+- 经 `--gpt-device`（或离线 `--gpt-file`）只读调用 `gpt-layout.py`，自动填充 `root-part`、`data-store-lba` 与 `linux-root`（优先级 `sunuefi_root` → `linux_rootfs` → `linux_data`），显式参数永远覆盖自动值；
+- 写 `unixnu.toml` 前自动备份为 `unixnu.toml.bak-<时间戳>`；每个载荷都采用原子临时文件写入 + SHA-256 回读校验；
+- 条目顺序：`macos`（默认）→（可选 `macos-prev` 回滚）→ `android`（HyperOS）→（可选 `linux`）→（可选 `windows`）→ `fastboot`（Reboot to Bootloader）；
+- 零硬编码三码或 LBA：未传 `--gpt-*` 且未传 `--data-store-lba` 时保持 `data-persist=0` 易失安全。
 
-### 8.3 菜单动作与引导标志
+### 8.4 菜单动作与引导标志
 
 `android` 条目经 FD 的 PianoBootFlag 菜单动作写 SID 0 SDAM 0x7100 偏移 0x49 引导标志（一次性进 HyperOS，重启后回落
 macOS 默认）；组合 boot_a 的选择器在 UEFI 之前消费该标志。音量下键直通 ABL fastboot（FD 内建，无需菜单条目）。

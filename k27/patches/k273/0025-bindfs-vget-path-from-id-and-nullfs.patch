@@ -25,7 +25,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
  			capabilities.valid[VOL_CAPABILITIES_FORMAT] |= VOL_CAP_FMT_HIDDEN_FILES; /* Always support UF_HIDDEN */
  
  			/* dont' support interfaces that only make sense on a writable file system
-@@ -539,6 +537,56 @@
+@@ -539,6 +537,68 @@
  	return 0;
  }
  
@@ -33,6 +33,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
 +bindfs_vget(struct mount * mp, ino64_t ino, struct vnode ** vpp, vfs_context_t ctx)
 +{
 +	struct bind_mount * bindm = MOUNTTOBINDMOUNT(mp);
++	struct mount * lower_mp = NULL;
 +	vnode_t lowervp = NULLVP;
 +	char * lowerpath = NULL;
 +	char * rootpath = NULL;
@@ -44,12 +45,22 @@ diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
 +	if (bindm == NULL || bindm->bindm_rootvp == NULLVP || bindm->bindm_lowerrootvp == NULLVP) {
 +		return ENOTSUP;
 +	}
-+	error = VFS_VGET(vnode_mount(bindm->bindm_lowerrootvp), ino, &lowervp, ctx);
++	lower_mp = vnode_mount(bindm->bindm_lowerrootvp);
++	if (lower_mp == NULL || lower_mp == mp) {
++		return ENOTSUP;
++	}
++	error = vfs_busy(lower_mp, LK_NOWAIT);
 +	if (error) {
++		return error;
++	}
++	error = VFS_VGET(lower_mp, ino, &lowervp, ctx);
++	if (error) {
++		vfs_unbusy(lower_mp);
 +		return error;
 +	}
 +	if (lowervp == bindm->bindm_lowerrootvp) {
 +		vnode_put(lowervp);
++		vfs_unbusy(lower_mp);
 +		error = vnode_get(bindm->bindm_rootvp);
 +		if (error == 0) {
 +			*vpp = bindm->bindm_rootvp;
@@ -65,6 +76,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
 +		len = MAXPATHLEN;
 +		error = vn_getpath(bindm->bindm_lowerrootvp, rootpath, &len);
 +	}
++	vfs_unbusy(lower_mp);
 +	if (error == 0) {
 +		rootlen = strlen(rootpath);
 +		if (rootlen == 1 && rootpath[0] == '/') {
@@ -82,7 +94,7 @@ diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
  extern const struct vnodeopv_desc bindfs_vnodeop_opv_desc;
  
  const struct vnodeopv_desc * bindfs_vnodeopv_descs[] = {
-@@ -552,6 +600,7 @@
+@@ -552,6 +612,7 @@
  	.vfs_root               = bindfs_root,
  	.vfs_getattr            = bindfs_vfs_getattr,
  	.vfs_sync               = bindfs_sync,

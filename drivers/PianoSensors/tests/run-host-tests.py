@@ -195,8 +195,30 @@ def pack_checks(d, scratch):
         done = tool(*args, '--out', bad)
         if not done.returncode or expect not in done.stderr or bad.exists():
             sys.exit(f'FAIL: make-sensor-pack took {label}: {done.stdout}{done.stderr}')
+    # --ubuntu-dir: vendor/ + odm/ + registry-private/ (private names never printed), symlink refusal
+    udir = d / 'ubuntu'
+    (udir / 'vendor').mkdir(parents=True)
+    (udir / 'odm/config').mkdir(parents=True)
+    (udir / 'registry-private/registry').mkdir(parents=True)
+    (udir / 'vendor/sns_reg_config').write_bytes(b'version=1\n')
+    (udir / 'odm/config/json.lst').write_bytes(b'u.json\n')
+    (udir / 'registry-private/sns_reg_version').write_bytes(b'1\n')
+    (udir / 'registry-private/registry/secret_unit_cal').write_bytes(b'cal')
+    upack = scratch / 'ubuntu.bin'
+    done = tool('--ubuntu-dir', udir, '--out', upack, '--list')
+    if done.returncode or 'persist registry: 2 files' not in done.stdout or 'secret_unit_cal' in done.stdout + done.stderr:
+        sys.exit(f'FAIL: make-sensor-pack (--ubuntu-dir): {done.stdout}{done.stderr}')
+    ublob = upack.read_bytes()
+    for path in ('/vendor/etc/sensors/sns_reg_config', '/odm/etc/sensors/config/json.lst',
+                 '/mnt/vendor/persist/sensors/registry/registry/secret_unit_cal'):
+        if path.encode() + b'\0' not in ublob:
+            sys.exit(f'FAIL: make-sensor-pack (--ubuntu-dir): {path} missing')
+    (udir / 'vendor/badlink').symlink_to('/etc/passwd')
+    done = tool('--ubuntu-dir', udir, '--out', scratch / 'ubad.bin')
+    if not done.returncode or 'symlink' not in done.stderr:
+        sys.exit(f'FAIL: make-sensor-pack (--ubuntu-dir) accepted symlink: {done.stdout}{done.stderr}')
     print("PASS pack tool: piano's archives, links, soc0 allowlist (no serial), unsafe names, only out/ or private/; the registry "
-          "backup (never printed) and the manifest-checked ROM configuration")
+          "backup (never printed), --ubuntu-dir and the manifest-checked ROM configuration")
     return pack
 
 

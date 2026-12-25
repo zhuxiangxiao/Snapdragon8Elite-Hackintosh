@@ -964,7 +964,7 @@ static void fuzz(void)
         seed = seed * 1103515245u + 12345u;
         const uint32_t method = methods[(seed >> 16) % (sizeof methods / sizeof methods[0])];
         seed = seed * 1103515245u + 12345u;
-        const uint32_t sc = (method > 30 ? 31u : method) << 24 | ((seed >> 8) & 7) << 16 | ((seed >> 12) & 7) << 8 | ((seed >> 20) & 31) == 0;
+        const uint32_t sc = (method > 30 ? 31u : method) << 24 | ((seed >> 8) & 7) << 16 | ((seed >> 12) & 7) << 8 | (((seed >> 20) & 31) == 0);
         const uint32_t handle = (seed >> 16) & 3;
         release_next2(0, blob, n, handle, sc);
         CHECK(await_next2());

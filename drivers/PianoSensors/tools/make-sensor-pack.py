@@ -29,6 +29,8 @@ Archives are only read, never extracted; a member with an unsafe name is refused
 import argparse
 import hashlib
 import json
+import os
+import stat
 import struct
 import sys
 import tarfile
@@ -127,6 +129,70 @@ def add_rom_config(files, directory):
     return manifest.get('stock_build', 'unknown build'), len(entries)
 
 
+def _walk_checked_dir(root_path, dest_prefix):
+    """Collect regular files under root_path into {dest_prefix + rel: bytes}, refusing symlinks, special files, and traversal."""
+    out = {}
+    root_st = os.lstat(root_path)
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        fail(f'{root_path}: not a regular directory (symlink or special file refused)')
+    for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+        dp = Path(dirpath)
+        for dname in list(dirnames):
+            cand = dp / dname
+            st = os.lstat(cand)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                fail(f'{cand}: symlink or special directory refused')
+        dirnames.sort()
+        for fname in sorted(filenames):
+            cand = dp / fname
+            st = os.lstat(cand)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                fail(f'{cand}: symlink or special file refused')
+            rel = cand.relative_to(root_path).as_posix()
+            if '..' in PurePosixPath(rel).parts:
+                fail(f'{cand}: unsafe relative path')
+            out[clean(dest_prefix + rel)] = cand.read_bytes()
+    return out
+
+
+def add_ubuntu_dir(files, directory):
+    """Read an unpacked Ubuntu sensor directory: vendor/ -> /vendor/etc/sensors/, odm/ -> /odm/etc/sensors/,
+    registry-private/ (preferred, private: counts only) or non-empty registry/ (generic default)."""
+    if not os.path.lexists(directory):
+        fail(f'{directory}: does not exist')
+    dst = os.lstat(directory)
+    if stat.S_ISLNK(dst.st_mode) or not stat.S_ISDIR(dst.st_mode):
+        fail(f'{directory}: not a regular directory (symlink or special file refused)')
+    notes = []
+    for sub, dest_prefix in (('vendor', 'vendor/etc/sensors/'), ('odm', 'odm/etc/sensors/')):
+        src = directory / sub
+        if not os.path.lexists(src):
+            continue
+        collected = _walk_checked_dir(src, dest_prefix)
+        files.update(collected)
+        notes.append(f'ubuntu {sub}: {len(collected)} files')
+    reg_priv = directory / 'registry-private'
+    reg_def = directory / 'registry'
+    if os.path.lexists(reg_priv):
+        try:
+            priv_files = _walk_checked_dir(reg_priv, REGISTRY)
+        except PermissionError:
+            print(f'make-sensor-pack: warning: {reg_priv} is not readable (run as root or pass --registry-tar)',
+                  file=sys.stderr)
+            priv_files = None
+        if priv_files is not None:
+            files.update(priv_files)
+            total_bytes = sum(len(v) for v in priv_files.values())
+            notes.append(f'persist registry: {len(priv_files)} files, {total_bytes} bytes (private: not listed)')
+    elif os.path.lexists(reg_def):
+        def_files = _walk_checked_dir(reg_def, REGISTRY)
+        if def_files:
+            files.update(def_files)
+            total_bytes = sum(len(v) for v in def_files.values())
+            notes.append(f'default registry: {len(def_files)} files, {total_bytes} bytes (generic default)')
+    return notes
+
+
 def add_soc0(files, path):
     for number, line in enumerate(path.read_text().splitlines(), 1):
         line = line.strip()
@@ -194,6 +260,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--registry-tar', type=Path, help="a backup of this unit's persist registry (private)")
     parser.add_argument('--rom-config', type=Path, help="the stock ROM's sensor configuration with its source.json")
+    parser.add_argument('--ubuntu-dir', type=Path, help='unpacked Ubuntu sensor dir (vendor/, odm/, registry-private/ or registry/)')
     parser.add_argument('--dump', type=Path, help="a directory of archives made on this tablet")
     parser.add_argument('--soc0', type=Path, help='name=value lines of /sys/devices/soc0')
     parser.add_argument('--out', type=Path, required=True)
@@ -213,6 +280,8 @@ def main():
     if args.rom_config:
         build, count = add_rom_config(files, args.rom_config)
         notes.append(f'ROM configuration: {count} files of {build}, each matching its sha256')
+    if args.ubuntu_dir:
+        notes.extend(add_ubuntu_dir(files, args.ubuntu_dir))
     if args.registry_tar:
         count, size = add_registry_tar(files, args.registry_tar)
         notes.append(f'persist registry: {count} files, {size} bytes (private: not listed)')
@@ -226,7 +295,7 @@ def main():
     if args.library_path:
         files['/.pagani/library_path'] = args.library_path.encode()
     if not files:
-        fail('nothing to pack (give --registry-tar, --rom-config or --dump)')
+        fail('nothing to pack (give --registry-tar, --rom-config, --ubuntu-dir or --dump)')
     for needed in ('/vendor/etc/sensors/sns_reg_config', '/odm/etc/sensors/config/json.lst'):
         if needed not in files:
             print(f'make-sensor-pack: warning: no {needed}: the sensor PD will not find its registry configuration', file=sys.stderr)

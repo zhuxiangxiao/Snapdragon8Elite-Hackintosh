@@ -100,6 +100,7 @@ from boot_args import merged_reader_destinations  # noqa: E402
 FORMAT = 3   # optional captured camera approval and signed apps exist before launchd
 INSTALLER = D / 'tooling/userland/install.sh'
 DIRS = {'/Library/LaunchDaemons': 'daemon', '/Library/LaunchAgents': 'agent', '/usr/local/bin': 'file', '/usr/local/libexec': 'file',
+        '/usr/local/lib': 'file', '/usr/local/lib/dsp': 'file',
         '/usr/local/share/piano/wallpaper': 'file'}   # the last: the still wallpaper's data files (unit piano-still-wallpaper)
 # A Metal plugin bundle's files (IOGPU looks for <MetalPluginName>.bundle in /Library/GPUBundles first; docs/data-store.md section 5):
 # Contents/Info.plist, Contents/MacOS/<file>, Contents/Resources/<file>.
@@ -308,13 +309,14 @@ def dest_kind(dest):
         return None
     return DIRS.get(parent) or ('file' if GPU_BUNDLE_FILE.fullmatch(dest) or HAL_BUNDLE_FILE.fullmatch(dest) or
                                 CAMERA_BUNDLE_FILE.fullmatch(dest) or dest in BT_DATA or dest in DI_DATA or dest in CAMERA_SYSEXTD_DATA or
+                                dest.startswith(f'{CAMERA_SYSEXTD_ROOT}/sysext-seed/') or
                                 PIANO_STATUS_BUNDLE_FILE.fullmatch(dest) or dest in DISPLAY_OVERRIDE_FILES else None)
 
 
 def check_file(f, unit, problems):
     where = f'unit {unit["name"]}, {f.get("dest", "?")}'
     unknown = set(f) - {'source', 'sources', 'build', 'arch', 'min_os', 'cflags', 'frameworks', 'command', 'output', 'inputs',
-                        'dest', 'owner', 'mode', 'trust', 'staged'}
+                        'dest', 'owner', 'mode', 'trust', 'staged', 'data'}
     if unknown:
         problems.append(f'{where}: unknown keys {sorted(unknown)}')
     dest = f.get('dest', '')
@@ -347,8 +349,11 @@ def check_file(f, unit, problems):
     elif build == 'script':
         if not f.get('command') or not isinstance(f.get('command'), list) or not f.get('output') or not f.get('inputs'):
             problems.append(f'{where}: build script needs command (a list), output and inputs')
+    elif build == 'inline':
+        if not isinstance(f.get('data'), (bytes, bytearray)):
+            problems.append(f'{where}: build inline needs bytes data')
     else:
-        problems.append(f'{where}: build {build!r} (copy, cc or script)')
+        problems.append(f'{where}: build {build!r} (copy, cc, script or inline)')
     staged = f.get('staged')
     prefix = f'files/{unit["name"]}/'
     if staged is not None and (
@@ -356,11 +361,14 @@ def check_file(f, unit, problems):
         or any(part in ('', '.', '..') for part in staged[len(prefix):].split('/'))
     ):
         problems.append(f'{where}: staged must be a relative path under {prefix}')
-    return {'unit': unit['name'], 'dest': dest, 'name': base, 'kind': kind, 'owner': owner, 'mode': mode, 'build': build,
-            'staged': staged,
-            'sources': sources, 'arch': f.get('arch', 'arm64'), 'min_os': f.get('min_os', '14.0'), 'cflags': list(f.get('cflags', [])),
-            'frameworks': list(f.get('frameworks', [])), 'command': list(f.get('command', [])), 'output': f.get('output'),
-            'inputs': list(f.get('inputs', [])), 'trust': f.get('trust', True)}
+    entry = {'unit': unit['name'], 'dest': dest, 'name': base, 'kind': kind, 'owner': owner, 'mode': mode, 'build': build,
+             'staged': staged,
+             'sources': sources, 'arch': f.get('arch', 'arm64'), 'min_os': f.get('min_os', '14.0'), 'cflags': list(f.get('cflags', [])),
+             'frameworks': list(f.get('frameworks', [])), 'command': list(f.get('command', [])), 'output': f.get('output'),
+             'inputs': list(f.get('inputs', [])), 'trust': f.get('trust', True)}
+    if build == 'inline':
+        entry['data'] = bytes(f['data'])
+    return entry
 
 
 BUNDLE_KINDS = {
@@ -615,17 +623,115 @@ def add_camera_linux_runtime(plan):
         else:
             mode = '0644'
         # Only actual Mach-O executables enter kernel.macho.trustcache (Info.plist / CodeResources / bundle
-        # resources stay trust=False). PianoCameraCapture.app is deliberately omitted from the static
-        # trustcache: signed ad-hoc with hardened runtime (CS_RUNTIME 0x10002) so AMFI runs it as a regular
-        # client app without CS_PLATFORM_BINARY interfering with TCC camera authorization.
-        trust = is_macho and (name.startswith('PianoCamera.app/')
+        # resources stay trust=False). In the zero-cert Linux path PianoCameraCapture.app is ad-hoc signed
+        # with CS_RUNTIME, so it must enter the static trustcache or AMFI rejects execve().
+        trust = is_macho and (name.startswith(('PianoCamera.app/', 'PianoCameraCapture.app/'))
                               or name in ('camera-sysextd/Helpers/sysextd', 'libexec/piano-camera-sysextd-mount'))
         unit['files'].append(check_file({'source': str(path), 'dest': dest, 'build': 'copy',
                                          'mode': mode, 'trust': trust,
                                          'staged': f'files/{unit["name"]}/{name}'}, unit, problems))
+    spec = importlib.util.spec_from_file_location('camera_bake', D / 'tooling/camera/extension/bake-sysext.py')
+    bake_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bake_mod)
+    baked = bake_mod.prepare_linux_runtime(root, report)
+    if not plan.get('camera_bake'):
+        plan['camera_bake'] = baked
+        plan['camera_bake_module'] = bake_mod
+        plan['camera_bake_live_safe'] = True
+    for abs_path, (data, mode_int) in sorted(baked['tree'].items()):
+        rel_seed = abs_path.removeprefix('/Library/SystemExtensions/')
+        dest = f'{CAMERA_SYSEXTD_ROOT}/sysext-seed/{rel_seed}'
+        if dest in existing:
+            raise SystemExit(f'Camera Linux runtime destination already staged: {dest}')
+        existing.add(dest)
+        unit['files'].append(check_file({'dest': dest, 'build': 'inline', 'data': data,
+                                         'mode': f'0{mode_int:o}', 'trust': False,
+                                         'staged': f'files/{unit["name"]}/sysext-seed/{rel_seed}'}, unit, problems))
     if problems:
         raise SystemExit('Camera Linux runtime:\n  ' + '\n  '.join(problems))
     plan['units'].append(unit)
+    return plan
+
+
+def add_cdsp_npu_runtime(plan):
+    """Opt-in Hexagon V79 CDSP/NPU runtime (PIANO_CDSP_NPU_DIR); splits into 3 units so each has at most one launchd job.
+
+    Unit piano-aned stays on=False / default_on=False so stage.py writes Disabled=true automatically
+    and piano-ane-bootstrap promotes it only after piano-npud reports hmx=1.
+    """
+    supplied = os.environ.get('PIANO_CDSP_NPU_DIR')
+    if not supplied:
+        return plan
+    raw_dir = Path(supplied).expanduser()
+    if raw_dir.is_symlink() or not raw_dir.is_dir():
+        raise SystemExit(f'PIANO_CDSP_NPU_DIR: not a directory: {supplied}')
+    root = raw_dir.resolve(strict=True)
+    if root.is_relative_to(D) and not root.is_relative_to(D / 'out'):
+        raise SystemExit('PIANO_CDSP_NPU_DIR must be outside the repository or under out/')
+
+    ane_sys = D / 'tooling/cdsp-npu/ane_system'
+    existing = {f['dest'] for u in plan['units'] for f in u['files']}
+    problems = []
+
+    def stage_entry(unit, src, dest, mode, trust, staged_name, *, require_macho=False):
+        if src.is_symlink() or not src.is_file():
+            raise SystemExit(f'CDSP/NPU runtime file missing or symlink: {src}')
+        if dest in existing:
+            raise SystemExit(f'CDSP/NPU runtime destination already staged: {dest}')
+        if require_macho:
+            if trust_helpers().cdhash_bytes(src.read_bytes(), str(src)) is None:
+                raise SystemExit(f'CDSP/NPU Mach-O is not signed: {src}')
+        existing.add(dest)
+        unit['files'].append(check_file({'source': str(src), 'dest': dest, 'build': 'copy',
+                                         'mode': mode, 'trust': trust,
+                                         'staged': f'files/{unit["name"]}/{staged_name}'}, unit, problems))
+
+    npu_unit = {'name': 'piano-cdsp-npu',
+                'about': 'Hexagon V79 CDSP/NPU reverse FastRPC daemon, CLI tools and HVX skeleton',
+                'on': True, 'default_on': True, 'planned': False, 'files': []}
+    for name, dest in (
+        ('libcdsprpc.dylib', '/usr/local/lib/libcdsprpc.dylib'),
+        ('piano-npud', '/usr/local/libexec/piano-npud'),
+        ('piano-cdsp-ctl', '/usr/local/bin/piano-cdsp-ctl'),
+        ('piano-ane-stat', '/usr/local/bin/piano-ane-stat'),
+        ('piano-cdsp-bench', '/usr/local/bin/piano-cdsp-bench'),
+    ):
+        stage_entry(npu_unit, root / name, dest, '0755', True, name, require_macho=True)
+    stage_entry(npu_unit, root / 'libpiano_npu_skel.so', '/usr/local/lib/dsp/libpiano_npu_skel.so',
+                '0644', False, 'libpiano_npu_skel.so')
+    dsp_dir = root / 'dsp'
+    if dsp_dir.is_dir() and not dsp_dir.is_symlink():
+        for dsp_name in ('fastrpc_shell_unsigned_3', 'libc++.so.1', 'libc++abi.so.1', 'fastrpc_shell_3'):
+            cand = dsp_dir / dsp_name
+            if cand.exists() or cand.is_symlink():
+                stage_entry(npu_unit, cand, f'/usr/local/lib/dsp/{dsp_name}',
+                            '0644', False, f'dsp/{dsp_name}')
+    stage_entry(npu_unit, ane_sys / 'piano-npud-start.sh', '/usr/local/libexec/piano-npud-start',
+                '0755', False, 'piano-npud-start')
+    stage_entry(npu_unit, ane_sys / 'com.piano.npud.plist', '/Library/LaunchDaemons/com.piano.npud.plist',
+                '0644', False, 'com.piano.npud.plist')
+
+    boot_unit = {'name': 'piano-ane-bootstrap',
+                 'about': 'fail-safe one-shot promoter for com.piano.aned after HMX readiness',
+                 'on': True, 'default_on': True, 'planned': False, 'files': []}
+    stage_entry(boot_unit, ane_sys / 'piano-ane-bootstrap.sh', '/usr/local/libexec/piano-ane-bootstrap',
+                '0755', False, 'piano-ane-bootstrap')
+    stage_entry(boot_unit, ane_sys / 'com.piano.ane-bootstrap.plist',
+                '/Library/LaunchDaemons/com.piano.ane-bootstrap.plist', '0644', False, 'com.piano.ane-bootstrap.plist')
+
+    aned_unit = {'name': 'piano-aned',
+                 'about': 'Hexagon-backed ANE daemon (Disabled by default; enabled by piano-ane-bootstrap)',
+                 'on': False, 'default_on': False, 'planned': False, 'files': []}
+    stage_entry(aned_unit, root / 'piano-aned', '/usr/local/libexec/piano-aned',
+                '0755', True, 'piano-aned', require_macho=True)
+    stage_entry(aned_unit, ane_sys / 'com.piano.aned.plist', '/Library/LaunchDaemons/com.piano.aned.plist',
+                '0644', False, 'com.piano.aned.plist')
+    stage_entry(aned_unit, ane_sys / 'rollback-aned.sh', '/usr/local/libexec/piano-ane-rollback',
+                '0755', False, 'piano-ane-rollback')
+
+    if problems:
+        raise SystemExit('CDSP/NPU runtime:\n  ' + '\n  '.join(problems))
+    plan['units'].extend((npu_unit, boot_unit, aned_unit))
     return plan
 
 
@@ -795,6 +901,12 @@ def toolchain():
 def build_file(f, build_dir):
     """The bytes FILE installs: its source (copy) or its build output, rebuilt only when its stamp changed. Returns a Path."""
     build_env = None
+    if f['build'] == 'inline':
+        out = build_dir / f['staged']
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(f['data'])
+        os.chmod(out, int(f['mode'], 8))
+        return out
     if f['build'] == 'copy':
         return D / f['sources'][0]
     out = build_dir / f['unit'] / f['name']
@@ -1255,7 +1367,7 @@ def seed_camera_apps(mount, staging, built):
     installed = []
     applications = mount / 'Applications'
     for f, _ in built:
-        if f['unit'] != 'piano-camera-apps':
+        if f['unit'] not in ('piano-camera-apps', 'piano-camera-sysextd') or not f['dest'].startswith('/Applications/'):
             continue
         source = mount / staging / f['staged']
         target = mount / f['dest'].lstrip('/')
@@ -1678,7 +1790,7 @@ echo "apply-update.sh: {staging} replaced; install.sh --live runs (pid $!): /pri
 def stage_live(a, plan):
     """The live update's bundle (docs/userland.md section 7): the same staging tree, as a deterministic tar and its apply script,
     and the trust check against the trust cache the running kernel has (the installed ESP's)."""
-    if plan.get('camera_bake'):
+    if plan.get('camera_bake') and not plan.get('camera_bake_live_safe'):
         raise SystemExit('Camera approval baking is seed-only; it cannot modify the installed system through --live')
     if gpu_addon_request()[0]:
         raise SystemExit('PIANO_GPU_ADDON is seed-only (a RAM test of the /System/Library/Extensions view); not in a live layer')
@@ -1734,7 +1846,8 @@ def show_plan(plan):
             how = {'copy': f'copy of {f["sources"][0] if f["sources"] else "?"}',
                    'cc': f'cc {f["arch"]} {" ".join(f["sources"])}' + (f' -framework {" ".join(f["frameworks"])}' if f['frameworks']
                                                                        else ''),
-                   'script': f'{" ".join(f["command"])} -> {f["output"]}'}[f['build']]
+                   'script': f'{" ".join(f["command"])} -> {f["output"]}',
+                   'inline': f'inline ({len(f.get("data", b""))} bytes)'}[f['build']]
             print(f'  {f["dest"]}  {f["owner"]} {f["mode"]}  {f["kind"]}  {how}')
 
 
@@ -1758,7 +1871,7 @@ def main():
                    help='a built PianoStatus.app as one more unit (/Applications/PianoStatus.app), its Mach-O trusted '
                         '(default: $PIANO_STATUS_APP when set)')
     a = p.parse_args()
-    plan = add_piano_status_app(add_dynamic_island_runtime(add_camera_linux_runtime(add_camera_package(add_bluetooth_runtime(add_hal_bundles(add_gpu_bundles(load_manifest(a.manifest, a.on, a.off), a.gpu_bundle), a.hal_bundle))))), a.piano_status_app)
+    plan = add_cdsp_npu_runtime(add_piano_status_app(add_dynamic_island_runtime(add_camera_linux_runtime(add_camera_package(add_bluetooth_runtime(add_hal_bundles(add_gpu_bundles(load_manifest(a.manifest, a.on, a.off), a.gpu_bundle), a.hal_bundle))))), a.piano_status_app))
     if a.plan:
         show_plan(plan)
     elif a.live:

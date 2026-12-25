@@ -26,7 +26,7 @@ REGION1_HOLES = ((0x8af6fd000, 0x8b0000000), (0x8b5500000, 0x8b5700000),
 # Region0's static black list (mirrors MemoryAdoption.h's DarwinPianoRegion0Blacklist):
 # the boot artifacts and firmware carves never adopted.
 REGION0_BLACKLIST = (
-    (0x80000000, 0x89e00000), (0x9b000000, 0x9ee00000), (0xa3400000, 0xa7000000),
+    (0x80000000, 0x89e00000), (0x9b000000, 0xa7000000),
     (0xb8000000, 0xbd980000), (0xd4e00000, 0xd4f00000), (0xd7f00000, 0xd8000000),
     (0xd8000000, 0xe3800000), (0xf3800000, 0x100000000),
 )

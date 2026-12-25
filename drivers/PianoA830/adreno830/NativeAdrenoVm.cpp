@@ -1627,7 +1627,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
      * mapping's bytes exactly as before (cur_bytes/add_bytes/others are then bytes_/bytes/bytes_-rs_bytes_). */
     const bool unique=__atomic_load_n(&native_adreno_gpu_mem_unique_surface,__ATOMIC_RELAXED)!=0;
     const uint64_t cur_bytes=unique?unique_bytes_:bytes_;
-    const uint64_t add_bytes=(unique && !(permissions&ArmSmmu4KPrivileged) && memory->imported())?aliasNewBytes(memory):bytes;
+    const uint64_t add_bytes=(unique && !(permissions&ArmSmmu4KPrivileged))?aliasNewBytes(memory):bytes;
     const uint64_t others=cur_bytes>rs_bytes_?cur_bytes-rs_bytes_:0;
     const uint64_t cap=pg_->config.cap_bytes;
     if(render && cur_bytes+add_bytes>cap+pg_->config.render_over_bytes) {

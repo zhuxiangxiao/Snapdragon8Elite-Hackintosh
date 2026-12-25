@@ -846,17 +846,18 @@ static void health_arena(void)
     d = sensors_dsp_of(&h);
     CHECK(sg_observe(&g, &d, 80001) == SG_OFF && g.reason == SG_REASON_FATAL);
     const char *why = NULL;
-    // the default: the sensors' slice of the CDSP carveout, exactly the arena's size, the whole of it
-    CHECK(PS_ARENA_DEFAULT == 0x9d200000ull && PIANO_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
+    // the default: the sensors' slice of pil-tail, exactly the arena's size, freeing cdsp@9d200000
+    CHECK(PS_ARENA_DEFAULT == 0x9ee00000ull && PIANO_DSP_MEMORY_SENSORS_BYTES == SSR_ARENA_BYTES);
     CHECK(ps_arena_check(PS_ARENA_DEFAULT, SSR_ARENA_BYTES, &why) == 0 && !why);
     CHECK(PIANO_DSP_MEMORY_SENSORS + PIANO_DSP_MEMORY_SENSORS_BYTES == PIANO_DSP_MEMORY_AUDIO);
-    CHECK(PIANO_DSP_MEMORY_AUDIO + PIANO_DSP_MEMORY_AUDIO_BYTES == PIANO_DSP_MEMORY_SPARE);
-    CHECK(PIANO_DSP_MEMORY_SPARE + PIANO_DSP_MEMORY_SPARE_BYTES == PIANO_DSP_MEMORY_BASE + PIANO_DSP_MEMORY_BYTES);
+    CHECK(PIANO_DSP_MEMORY_AUDIO + PIANO_DSP_MEMORY_AUDIO_BYTES == PIANO_DSP_MEMORY_CDSP);
+    CHECK(PIANO_DSP_MEMORY_CDSP + PIANO_DSP_MEMORY_CDSP_BYTES == PIANO_DSP_MEMORY_BASE + PIANO_DSP_MEMORY_BYTES);
     CHECK(ps_arena_check(PS_ARENA_DEFAULT + 0x1000, SSR_ARENA_BYTES, &why) && strstr(why, "audio slice"));
-    CHECK(ps_arena_check(PIANO_DSP_MEMORY_SPARE, 0x1000, &why) && strstr(why, "spare slice"));
+    CHECK(ps_arena_check(PIANO_DSP_MEMORY_SPARE, 0x1000, &why) && strstr(why, "spare/CDSP slice"));
+    CHECK(ps_arena_check(0x9d200000ull, 0x1000, &why) && strstr(why, "cdsp"));
     // the users named in the task: the console mailbox, the GPU's ZAP, PianoVideo, the ADSP's carveouts
     CHECK(ps_arena_check(0x9cb00000ull, SSR_ARENA_BYTES, &why) && strstr(why, "console mailbox"));
-    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "console mailbox"));   // the page below the default
+    CHECK(ps_arena_check(0x9d1ff000ull, 0x2000, &why) && strstr(why, "console mailbox"));   // the page below the CDSP firmware
     CHECK(ps_arena_check(0x9b09a000ull, 0x1000, &why) && strstr(why, "ZAP"));
     CHECK(ps_arena_check(0x9c300000ull, SSR_ARENA_BYTES, &why) && strstr(why, "PianoVideo"));
     CHECK(ps_arena_check(0xb9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "adspslpi"));
@@ -874,7 +875,8 @@ static void health_arena(void)
     CHECK(ps_arena_check(0xa9000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "Kernel area"));
     CHECK(ps_arena_check(0x9b300000ull, SSR_ARENA_BYTES, &why) && !strcmp(why, "camera"));
     CHECK(ps_arena_check(0xe0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "firmware hole"));
-    CHECK(ps_arena_check(0xa0000000ull, SSR_ARENA_BYTES, &why) == 0);   // RAM in the DT and no known user: the owner's risk
+    CHECK(ps_arena_check(0xa0000000ull, SSR_ARENA_BYTES, &why) && strstr(why, "spare/CDSP slice"));
+    CHECK(ps_arena_check(0x8a000000ull, SSR_ARENA_BYTES, &why) == 0);   // RAM in the DT (modem disabled) and no known user: the owner's risk
     for (unsigned i = 0; i < ps_reserved_count; ++i) {          // each entry refuses its own first page, and none touches the default
         CHECK(ps_arena_check(ps_reserved[i].base & ~0xfffull, 0x1000, &why) && why);
         CHECK(ps_reserved[i].base + ps_reserved[i].bytes <= PS_ARENA_DEFAULT || ps_reserved[i].base >= PS_ARENA_DEFAULT + SSR_ARENA_BYTES);

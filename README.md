@@ -81,34 +81,35 @@ fastboot boot（测试）  ──► RAM 镜像（UEFI FD + k27 内核 + ADT + �
 
 | 子系统 / 功能 | 状态 | 说明 |
 | --- | :---: | --- |
-| **CPU** · Oryon 8 核 | ✅ | 全核 SMP，与 Android 对齐的频率曲线，TSENS 温控限频 |
-| **内存** · 24 GB 机型可用内存 | ✅ | 可用 **22.05 GiB**：Mu-Silicium HOB-FDT 实时内存表 + 跳过可复用 CMA + 4 KiB 桌面 VM 对齐与共享 AUTH 缓存 |
-| **GPU** · Adreno 830 原生 Metal（零转译） | ✅ | 120 Hz 零拷贝合成、原生 Metal V2（AIR → NIR → IR3 → PM4，零转译）、4 KiB 分页显存、802 MiB 共享 GPU Tier 与 Adreno 830 硬件 10-bit P010 零拷贝液态/动态壁纸渲染 |
-| **显示** · 内置屏幕 120 Hz | ✅ | 120 Hz 刷新率、4 档原生 HiDPI 缩放、`GopScale` 脏矩形流畅拖窗、夜览（DSPP PCC）、原生截图（注：自动亮度需额外开启 `piano-backlight-auto=1` 并提供本机 `sensors/piano-sensors.pack`） |
-| **存储** · UFS / APFS 持久安装 | ✅ | UFS 4.0 原生 256-PRDT 零拷贝 + 8 MiB QD8 异步引擎（GIC SPI 297 中断 + S2R 排空屏障）、自适应容量 APFS Data 持久卷（1 TB 机型 689 GiB）与写回加速 |
-| **输入** · 触摸屏 | ✅ | 原生内置多指手势（点按、长按、滚动、双指缩放、旋转、防误触）、IRQ-first 低延迟与连通域质心防重压抖动，绑定内置显示器 |
-| **输入** · 键盘保护套 / 触控板 | ✅ | 原生打字与触控板，登录窗口与引导菜单均可用 |
-| **网络** · Wi-Fi | ✅ | 固定绑定 `en0`（含 `--live` 跨版本升级自动自愈）、开机自动连接、开关控制、断线自动重连 |
-| **无线** · 蓝牙 | ✅ | 蓝牙键盘、蓝牙鼠标/触控板、蓝牙耳机与音箱音频、手机配对 |
-| **生态** · 隔空投送 / 接力 | ✅ | AirDrop（AWDL）双向传输、接力等苹果生态功能 |
-| **音频** · 扬声器 / 麦克风 | ✅ | 原厂杜比音效外放，内置麦克风（含 RNNoise 降噪）与主动全双工；注：Siri 语音输入待补 `IOAudio2` DataSource 控件（`AUDIO-003`） |
-| **电源** · 电池与充电 | ✅ | 电量与充电状态显示，小米原装 67W 充电器约 22.5W 快充，支持 80% 充电上限 |
-| **影像** · 摄像头 | ✅ | 零证书前后双摄（`PianoCamera.app` + `sysextd`，纯 Linux 默认构建链内置），Photo Booth 实时预览与前后录像 |
-| **媒体** · 视频硬件解码 | ✅ | Iris 视频核心 H.264 / HEVC 硬件解码（Safari、QuickTime、Chrome 流畅播放） |
-| **浏览器** · Safari / Chrome GPU 加速 | ✅ | 免参数 WebGL 2 与 WebGPU（Adreno 830 硬件适配） |
-| **引导** · 三系统切换（Android / macOS / Debian） | ✅ | UniXNU 引导菜单三系统切换（不触碰预留 Windows 分区） |
-| **桌面与构建链** · 纯 Linux 全流程 | ✅ | 菜单栏 `PianoStatus.app`、灵动岛 `MenuBarAgent`、原生液态/动态壁纸、纯 Linux 零 Mac 全流程构建与安装链（无 Apple ID 提取 `MacOSX.sdk`） |
-| **外设** · USB 主机 / OTG（10 Gbps + UASP） | ✅ | USB-C DRD 角色切换、10 Gbps SuperSpeed+ 外接 NVMe 硬盘盒实测（顺序写 **695 MB/s** / 顺序读 **584 MB/s** / 4K 随机读 7.1k IOPS）、UASP 与 `fskitd` 挂载已实机验证 |
-| **应用** · 第三方 Metal 应用兼容 | 🔧 | 地图（Maps）、火炬之光 II 等已恢复正常渲染；QQ 7.0.6（Electron/ANGLE）局部渲染问题跟踪中（`GPU-005`） |
-| **媒体** · 视频硬件编码（Iris VPU） | 🔧 | 480p / 1080p H.264 硬件编码自检已通过，系统级接入调试中 |
+| **CPU** · Oryon 8 核 | ✅ | 全核 SMP，与原厂一致的频率曲线与温控调度 |
+| **内存** · 24 GB 机型 | ✅ | 可用内存 22.97 GiB |
+| **GPU** · Adreno 830 | ✅ | 原生零转译 Metal V2、120 Hz 桌面合成、液态与动态壁纸 |
+| **NPU / ANE** · Hexagon V79 | ✅ | Hexagon V79 NPU 与 Apple Neural Engine，支持实况文本、照片抠图（拷贝对象） |
+| **显示** · 内置屏幕 120 Hz | ✅ | 120 Hz 刷新率、4 档原生 HiDPI 缩放、夜览、原生截图、系统设置自动调节亮度 |
+| **存储** · UFS 4.0 / APFS | ✅ | 原生 UFS 4.0 高速读写与 APFS 持久化系统盘安装 |
+| **输入** · 触摸屏 | ✅ | 原生多指触控手势（点按、长按、滚动、缩放、旋转、防误触） |
+| **输入** · 键盘保护套 / 触控板 | ✅ | 原生键盘与触控板，登录界面与引导菜单均可用 |
+| **网络** · Wi-Fi | ✅ | 固定 `en0`、开机自动连接、开关控制、断线自动重连 |
+| **无线** · 蓝牙 | ✅ | 蓝牙键鼠、蓝牙耳机与音箱音频、手机配对 |
+| **生态** · 隔空投送 / 接力 | ✅ | AirDrop 双向传输、接力等苹果生态功能 |
+| **音频** · 扬声器 / 麦克风 | ✅ | 原厂杜比音效外放，内置麦克风（含降噪）与全双工通话 |
+| **电源** · 电池与充电 | ✅ | 电量与充电状态显示，67W 原装充电器约 22.5W 快充，支持 80% 充电上限 |
+| **影像** · 摄像头 | ✅ | 前后双摄开箱即用，支持 Photo Booth 实时预览与录像 |
+| **媒体** · 视频硬件解码 | ✅ | H.264 / HEVC 硬件解码，Safari、QuickTime、Chrome 流畅播放 |
+| **媒体** · 视频硬件编码 | ✅ | H.264 / HEVC 硬件编码（Iris VPU / VideoToolbox） |
+| **浏览器** · GPU 加速 | ✅ | Safari / Chrome 原生支持 WebGL 2 与 WebGPU |
+| **引导** · 多系统切换 | ✅ | 支持 Android / macOS / Linux / Windows 多系统引导菜单 |
+| **桌面与构建** · 配套工具 | ✅ | 菜单栏状态工具、灵动岛、支持纯 Linux 全流程构建与安装 |
+| **外设** · USB 主机 / OTG | ✅ | USB-C 10 Gbps（UASP），外接 NVMe 实测读 584 MB/s、写 695 MB/s |
+| **应用** · 第三方 Metal 应用 | 🔧 | 地图、火炬之光 II 等可正常运行；QQ 部分界面渲染优化中 |
 | **显示** · 外接显示器（USB-C DP） | 🔧 | 调试中 |
-| **输入** · 自动旋转 | 🔧 | 加速度计数据已通，日常自动旋转调试中 |
-| **电源** · 睡眠与唤醒 | ⏳ | 保护套与电源键策略已具备，物理实机待验证 |
-| **影像** · FaceTime | ⏳ | 摄像头与麦克风权限已就绪，视频通话预览待验证 |
+| **输入** · 自动旋转 | 🔧 | 传感器数据已通，自动旋转调试中 |
+| **电源** · 睡眠与唤醒 | ⏳ | 待真机验证 |
+| **影像** · FaceTime | ⏳ | 待真机验证 |
 
 ✅ 已在实机验证 · 🔧 调试中 · ⏳ 待验证
 
-支持范围：小米平板 8 Pro · 原厂 ROM OS3.0.303.0 / OS4.0.5 · 不支持 144 Hz、指纹与 NPU。
+支持范围：小米平板 8 Pro · 原厂 ROM OS4.0.0 / OS4.0.5 · 不支持 144 Hz 与指纹。
 
 ## 快速开始
 
@@ -130,7 +131,7 @@ fastboot boot boot-piano-macos-ram-<variant>.img
 ### 升级前必看：全新安装 vs 已有持久化系统盘跨版本升级
 
 - **全新安装（首次引导或新构建的持久化 Data 卷）**：直接执行 `fastboot boot boot-piano-macos-ram-<variant>.img` 即可直进桌面，无需额外操作。
-- **已有持久化系统盘跨版本升级（如 `v0.7.2.x → v0.7.3`，升级前必做！）**：
+- **已有持久化系统盘跨版本升级（如 `v0.7.3 → v0.7.4`，升级前必做！）**：
   1. **不要直接用新镜像启动旧持久化盘**：新版 KC 的 TrustCache 会校验 `/Library/GPUBundles/NativeAdrenoMetalV2.bundle` 等用户态二进制签名，若磁盘上仍是旧版用户态文件，直接引导会卡在 Apple 进度条。
   2. **先在当前可进入的 macOS 里执行用户态升级包**：把新构建出的 `out/userland/userland-update.tar` 拷贝到平板 macOS 内解压并运行：
 
@@ -139,7 +140,7 @@ fastboot boot boot-piano-macos-ram-<variant>.img
      sudo sh apply-update.sh
      ```
 
-     `apply-update.sh` 会自动更新 `NativeAdrenoMetalV2`、HiDPI 显示器配置与用户态守护进程，并在 `--live` 模式下自动修复 `Wi-Fi → en0` 绑定（约 15 秒完成，无损保留全部 Wi-Fi、账号与个人数据）。
+     `apply-update.sh` 会自动更新 `NativeAdrenoMetalV2`、HiDPI 显示器配置、NPU/ANE 运行时、离线烘焙摄像头 `sysext-seed` 与用户态守护进程，并在 `--live` 模式下自动修复 `Wi-Fi → en0` 绑定（约 15 秒完成，无损保留全部 Wi-Fi、账号与个人数据）。
   3. 升级完成后重启进 Fastboot，执行 `fastboot boot <新镜像>` 即可直接进桌面。
   4. **若忘记提前更新、已卡在 Apple 进度条的急救方法**：无需重装或清盘——保持 USB 线连接宿主电脑，通过 USB 调试串口 root shell（如 macOS 主机 `/dev/cu.usbmodem*`）补跑一次 `sudo sh apply-update.sh`，再重启进 Fastboot 重新引导即可无损恢复。
 

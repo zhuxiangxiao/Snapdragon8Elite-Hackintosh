@@ -1051,6 +1051,14 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
   const uint64_t accepted = disk.queueAccepted, full = disk.queueFull, queueTicks = disk.queueWaitTicks,
                  finished = disk.queueFinished, callbacks = disk.queueCallbacks, ioTicks = disk.queueIOTicks,
                  callbackTicks = disk.queueCompletionTicks;
+  const unsigned dActive = disk.directActive, dFbQueued = disk.directFallbackQueued;
+  const unsigned bAct = disk.directBarrier.active ? 1u : 0u;
+  const unsigned bWait = disk.directBarrier.waiting ? 1u : 0u;
+  const unsigned bInflight = disk.directBarrier.inFlight;
+  const uint32_t asyncFree = disk.directAsyncFree, stageFree = disk.directStageFree,
+                 stageQ = disk.directStageQuarantined;
+  const unsigned deferred = disk.deferredCount;
+  const unsigned dirtyBm = disk.overlay.hasDirtyBitmap() ? 1u : 0u;
   env.unlock();
   uint32_t ufsSlots = 0, ufsPeak = 0;
   uint64_t ufsWaits = 0;
@@ -1075,7 +1083,10 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
   snprintf(line, sizeof(line), "mode=%s depth=%u inflight_max=%u waits=%llu bitmap_publications=%llu "
            "write_back=%u dirty=%u fua=%llu cached=%llu fua_ticks=%llu cached_ticks=%llu flushes=%llu barriers=%llu forced=%llu "
            "queue=%u readers=%u writers=%u pending=%u accepted=%llu full=%llu finished=%llu callbacks=%llu "
-           "queue_ticks=%llu worker_ticks=%llu callback_ticks=%llu ufs_slots=%u ufs_peak=%u ufs_waits=%llu "
+           "queue_ticks=%llu worker_ticks=%llu callback_ticks=%llu "
+           "direct_active=%u fb_queued=%u bar_act=%u bar_wait=%u bar_inflight=%u "
+           "async_free=0x%x stage_free=0x%x stage_q=0x%x deferred=%u dirty_bm=%u "
+           "ufs_slots=%u ufs_peak=%u ufs_waits=%llu "
            "store_rd_ticks=%llu store_sync_ticks=%llu "
            "ram=%u qual=%u scratch=%u persist=%u state=%u lba=%llu pages=%llu bound=%llu generation=%llu flags=%u "
            "seed=%08x store_seed=%08x errors=%llu reset_after=%u reset_fastboot=%u "
@@ -1086,6 +1097,7 @@ int NativeRamBlock::directStatsSysctl(struct sysctl_oid *, void *arg, int, struc
            __atomic_load_n(&disk.cachedTicks, __ATOMIC_RELAXED), __atomic_load_n(&disk.flushes, __ATOMIC_RELAXED),
            __atomic_load_n(&disk.barriers, __ATOMIC_RELAXED), __atomic_load_n(&disk.forcedWrites, __ATOMIC_RELAXED),
            queued, readers, writers, pending, accepted, full, finished, callbacks, queueTicks, ioTicks, callbackTicks,
+           dActive, dFbQueued, bAct, bWait, bInflight, asyncFree, stageFree, stageQ, deferred, dirtyBm,
            ufsSlots, ufsPeak, ufsWaits, readTicks, syncTicks,
            !strcmp(selector, "ram"), qual == 1, scratch, &native_ufs_store_mode ? native_ufs_store_mode() : 0,
            state, native_data_persist_first_lba,

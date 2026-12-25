@@ -216,6 +216,16 @@ def camera_linux_root(tmp, head):
                 seed += 1
                 path.write_bytes(build_signed_macho(seed)[0])
                 path.chmod(0o755)
+            elif rel.endswith('Info.plist') and '.systemextension/' in rel:
+                import plistlib
+                path.write_bytes(plistlib.dumps({
+                    'CFBundleIdentifier': ext,
+                    'CFBundleExecutable': ext,
+                    'CFBundleShortVersionString': '1.0',
+                    'CFBundleVersion': '1',
+                    'CMIOExtension': {'CMIOExtensionMachServiceName': f'VAELT5D9YC.{ext}.service'},
+                }, fmt=plistlib.FMT_XML))
+                path.chmod(0o644)
             else:
                 path.write_bytes(b'<synthetic/>')
                 path.chmod(0o644)
@@ -1012,7 +1022,8 @@ class CameraLinuxRuntimeTests(unittest.TestCase):
         _, plan = self.add(root)
         unit = next(u for u in plan['units'] if u['name'] == 'piano-camera-sysextd')
         self.assertTrue(unit['on'] and unit['default_on'] and unit['pinned'])
-        got = {f['dest']: (f['mode'], f['trust'], f['kind']) for f in unit['files']}
+        got = {f['dest']: (f['mode'], f['trust'], f['kind']) for f in unit['files']
+               if not f['dest'].startswith('/private/var/piano/camera-sysextd/sysext-seed/')}
         self.assertEqual(got, {
             '/private/var/piano/camera-sysextd/Helpers/sysextd': ('0755', True, 'file'),
             '/private/var/piano/camera-sysextd/sysextd.sha256': ('0400', False, 'file'),
@@ -1028,10 +1039,11 @@ class CameraLinuxRuntimeTests(unittest.TestCase):
             '/Applications/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension/Contents/MacOS/com.unixnu.PianoCamera.Extension': ('0755', True, 'file'),
             '/Applications/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension/Contents/_CodeSignature/CodeResources': ('0644', False, 'file'),
             '/Applications/PianoCameraCapture.app/Contents/Info.plist': ('0644', False, 'file'),
-            '/Applications/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture': ('0755', False, 'file'),
+            '/Applications/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture': ('0755', True, 'file'),
             '/Applications/PianoCameraCapture.app/Contents/_CodeSignature/CodeResources': ('0644', False, 'file'),
         })
         self.assertEqual(stage.dest_kind('/private/var/piano/camera-sysextd/Helpers/sysextd'), 'file')
+        self.assertEqual(stage.dest_kind('/private/var/piano/camera-sysextd/sysext-seed/db.plist'), 'file')
 
     def test_inactive_when_env_unset(self):
         root = camera_linux_root(self.base, self.head)
@@ -1105,6 +1117,7 @@ class CameraLinuxRuntimeTests(unittest.TestCase):
             '/usr/local/libexec/piano-camera-sysextd-mount',
             '/Applications/PianoCamera.app/Contents/MacOS/PianoCamera',
             '/Applications/PianoCamera.app/Contents/Library/SystemExtensions/com.unixnu.PianoCamera.Extension.systemextension/Contents/MacOS/com.unixnu.PianoCamera.Extension',
+            '/Applications/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture',
         })
         for dest in ('/usr/local/libexec/piano-camera-sysextd-start',
                      '/Library/LaunchDaemons/com.unixnu.piano-camera-sysextd.plist',
@@ -1112,8 +1125,184 @@ class CameraLinuxRuntimeTests(unittest.TestCase):
                      '/Applications/PianoCamera.app/Contents/PkgInfo',
                      '/Applications/PianoCamera.app/Contents/Resources/AppIcon.icns',
                      '/Applications/PianoCamera.app/Contents/_CodeSignature/CodeResources',
-                     '/Applications/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture'):
+                     '/private/var/piano/camera-sysextd/sysext-seed/db.plist'):
             self.assertNotIn(dest, trusted)
+
+    def test_archive_cmio_extras_roundtrips_through_unarchive(self):
+        bake = load_module('camera_bake_under_test', ROOT / 'tooling/camera/extension/bake-sysext.py')
+        service = f'VAELT5D9YC.{bake.EXT}.service'
+        blob = bake.archive_cmio_extras(service)
+        info = {'CMIOExtension': {'CMIOExtensionMachServiceName': service}}
+        self.assertEqual(bake.unarchive(blob), bake.expected_extras(info))
+
+    def test_prepare_linux_runtime_deterministic_and_valid_schema(self):
+        import plistlib
+        bake = load_module('camera_bake_under_test', ROOT / 'tooling/camera/extension/bake-sysext.py')
+        root = camera_linux_root(self.base, self.head)
+        report = json.loads((root / 'report.json').read_text())
+        first = bake.prepare_linux_runtime(root, report)
+        second = bake.prepare_linux_runtime(root, report)
+        self.assertEqual(first['record']['unique_id'], second['record']['unique_id'])
+        db_bytes, db_mode = first['tree']['/Library/SystemExtensions/db.plist']
+        self.assertEqual(db_mode, 0o644)
+        db = plistlib.loads(db_bytes)
+        self.assertEqual(db['version'], 1)
+        self.assertEqual(len(db['extensions']), 1)
+        rec = db['extensions'][0]
+        self.assertEqual(rec['state'], 'activated_enabled')
+        ext_key = f'PianoCamera.app/Contents/Library/SystemExtensions/{bake.EXTNAME}/Contents/MacOS/{bake.EXT}'
+        self.assertEqual(rec['stagedCdhash'], report['files'][ext_key]['cdhash'])
+        self.assertEqual(first['modes']['/Library/SystemExtensions'], 0o755)
+        exec_path = f'{first["record"]["staged_path"]}/Contents/MacOS/{bake.EXT}'
+        self.assertEqual(first['tree'][exec_path][1], 0o755)
+        info_path = f'{first["record"]["staged_path"]}/Contents/Info.plist'
+        self.assertEqual(first['tree'][info_path][1], 0o644)
+
+    def test_add_camera_linux_runtime_sets_camera_bake_and_sysext_seed(self):
+        root = camera_linux_root(self.base, self.head)
+        _, plan = self.add(root)
+        self.assertIn('camera_bake', plan)
+        self.assertIn('camera_bake_module', plan)
+        self.assertTrue(plan.get('camera_bake_live_safe'))
+        unit = next(u for u in plan['units'] if u['name'] == 'piano-camera-sysextd')
+        dests = {f['dest'] for f in unit['files']}
+        self.assertIn('/private/var/piano/camera-sysextd/sysext-seed/db.plist', dests)
+        seed_entries = [f for f in unit['files'] if f['dest'].startswith('/private/var/piano/camera-sysextd/sysext-seed/')]
+        self.assertTrue(all(not f['trust'] for f in seed_entries))
+
+    def test_start_sysextd_sh_syntax_and_seed_install_guard(self):
+        script = ROOT / 'tooling/camera/extension/start-sysextd.sh'
+        r = subprocess.run(['sh', '-n', str(script)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = script.read_text()
+        self.assertIn('plutil_raw()', text)
+        self.assertIn('valid_uuid_dir()', text)
+        self.assertIn('install_sysext_seed()', text)
+        self.assertIn('/usr/bin/plutil -extract "$1" raw -o - "$2"', text)
+        self.assertIn('/bin/launchctl bootout system/com.apple.sysextd >/dev/null 2>&1 || true', text)
+        self.assertIn('0) ;;', text)
+        self.assertIn("''|*[!0-9]*)", text)
+        self.assertIn('never overwrite db.plist wholesale', text)
+        self.assertIn('"$CAM_APP" activate 15 >/dev/null 2>&1 &', text)
+        self.assertIn('"$CAM_APP" activate 10 >/dev/null 2>&1 &', text)
+
+        # Behaviorally exercise every branch of install_sysext_seed() in pure POSIX sh with a Python plutil stub.
+        import plistlib
+        funcs = text.split('plutil_raw() {', 1)[1].split('\ninstall_sysext_seed ||', 1)[0]
+        funcs = 'plutil_raw() {' + funcs
+        cam_id = 'com.unixnu.PianoCamera.Extension'
+        seed_uid = '11111111-2222-3333-4444-555555555555'
+        old_uid = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+        seed_cd = 'a' * 40
+        old_cd = 'b' * 40
+
+        def write_db(path, exts):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(plistlib.dumps({'version': 1, 'extensions': exts}, fmt=plistlib.FMT_XML))
+
+        with tempfile.TemporaryDirectory(prefix='sysextd-guard-') as td:
+            tdp = Path(td)
+            stub_plutil = tdp / 'plutil'
+            stub_plutil.write_text(
+                '#!/usr/bin/env python3\n'
+                'import plistlib, sys\n'
+                'path_expr, plist_path = sys.argv[2], sys.argv[6]\n'
+                'with open(plist_path, "rb") as f:\n'
+                '    cur = plistlib.load(f)\n'
+                'for part in path_expr.split("."):\n'
+                '    if isinstance(cur, dict):\n'
+                '        cur = cur[part]\n'
+                '    elif isinstance(cur, list):\n'
+                '        cur = cur[int(part)]\n'
+                'print(len(cur) if isinstance(cur, list) else cur)\n'
+            )
+            stub_plutil.chmod(0o755)
+            stub_noop = tdp / 'noop'
+            stub_noop.write_text('#!/bin/sh\nexit 0\n')
+            stub_noop.chmod(0o755)
+            patched_funcs = (
+                funcs.replace('/usr/bin/plutil', str(stub_plutil))
+                .replace('/bin/launchctl', str(stub_noop))
+                .replace('/usr/sbin/chown', str(stub_noop))
+                .replace('/usr/bin/find', str(stub_noop))
+            )
+
+            def run_case(name, dst_exts=None, dst_raw=None, create_dirs=()):
+                case = tdp / name
+                src = case / 'src'
+                dst = case / 'dst'
+                src.mkdir(parents=True)
+                dst.mkdir(parents=True)
+                write_db(src / 'db.plist', [{'uniqueID': seed_uid, 'identifier': cam_id,
+                                             'stagedCdhash': seed_cd, 'state': 'activated_enabled'}])
+                (src / seed_uid / 'Contents/MacOS').mkdir(parents=True)
+                (src / seed_uid / 'Contents/MacOS' / cam_id).write_bytes(b'new-bin')
+                if dst_exts is not None:
+                    write_db(dst / 'db.plist', dst_exts)
+                elif dst_raw is not None:
+                    (dst / 'db.plist').write_bytes(dst_raw)
+                for d in create_dirs:
+                    (dst / d).mkdir(parents=True, exist_ok=True)
+                harness = (
+                    f'set -eu\nSEED_SRC="{src}"\nSEED_DST="{dst}"\nCAM_EXT_ID="{cam_id}"\nactivate_mode=""\n'
+                    f'{patched_funcs}\ninstall_sysext_seed\nprintf "MODE=%s\\n" "$activate_mode"\n'
+                )
+                res = subprocess.run(['sh', '-c', harness], capture_output=True, text=True, check=True)
+                return dst, res.stdout
+
+            # 1) Idempotent short-circuit: matching single extension + valid dir -> zero copy, empty activate_mode.
+            dst, out = run_case('idempotent', dst_exts=[{'uniqueID': seed_uid, 'identifier': cam_id,
+                                                         'stagedCdhash': seed_cd, 'state': 'activated_enabled'}],
+                                create_dirs=[seed_uid])
+            self.assertIn('MODE=\n', out)
+            self.assertNotIn('installed pre-baked', out)
+            self.assertFalse((dst / seed_uid / 'Contents').exists())
+
+            # 2) Single-extension upgrade: old cdhash/UUID -> cleans old UUID dir and installs new seed.
+            dst, out = run_case('upgrade', dst_exts=[{'uniqueID': old_uid, 'identifier': cam_id,
+                                                      'stagedCdhash': old_cd, 'state': 'activated_enabled'}],
+                                create_dirs=[old_uid])
+            self.assertIn('installed pre-baked', out)
+            self.assertFalse((dst / old_uid).exists())
+            self.assertTrue((dst / seed_uid / 'Contents/MacOS' / cam_id).is_file())
+            self.assertEqual(plistlib.loads((dst / 'db.plist').read_bytes())['extensions'][0]['stagedCdhash'], seed_cd)
+
+            # 3) Missing db.plist -> installs pre-baked seed.
+            dst, out = run_case('missing')
+            self.assertIn('installed pre-baked', out)
+            self.assertTrue((dst / seed_uid / 'Contents/MacOS' / cam_id).is_file())
+
+            # 4) Empty extensions array (ext_count == 0) -> installs pre-baked seed.
+            dst, out = run_case('empty', dst_exts=[])
+            self.assertIn('installed pre-baked', out)
+            self.assertTrue((dst / 'db.plist').is_file())
+
+            # 5) Multi-extension preserve -> never overwrites db.plist; sets activate_mode=replace when stale cam present.
+            multi = [
+                {'uniqueID': '99999999-0000-0000-0000-000000000000', 'identifier': 'com.example.other',
+                 'stagedCdhash': 'c' * 40, 'state': 'activated_enabled'},
+                {'uniqueID': old_uid, 'identifier': cam_id,
+                 'stagedCdhash': old_cd, 'state': 'activated_enabled'},
+            ]
+            dst, out = run_case('multi_stale', dst_exts=multi, create_dirs=[old_uid])
+            self.assertNotIn('installed pre-baked', out)
+            self.assertIn('MODE=replace\n', out)
+            self.assertEqual(len(plistlib.loads((dst / 'db.plist').read_bytes())['extensions']), 2)
+
+            # 6) Corrupt db.plist -> warning logged, file untouched, no activate.
+            dst, out = run_case('corrupt', dst_raw=b'not-a-valid-plist')
+            self.assertIn('warning: unfamiliar', out)
+            self.assertIn('MODE=\n', out)
+            self.assertEqual((dst / 'db.plist').read_bytes(), b'not-a-valid-plist')
+
+    def test_piano_camera_capture_in_trustcache_on_linux_runtime(self):
+        root = camera_linux_root(self.base, self.head)
+        report = json.loads((root / 'report.json').read_text())
+        _, plan = self.add(root)
+        built = stage.build_all(plan, self.base / 'build')
+        trusted_cdhashes = {h for f, _ in built for h in (f.get('cdhashes') or ([f['cdhash']] if f['cdhash'] else []))}
+        want_capture = report['files']['PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture']['cdhash']
+        self.assertIn(want_capture, trusted_cdhashes)
 
 
 class StillWallpaperOptInTests(unittest.TestCase):
@@ -1304,4 +1493,500 @@ class CleanCloneBuildScriptsTests(unittest.TestCase):
         for entry in ('metal-v2/build-mesa-cross.ini', 'metal-v2/mesa/', 'private/',
                       'unixnu-research/', 'data/camera/'):
             self.assertIn(entry, src)
+
+
+class MultibootInstallerAndWizardTests(unittest.TestCase):
+    """Offline synthetic tests for universal 3/4-OS ESP auto-installer and read-only GPT wizard."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='multiboot-wizard-test-')
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.profile = self.base / 'profile.toml'
+        self.profile.write_text(PROFILE)
+        self.payloads = {}
+        for role in ('kc', 'adt', 'trust', 'seed'):
+            path = self.base / f'{role}.bin'
+            path.write_bytes(f'{role}-payload'.encode())
+            self.payloads[role] = path
+
+    def base_args(self):
+        return ['--profile', self.profile,
+                '--kc', self.payloads['kc'], '--adt', self.payloads['adt'],
+                '--trust', self.payloads['trust'], '--seed', self.payloads['seed']]
+
+    def make_gpt_file(self, name, parts, total_gib, lba_bytes=4096):
+        total_blocks = (total_gib * (1 << 30)) // lba_bytes
+        path = self.base / name
+        path.write_bytes(build_gpt(parts, total_blocks, lba_bytes=lba_bytes))
+        return path
+
+    def test_three_os_layout_without_windows(self):
+        esp = self.base / 'esp3'
+        (esp / 'EFI/linux').mkdir(parents=True)
+        (esp / 'EFI/linux/vmlinuz').write_bytes(b'kernel')
+        (esp / 'EFI/linux/sm8750.dtb').write_bytes(b'dtb')
+        r = run_deploy([*self.base_args(), '--esp-mount', esp])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        ids = [line.split('"')[1] for line in toml.splitlines() if line.startswith('id = "')]
+        self.assertEqual(ids, ['macos', 'android', 'linux', 'fastboot'])
+        self.assertNotIn('id = "windows"', toml)
+        self.assertIn('path = "../linux/vmlinuz"', toml)
+        self.assertIn('dtb = "../linux/sm8750.dtb"', toml)
+
+    def test_four_os_layout_with_ci_windows_and_initrd(self):
+        esp = self.base / 'esp4'
+        win_dir = esp / 'efi/microsoft/boot'
+        win_dir.mkdir(parents=True)
+        win_loader = win_dir / 'bootmgfw.efi'
+        win_loader.write_bytes(b'MZ-synthetic-win')
+        (esp / 'EFI/linux').mkdir(parents=True)
+        (esp / 'EFI/linux/vmlinuz').write_bytes(b'kernel')
+        (esp / 'EFI/linux/piano.dtb').write_bytes(b'dtb')
+        (esp / 'EFI/linux/initrd.img').write_bytes(b'initrd')
+        r = run_deploy([*self.base_args(), '--esp-mount', esp])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(win_loader.read_bytes(), b'MZ-synthetic-win')
+        toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        ids = [line.split('"')[1] for line in toml.splitlines() if line.startswith('id = "')]
+        self.assertEqual(ids, ['macos', 'android', 'linux', 'windows', 'fastboot'])
+        self.assertIn('initrd = "../linux/initrd.img"', toml)
+        self.assertIn('type = "efi"', toml)
+        self.assertIn(r'path = "\\efi\\microsoft\\boot\\bootmgfw.efi"', toml)
+
+    def test_no_windows_omits_entry_when_present(self):
+        esp = self.base / 'esp_nowin'
+        win_dir = esp / 'EFI/Microsoft/Boot'
+        win_dir.mkdir(parents=True)
+        (win_dir / 'bootmgfw.efi').write_bytes(b'MZ-synthetic-win')
+        r = run_deploy([*self.base_args(), '--esp-mount', esp, '--no-windows'])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        self.assertNotIn('id = "windows"', toml)
+        self.assertIn('id = "android"', toml)
+        self.assertIn('id = "fastboot"', toml)
+
+    def test_find_ci_path_backtracks_case_colliding_dirs(self):
+        class FakeNode:
+            def __init__(self, name, children=None, is_file=False):
+                self.name = name
+                self._children = children or []
+                self._is_file = is_file
+
+            def is_dir(self):
+                return not self._is_file
+
+            def is_file(self):
+                return self._is_file
+
+            def iterdir(self):
+                return iter(self._children)
+
+        target = FakeNode('bootmgfw.efi', is_file=True)
+        root = FakeNode('esp', children=[
+            FakeNode('EFI', children=[FakeNode('linux', children=[FakeNode('vmlinuz', is_file=True)])]),
+            FakeNode('efi', children=[FakeNode('microsoft', children=[FakeNode('boot', children=[target])])]),
+        ])
+        with mock.patch.object(deploy, 'Path', side_effect=lambda x: x):
+            hit = deploy.find_ci_path(root, ('EFI', 'Microsoft', 'Boot', 'bootmgfw.efi'), require_file=True)
+        self.assertIs(hit, target)
+
+    def test_gpt_file_auto_detects_sunuefi_root_and_lba(self):
+        esp = self.base / 'esp_sun'
+        (esp / 'Linux').mkdir(parents=True)
+        (esp / 'Linux/vmlinuz').write_bytes(b'kernel')
+        (esp / 'Linux/vmlinuz.dtb').write_bytes(b'dtb')
+        mac_blocks = 80 * (1 << 30) // 4096
+        gpt_path = self.make_gpt_file('sun.gpt', [
+            (1, 'sunuefi_esp', 100, 100 + 262143, gpt_layout.EFI_SYSTEM_GUID),
+            (2, 'sunuefi_root', 262244, 262244 + 8388607, LINUX_FS_GUID),
+            (3, 'macos', 8650852, 8650852 + mac_blocks - 1, LINUX_FS_GUID),
+        ], total_gib=512)
+        parsed = gpt_layout.read_gpt(gpt_path)
+        expected_lba = gpt_layout.plan_macos_layout(parsed)['data_store_lba']
+        r = run_deploy([*self.base_args(), '--esp-mount', esp, '--gpt-file', gpt_path, '--dry-run'])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('native-ufs-root-part=macos', r.stdout)
+        self.assertIn(f'data-persist=2 data-store-lba={expected_lba}', r.stdout)
+        self.assertIn('root = "sunuefi_root"', r.stdout)
+        self.assertIn(f'auto:gpt ({gpt_path})', r.stdout)
+
+    def test_gpt_file_auto_detects_linux_rootfs_and_explicit_overrides(self):
+        esp = self.base / 'esp_ubu'
+        (esp / 'Linux-yz').mkdir(parents=True)
+        (esp / 'Linux-yz/vmlinuz').write_bytes(b'kernel')
+        (esp / 'Linux-yz/vmlinuz.dtb').write_bytes(b'dtb')
+        mac_blocks = 80 * (1 << 30) // 4096
+        gpt_path = self.make_gpt_file('ubu.gpt', [
+            (1, 'esp', 100, 100 + 262143, gpt_layout.EFI_SYSTEM_GUID),
+            (2, 'linux_rootfs', 262244, 262244 + 8388607, LINUX_FS_GUID),
+            (3, 'macos', 8650852, 8650852 + mac_blocks - 1, LINUX_FS_GUID),
+        ], total_gib=512)
+        r_auto = run_deploy([*self.base_args(), '--esp-mount', esp, '--gpt-file', gpt_path, '--dry-run'])
+        self.assertEqual(r_auto.returncode, 0, r_auto.stderr)
+        self.assertIn('root = "linux_rootfs"', r_auto.stdout)
+
+        r_ovr = run_deploy([
+            *self.base_args(), '--esp-mount', esp, '--gpt-file', gpt_path,
+            '--root-part', 'macos', '--data-store-lba', '424242',
+            '--linux-root', 'custom_linux', '--dry-run',
+        ])
+        self.assertEqual(r_ovr.returncode, 0, r_ovr.stderr)
+        self.assertIn('data-persist=2 data-store-lba=424242', r_ovr.stdout)
+        self.assertIn('root = "custom_linux"', r_ovr.stdout)
+        self.assertIn('(explicit)', r_ovr.stdout)
+
+    def test_gpt_layout_protects_sunuefi_esp_and_efi_guid(self):
+        prot_name, _ = gpt_layout.is_protected_partition('sunuefi_esp', LINUX_FS_GUID)
+        self.assertTrue(prot_name)
+        prot_guid, _ = gpt_layout.is_protected_partition('custom_boot', gpt_layout.EFI_SYSTEM_GUID)
+        self.assertTrue(prot_guid)
+        mac_blocks = 64 * (1 << 30) // 4096
+        gpt_path = self.make_gpt_file('roles.gpt', [
+            (1, 'custom_efi', 100, 100 + 262143, gpt_layout.EFI_SYSTEM_GUID),
+            (2, 'linux_rootfs', 262244, 262244 + 8388607, LINUX_FS_GUID),
+            (3, 'windows', 8650852, 8650852 + 262143, gpt_layout.MICROSOFT_BASIC_DATA_GUID),
+            (4, 'macos', 8912996, 8912996 + mac_blocks - 1, LINUX_FS_GUID),
+        ], total_gib=512)
+        parsed = gpt_layout.read_gpt(gpt_path)
+        with self.assertRaises(SystemExit) as ctx:
+            gpt_layout.plan_macos_layout(parsed, partition_name='custom_efi')
+        self.assertIn('REFUSED:', str(ctx.exception))
+        plan = gpt_layout.plan_macos_layout(parsed)
+        self.assertEqual(plan['multiboot']['esp']['name'], 'custom_efi')
+        self.assertEqual(plan['multiboot']['linux_root']['name'], 'linux_rootfs')
+        self.assertEqual(plan['multiboot']['windows']['name'], 'windows')
+        self.assertEqual(plan['multiboot']['macos']['name'], 'macos')
+
+    def test_gpt_layout_wizard_capacity_tiers(self):
+        cases = (
+            (256, '256GB', 3, 'tight'),
+            (512, '512GB', 4, '4-OS'),
+            (1024, '1TB', 4, '4-OS'),
+        )
+        for gib, tier, os_count, token in cases:
+            with self.subTest(gib=gib):
+                # Deliberately omit macos partition to verify --wizard works standalone
+                gpt_path = self.make_gpt_file(f'wiz_{gib}.gpt', [
+                    (1, 'userdata', 100, 100 + 1000, LINUX_FS_GUID),
+                ], total_gib=gib)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = gpt_layout.main(['--gpt-file', str(gpt_path), '--wizard'])
+                self.assertEqual(rc, 0)
+                data = json.loads(buf.getvalue())
+                self.assertTrue(data['read_only'])
+                self.assertEqual(data['capacity_tier'], tier)
+                self.assertEqual(data['recommended_os_count'], os_count)
+                self.assertIn(token, ' '.join(data['notes']))
+
+    def test_track_c_static_hygiene(self):
+        for path in (GPT_LAYOUT, DEPLOY_ESP, BUILD_AND_INSTALL_DOC):
+            text = path.read_text()
+            self.assertNotIn('piano-multiboot', text.lower(), path)
+            self.assertNotIn('SKI-NIGHT', text, path)
+            self.assertNotRegex(text, r'data-store-lba=\d{6,}', path)
+
+
+class CdspNpuOutOfBoxTests(unittest.TestCase):
+    """Offline tests for Hexagon V79 CDSP/NPU build flags, staging, launchd guards and profile placement."""
+
+    def test_cdsp_npu_build_sh_freestanding(self):
+        text = (ROOT / 'tooling/cdsp-npu/build.sh').read_text()
+        self.assertIn('-ffreestanding', text)
+        self.assertIn('-nostdinc', text)
+        self.assertIn('-print-resource-dir', text)
+
+    def test_stage_cdsp_npu_runtime(self):
+        import plistlib
+
+        def make_runtime(base, with_dsp=True):
+            rt = base / ('rt_dsp' if with_dsp else 'rt_nodsp')
+            rt.mkdir(parents=True, exist_ok=True)
+            expected_machos = {}
+            for idx, name in enumerate(('libcdsprpc.dylib', 'piano-npud', 'piano-cdsp-ctl',
+                                        'piano-ane-stat', 'piano-cdsp-bench', 'piano-aned'), start=41):
+                data, cd = build_signed_macho(idx)
+                p = rt / name
+                p.write_bytes(data)
+                p.chmod(0o755)
+                expected_machos[name] = cd.hex()
+            (rt / 'libpiano_npu_skel.so').write_bytes(b'\x7fELF-skel')
+            if with_dsp:
+                dsp = rt / 'dsp'
+                dsp.mkdir()
+                for dsp_name in ('fastrpc_shell_unsigned_3', 'libc++.so.1', 'libc++abi.so.1', 'fastrpc_shell_3'):
+                    (dsp / dsp_name).write_bytes(b'\x7fELF-' + dsp_name.encode())
+            return rt, expected_machos
+
+        with tempfile.TemporaryDirectory(prefix='cdsp-npu-stage-') as td:
+            base = Path(td)
+            for with_dsp in (True, False):
+                with self.subTest(with_dsp=with_dsp):
+                    rt, expected = make_runtime(base, with_dsp=with_dsp)
+                    # Source plists must never set Disabled by hand (stage.py check_jobs enforces it).
+                    for plist_name in ('com.piano.npud.plist', 'com.piano.ane-bootstrap.plist', 'com.piano.aned.plist'):
+                        src_plist = plistlib.loads((ROOT / 'tooling/cdsp-npu/ane_system' / plist_name).read_bytes())
+                        self.assertNotIn('Disabled', src_plist, plist_name)
+                    with mock.patch.dict(os.environ, {'PIANO_CDSP_NPU_DIR': str(rt)}):
+                        plan = stage.add_cdsp_npu_runtime({'units': []})
+                    self.assertEqual([u['name'] for u in plan['units']],
+                                     ['piano-cdsp-npu', 'piano-ane-bootstrap', 'piano-aned'])
+                    aned_unit = next(u for u in plan['units'] if u['name'] == 'piano-aned')
+                    self.assertFalse(aned_unit['on'])
+                    self.assertFalse(aned_unit['default_on'])
+                    built = stage.build_all(plan, base / f'build_{with_dsp}')
+                    trusted = {f['dest']: f['cdhash'] for f, _ in built if f['trust']}
+                    self.assertEqual(set(trusted), {
+                        '/usr/local/lib/libcdsprpc.dylib',
+                        '/usr/local/libexec/piano-npud',
+                        '/usr/local/bin/piano-cdsp-ctl',
+                        '/usr/local/bin/piano-ane-stat',
+                        '/usr/local/bin/piano-cdsp-bench',
+                        '/usr/local/libexec/piano-aned',
+                    })
+                    self.assertEqual(set(trusted.values()), set(expected.values()))
+                    for f, data in built:
+                        if f['dest'].endswith(('.so', '.sh', 'piano-npud-start', 'piano-ane-bootstrap',
+                                               'piano-ane-rollback', '.plist',
+                                               'fastrpc_shell_unsigned_3', 'libc++.so.1',
+                                               'libc++abi.so.1', 'fastrpc_shell_3')):
+                            self.assertFalse(f['trust'], f['dest'])
+                        if f['dest'] == '/Library/LaunchDaemons/com.piano.aned.plist':
+                            self.assertTrue(plistlib.loads(data).get('Disabled'))
+                        if f['dest'] in ('/Library/LaunchDaemons/com.piano.npud.plist',
+                                         '/Library/LaunchDaemons/com.piano.ane-bootstrap.plist'):
+                            self.assertNotIn('Disabled', plistlib.loads(data))
+                    if with_dsp:
+                        self.assertIn('/usr/local/lib/dsp/fastrpc_shell_unsigned_3', {f['dest'] for f, _ in built})
+                    else:
+                        self.assertNotIn('/usr/local/lib/dsp/fastrpc_shell_unsigned_3', {f['dest'] for f, _ in built})
+
+    def test_npud_start_and_ane_bootstrap_shell_guards(self):
+        npud_sh = ROOT / 'tooling/cdsp-npu/ane_system/piano-npud-start.sh'
+        boot_sh = ROOT / 'tooling/cdsp-npu/ane_system/piano-ane-bootstrap.sh'
+        for sh_path in (npud_sh, boot_sh):
+            syn = subprocess.run(['/bin/sh', '-n', str(sh_path)], capture_output=True, text=True)
+            self.assertEqual(syn.returncode, 0, syn.stderr)
+
+        with tempfile.TemporaryDirectory(prefix='npu-guards-') as td:
+            tdp = Path(td)
+            disabled = tdp / 'piano-ane-disabled'
+            dsp = tdp / 'dsp'
+            dsp.mkdir()
+            npud_bin = tdp / 'piano-npud'
+            npud_bin.write_text('#!/bin/sh\necho NPUD_EXEC\n')
+            npud_bin.chmod(0o755)
+            aned_bin = tdp / 'piano-aned'
+            aned_bin.write_text('#!/bin/sh\nexit 0\n')
+            aned_bin.chmod(0o755)
+            stub_lc = tdp / 'stub-launchctl'
+            stub_lc.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$STUB_LC_LOG"\nexit 0\n')
+            stub_lc.chmod(0o755)
+            stub_sc = tdp / 'stub-sysctl'
+            stub_sc.write_text('#!/bin/sh\nexit 0\n')
+            stub_sc.chmod(0o755)
+            lc_log = tdp / 'lc.log'
+
+            base_env = {
+                **os.environ,
+                'PIANO_ANE_DISABLED_FILE': str(disabled),
+                'PIANO_DSP_DIR': str(dsp),
+                'PIANO_NPUD_BIN': str(npud_bin),
+                'PIANO_ANED_BIN': str(aned_bin),
+                'PIANO_LAUNCHCTL_BIN': str(stub_lc),
+                'PIANO_SYSCTL_BIN': str(stub_sc),
+                'STUB_LC_LOG': str(lc_log),
+                'PIANO_BOOTARGS_OVERRIDE': 'smp=1 piano-cdsp=2',
+                'PIANO_CDSP_READY_SKIP': '1',
+                'PIANO_ANE_WAIT_TIMEOUT': '1',
+            }
+
+            # 1) Kill-switch present -> both exit 0 without executing daemons.
+            disabled.write_text('1')
+            r1 = subprocess.run(['/bin/sh', str(npud_sh)], env=base_env, capture_output=True, text=True)
+            r2 = subprocess.run(['/bin/sh', str(boot_sh)], env=base_env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertNotIn('NPUD_EXEC', r1.stdout)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn('disabled', r2.stdout)
+            disabled.unlink()
+
+            # 2) piano-cdsp=0 -> both exit 0 without launching.
+            env_off = {**base_env, 'PIANO_BOOTARGS_OVERRIDE': 'smp=1 piano-cdsp=2 piano-cdsp=0'}
+            r1 = subprocess.run(['/bin/sh', str(npud_sh)], env=env_off, capture_output=True, text=True)
+            r2 = subprocess.run(['/bin/sh', str(boot_sh)], env=env_off, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertNotIn('NPUD_EXEC', r1.stdout)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn('keeping stock ANE', r2.stdout)
+
+            # 3) Missing DSP files -> both exit 0 without launching.
+            r1 = subprocess.run(['/bin/sh', str(npud_sh)], env=base_env, capture_output=True, text=True)
+            r2 = subprocess.run(['/bin/sh', str(boot_sh)], env=base_env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertNotIn('NPUD_EXEC', r1.stdout)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn('missing DSP runtime', r2.stdout)
+
+            # 4) All guards satisfied -> npud-start execs piano-npud; bootstrap waits and exits 0 safely without socket.
+            (dsp / 'fastrpc_shell_unsigned_3').write_bytes(b'sh')
+            (dsp / 'libpiano_npu_skel.so').write_bytes(b'sk')
+            r1 = subprocess.run(['/bin/sh', str(npud_sh)], env=base_env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertIn('NPUD_EXEC', r1.stdout)
+            r2 = subprocess.run(['/bin/sh', str(boot_sh)], env=base_env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn('not ready', r2.stdout)
+
+    def test_profile_cdsp_in_tail(self):
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            from pip._vendor import tomli as tomllib
+        profile = ROOT / 'configs/profiles/piano-120hz-v2.toml'
+        values = tomllib.loads(profile.read_text())
+        self.assertIn('piano-cdsp=2', values['args'])
+        helper = load_module('npu_profile_args', ROOT / 'tooling/adt/profile_args.py')
+        builder = load_module('npu_ram_builder', ROOT / 'tooling/bootimg/build-ram-images.py')
+        boot = load_module('npu_boot_args', ROOT / 'tooling/adt/boot_args.py')
+        args = helper.load_profile(profile, {'PIANO_DATA_STORE_LBA': '123456'})
+        base = builder.deny_exec(args, (), [])
+        _one, smp, tail = builder.boot_entry_args(boot, base)
+        self.assertIn('piano-cdsp=2', tail)
+        self.assertLessEqual(len(smp.encode()), 1013)
+        merged_bytes = len(smp.encode()) + (1 + len(' '.join(tail).encode()) if tail else 0)
+        self.assertLessEqual(merged_bytes, 4095)
+
+    def test_npud_plist_keepalive_has_no_pathstate(self):
+        import plistlib
+        plist = plistlib.loads((ROOT / 'tooling/cdsp-npu/ane_system/com.piano.npud.plist').read_bytes())
+        self.assertEqual(plist['KeepAlive'], {'SuccessfulExit': False})
+        self.assertNotIn('PathState', plist['KeepAlive'])
+
+    def test_ane_bootstrap_all_early_exits_roll_back_stock_ane(self):
+        import socket
+        boot_sh = ROOT / 'tooling/cdsp-npu/ane_system/piano-ane-bootstrap.sh'
+        with tempfile.TemporaryDirectory(prefix='ane-rollback-') as td:
+            tdp = Path(td)
+            disabled = tdp / 'piano-ane-disabled'
+            dsp = tdp / 'dsp'
+            dsp.mkdir()
+            aned_bin = tdp / 'piano-aned'
+            aned_bin.write_text('#!/bin/sh\nexit 0\n')
+            aned_bin.chmod(0o755)
+            event_log = tdp / 'events.log'
+            stub_lc = tdp / 'stub-launchctl'
+            stub_lc.write_text(
+                '#!/bin/sh\n'
+                'printf "launchctl %s\\n" "$*" >> "$STUB_EVENT_LOG"\n'
+                'if [ "${1:-}" = print ] && [ "${2:-}" = system/com.piano.aned ]; then\n'
+                '  printf "state = running\\n"\n'
+                'fi\n'
+                'exit 0\n'
+            )
+            stub_lc.chmod(0o755)
+            stub_sc = tdp / 'stub-sysctl'
+            stub_sc.write_text('#!/bin/sh\nprintf "sysctl %s\\n" "$*" >> "$STUB_EVENT_LOG"\nexit 0\n')
+            stub_sc.chmod(0o755)
+            stub_ctl = tdp / 'stub-cdsp-ctl'
+            stub_ctl.write_text('#!/bin/sh\nprintf "cdsp-ctl %s\\n" "$*" >> "$STUB_EVENT_LOG"\nexit 0\n')
+            stub_ctl.chmod(0o755)
+            stub_pkill = tdp / 'stub-pkill'
+            stub_pkill.write_text('#!/bin/sh\nprintf "pkill %s\\n" "$*" >> "$STUB_EVENT_LOG"\nexit 0\n')
+            stub_pkill.chmod(0o755)
+            stub_stat = tdp / 'stub-ane-stat'
+            stub_stat.write_text('#!/bin/sh\nprintf "npud  : online pid=1 uptime=1s hmx=1 mhz=1200\\n"\n')
+            stub_stat.chmod(0o755)
+
+            base_env = {
+                **os.environ,
+                'PIANO_ANE_DISABLED_FILE': str(disabled),
+                'PIANO_DSP_DIR': str(dsp),
+                'PIANO_ANED_BIN': str(aned_bin),
+                'PIANO_ANED_PLIST': str(tdp / 'com.piano.aned.plist'),
+                'PIANO_ANE_STAT_BIN': str(stub_stat),
+                'PIANO_LAUNCHCTL_BIN': str(stub_lc),
+                'PIANO_SYSCTL_BIN': str(stub_sc),
+                'PIANO_CDSP_CTL_BIN': str(stub_ctl),
+                'PIANO_PKILL_BIN': str(stub_pkill),
+                'STUB_EVENT_LOG': str(event_log),
+                'PIANO_BOOTARGS_OVERRIDE': 'smp=1 piano-cdsp=2',
+                'PIANO_ANE_WAIT_TIMEOUT': '1',
+                'PIANO_NPUD_SOCK': str(tdp / 'missing.sock'),
+            }
+
+            def check_branch(label, env, setup=None, teardown=None):
+                with self.subTest(branch=label):
+                    event_log.unlink(missing_ok=True)
+                    if setup:
+                        setup()
+                    try:
+                        res = subprocess.run(['/bin/sh', str(boot_sh)], env=env, capture_output=True, text=True)
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                        calls = event_log.read_text() if event_log.exists() else ''
+                        self.assertIn('launchctl disable system/com.piano.aned', calls)
+                        self.assertIn('launchctl enable system/com.apple.aned', calls)
+                        self.assertNotIn('cdsp-ctl boot', calls)
+                        self.assertNotIn('pkill -x mediaanalysisd', calls)
+                    finally:
+                        if teardown:
+                            teardown()
+
+            check_branch('disabled_file', base_env,
+                         setup=lambda: disabled.write_text('1'),
+                         teardown=lambda: disabled.unlink(missing_ok=True))
+            check_branch('cdsp_off', {**base_env, 'PIANO_BOOTARGS_OVERRIDE': 'smp=1 piano-cdsp=0'})
+            check_branch('missing_dsp_or_aned', base_env)
+
+            def write_dsp():
+                (dsp / 'fastrpc_shell_unsigned_3').write_bytes(b'sh')
+                (dsp / 'libpiano_npu_skel.so').write_bytes(b'sk')
+
+            check_branch('hmx_timeout', base_env, setup=write_dsp)
+
+            # Happy path: hmx=1 + com.piano.aned running -> verify exact call ordering.
+            sock_path = tdp / 'npud.sock'
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                srv.bind(str(sock_path))
+                srv.listen(1)
+                event_log.unlink(missing_ok=True)
+                ok_env = {**base_env, 'PIANO_NPUD_SOCK': str(sock_path)}
+                res = subprocess.run(['/bin/sh', str(boot_sh)], env=ok_env, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                lines = event_log.read_text().splitlines()
+                ctl_idx = next(i for i, l in enumerate(lines) if l == 'cdsp-ctl boot')
+                boot_idx = next(i for i, l in enumerate(lines) if l.startswith('launchctl bootstrap system ') and l.endswith('com.piano.aned.plist'))
+                chipid_idx = next(i for i, l in enumerate(lines) if l == 'sysctl -w debug.piano_ane_chipid=1')
+                pkill_idx = next(i for i, l in enumerate(lines) if l == 'pkill -x mediaanalysisd')
+                self.assertLess(ctl_idx, boot_idx)
+                self.assertLess(chipid_idx, pkill_idx)
+            finally:
+                srv.close()
+
+    def test_ensure_ane_dt_node_publishes_hardware_platform(self):
+        # SiriTTS NeuralTTSUtils::is_ane_available() passes MGCopyAnswer("HardwarePlatform")
+        # directly to CFStringCompare without a NULL check; ensureAneDeviceTreeNode() must
+        # idempotently publish platform-name ("t8132") on IODeviceTree:/ and compatible
+        # ("arm-io,t8132") on IODeviceTree:/arm-io when enabling the ANE node.
+        src = (ROOT / 'drivers/PianoCdsp/PianoCdspService.cpp').read_text()
+        start = src.index('static void ensureAneDeviceTreeNode(void)')
+        end = src.index('\n}\n', start)
+        body = src[start:end]
+        for marker in (
+            'copyParentEntry(gIODTPlane)',
+            'dtRoot->getProperty("platform-name")',
+            '"t8132"',
+            'dtRoot->setProperty("platform-name", dPlat)',
+            'dtRoot->release()',
+            'armIo->getProperty("compatible")',
+            '"arm-io,t8132"',
+            'armIo->setProperty("compatible", dArmCompat)',
+        ):
+            self.assertIn(marker, body)
+
+
+
 

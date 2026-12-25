@@ -1,0 +1,46 @@
+{
+  "name": "PianoCdsp",
+  "bundle": "com.unixnu.driver.PianoCdsp",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoCdsp/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOSurface": "1.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "com.unixnu.driver.ARMPlatformStandIn": "1.0.0",
+    "com.unixnu.driver.NativeUfs": "1.0.0",
+    "com.unixnu.driver.PianoA830": "1.0.0"
+  },
+  "personalities": {
+    "PianoCdsp": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoCdsp",
+      "IOClass": "PianoCdsp",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "PianoCdsp",
+      "IOUserClientClass": "PianoCdspUserClient"
+    },
+    "H11ANEIn": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoCdsp",
+      "IOClass": "H11ANEIn",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "H11ANEIn",
+      "IOUserClientClass": "H11ANEInUserClient"
+    },
+    "ANEDriver": {
+      "CFBundleIdentifier": "com.unixnu.driver.PianoCdsp",
+      "IOClass": "ANEDriver",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "IOMatchCategory": "ANEDriver",
+      "IOUserClientClass": "H11ANEInUserClient"
+    }
+  }
+}

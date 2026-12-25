@@ -54,6 +54,12 @@
       "date": "2026-12-25",
       "summary": "Unified dual-tablet & public clean-clone parity release: ArmDTPlatform excludeList('options') + FD skip-ESP-loader (BOOT-003), TouchMatrix connected-domain centroid + IRQ-first eliminating 33x heavy-press jitter (TOUCH-002), 4-tier HiDPI + GopScale scaled dirty rects + 22 GiB DPU page check (DISPLAY-005), Metal V2 500..505 zero-copy HW YCbCr fixing neon-green live wallpaper & stutter (GPU-006), and live upgrade en0 auto-heal + nohup removal + zero-arg build-all-linux.sh PIANO_DUMP_SEED (USERLAND-003).",
       "snapshot": "v0.7.3-20261225"
+    },
+    {
+      "tag": "v0.7.4",
+      "date": "2026-12-25",
+      "summary": "Release: +530 MiB region0 reclaim (22.97 GiB usable, pil-tail 70 MiB blacklisted) + universal 3/4-OS ESP auto-installer & read-only GPT wizard (BOOT-004), NativeUfs async slot snapshot fix + bindfs vfs_busy guard (STORAGE-002), out-of-box Hexagon V79 CDSP/NPU + ANE Live Text & Copy Subject + platform-name=t8132 SiriTTS fix (NPU-001), native PianoAlsService auto-brightness toggle (DISPLAY-006), and zero-click offline-baked camera sysext-seed + PianoCameraCapture static TrustCache (CAM-003). Verified live on dual OS4.0.0 / OS4.0.5 tablets.",
+      "snapshot": "v0.7.4-20261225"
     }
   ]
 }

@@ -947,3 +947,80 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `drivers/PianoKeyboard/PianoClickpad.h`: `8eaeca53941d5f9f5548e22e698f0135eecbbf9678fc8c9894948ae48d344a62` -> `2d153417205984afad665b435452e8c3c77550b30ed86f2ba7624eee22ac1544` (4742 bytes, Class A, `committed`)
 - `drivers/PianoVideo/VideoEncGeometry.h`: `ec165d487ba36320b8dc4dd1d45c95b7c0c21d23057a3e4ca3bb7bc68efbed4d` -> `182bb870232f20cf01f82ef283a9f1cf5e7d330c1bc36187057d35d2150cdb83` (12310 bytes, Class A, `committed`)
 - `drivers/PianoVideo/VideoEncSession.h`: `e3e04df415a0a8fac0cc147a788bfc086865e68b9889ab1cf6d81e8b7af45123` -> `33ef2c190896d6784c370c2166529bf71ea12225061497f2ded787d9df612700` (35560 bytes, Class A, `committed`)
+### 2026-12-25 v0.7.4 Track A: Region 0 Kernel/Modem PIL Reclaim (+530 MiB) & Hexagon V79 CDSP/FastRPC/Live Text (pil-tail 70 MiB Blacklisted)
+- `configs/profiles/piano-120hz-v2.toml`: `d8accd421c97b2f328e10d12c2b2ced775ce3e3c559addcd50ae763b770ea3ae` -> `21323a0ad856f7f8e85de5fb00ced7e9cff7246c52e978c632f7eab4977ab595` (5054 bytes, Class A, `committed`)
+- `items[kernel.src.NativeAdrenoVm.cpp]` (`drivers/PianoA830/adreno830/NativeAdrenoVm.cpp`): `53a93297282c07dd16853e721bdad3942cb22cfe700e00323a4294aeaba0b458` -> `2f922e71d4b2e5f0c3bd58777535fbdf7b0a0df98e7fe0ba01260ae3c07b90f0` (107701 bytes, Class A, `committed`)
+- `drivers/PianoA830/adreno830/NativeAdrenoVm.cpp`: `53a93297282c07dd16853e721bdad3942cb22cfe700e00323a4294aeaba0b458` -> `2f922e71d4b2e5f0c3bd58777535fbdf7b0a0df98e7fe0ba01260ae3c07b90f0` (107701 bytes, Class A, `committed`)
+- `drivers/PianoA830/adreno830/tests/test_pagedvm.cpp`: `ad910da0250d9e3fc1e586908a3c41f3b9374cdbbde10994bee04ca707f44047` -> `f45558a5b04a91bb59320395de77c7a3d32f54aa0765a298d4890d1e11802f09` (63068 bytes, Class A, `committed`)
+- `firmware/patches/darwinboot/0005-DarwinBoot-22g-excluded-and-region0-outside-adoption.patch`: `247bc4029208908b5f608e68a010cfbee3113eb6fb4caaf58164df1eb44082a5` -> `3797cf41ec539d38042943d0f37afe264b1f6f193ea4e788300df558167764c6` (111213 bytes, Class A, `committed`)
+- `k27/patches/k273/0021-vm-adopt-outside-dram-and-excluded-region1-holes.patch`: `bfffae805c8ec4ee7c3a3301248c137d54cf5320537d29ae33698ba7f6ef4e92` -> `502d99a6746257f128e53b1e07d00de056785413298fdfd1e01a64b630dd511a` (49276 bytes, Class A, `committed`)
+- `k27/patches/k273/README.md`: `2c7a69d048b3698de6cadf35b42f06fd117297fe957db62fbfccfeb6219c5980` -> `cf69999c2df8e527da7553f0f074acd0a80e00a1b5f8c5d6d3e51f0d672f158d` (26303 bytes, Class A, `committed`)
+- `items[script.boot_args.py]` (`tooling/adt/boot_args.py`): `20eeb9f6dba985902d353c990ce1ddd1f32ba10175672f51b6887dae62042118` -> `64a139e77a83056f4a53eb859a3e5d7ba2f683a6279cbe2325fdfc5b932632d9` (27223 bytes, Class A, `committed`)
+- `tooling/adt/check-ram-window.py`: `a5c20753231baf5964766476d1d4525424dc88b68ecf5a3cbb984c8ea5c77bc6` -> `552ae61cd4193a805df8f33c711b27710763de3d53285c79732f4a0397e51069` (8670 bytes, Class A, `committed`)
+- `items[script.build-native-image.sh]` (`tooling/k27/build-native-image.sh`): `8eb5533a8a0c6d5d20fc4f0d5293eabe9c289141eeb60c5b288cd6165b73c48d` -> `395a468bb292a2e0775498c3714a19a23e8ac2cba3e13bf2b4f69f2b95b3b57b` (22013 bytes, Class A, `committed`)
+- `tooling/k27/build-native-image.sh`: `8eb5533a8a0c6d5d20fc4f0d5293eabe9c289141eeb60c5b288cd6165b73c48d` -> `395a468bb292a2e0775498c3714a19a23e8ac2cba3e13bf2b4f69f2b95b3b57b` (22013 bytes, Class A, `committed`)
+- `tooling/k27/build-native-piano-video.sh`: `c658655cd7f38b0cccf5fe4e3575bfd9a49c627293f2c34719e222baff39e679` -> `384983d6fca9e5e9629f3d3b875cba6ecb062924592287b1852b1b34929c912b` (8004 bytes, Class A, `committed`)
+- `tools/tests/test_gpu_camera_memory_invariants.py`: `65f52c8e287d415bfb3dbe0d210a1151fd8352815123cc45a4cca38a6cb7df45` -> `06a588c42d0273efb003df9890b507d8f85b055a62078995fe7fac85c9ce2e32` (9627 bytes, Class A, `committed`)
+- `tools/tests/test_memory_adoption_geometry.py`: `fdd54742b9c974921a29549c00f9d2d5250285b87f2c5a2a42eb1b0bd166b873` -> `32ef636c6af4b9118e96f4fa99c8afb1b00c84f99962919d4ee0e19b5f0cb26b` (61556 bytes, Class A, `committed`)
+- `tools/tests/test_profile_and_userland.py`: `6e639b8bfd3d8999b21d3ccbc2c7b33918969ff1560dd5bc9eda8c5a9b3b8348` -> `b9fd2745ab4d474c24bdc014e2863f162105a5661e193b6d31ba1d60caf8c1c4` (21627 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4 Track B: Auto-Brightness Sensor Pack (sunuefi_esp, --ubuntu-dir, Auto-Stage, piano-backlight-auto=1)
+- `tooling/linux/build-all-linux.sh`: `334a37c2cbf061ec7c0b83abef274854ccbd25d37d668afbf5d03036152dba96` -> `e8dde1f3ea3aafcd713a8d8648515e3623037f3ac4a3df11aee51c545a2f0d31` (22290 bytes, Class A, `committed`)
+- `configs/profiles/piano-120hz-v2.toml`: `21323a0ad856f7f8e85de5fb00ced7e9cff7246c52e978c632f7eab4977ab595` -> `02aa32e3012e36784bb83936486d0f114d55c3a78ea3b3ec6dd25507fecde8bf` (5083 bytes, Class A, `committed`)
+- `tools/tests/test_profile_and_userland.py`: `b9fd2745ab4d474c24bdc014e2863f162105a5661e193b6d31ba1d60caf8c1c4` -> `0aadf4ce214ba88925277165b380212471669b24bb4ec54bf9c161a95c53d7d8` (21675 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4 Track C: Universal 3/4-OS ESP Auto-Installer & Read-Only Adaptive GPT Wizard
+- `docs/zh-CN/build-and-install.md`: `28b3ce38f95a5f90c98434b4e06bc66a3fb343d50a0c72ec8eb9d2d2d2a2f3d1` -> `4867b6c1bed136ea9eeecdc04c6b03209b126add2b33214bc8aa525f98b2bc03` (45755 bytes, Class A, `committed`)
+- `tooling/linux/gpt-layout.py`: `b0afcbfab5c7c8f68f5308a7faf8d6c2177aa6989de3f7b49f62f9f9ce309212` -> `773337af61d703adc930128640f3ba220817464eb79b1bdd4e30a06d65a1668e` (27030 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4 Review Hardening: FastRPC Overflow Checks & Minor Script Guards
+- `tooling/linux/build-all-linux.sh`: `e8dde1f3ea3aafcd713a8d8648515e3623037f3ac4a3df11aee51c545a2f0d31` -> `072d8e44478295afb66c9e243df04a3085610950e0feff3e37d9b4354b4c0cea` (22290 bytes, Class A, `committed`)
+- `tooling/linux/gpt-layout.py`: `773337af61d703adc930128640f3ba220817464eb79b1bdd4e30a06d65a1668e` -> `a4593060d30f39260b46933c513d4fdf5cdb8c0b39be5f582a22cd018878f782` (27164 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4 Linux Host Test & Compiler Fixes
+- `firmware/patches/darwinboot/0005-DarwinBoot-22g-excluded-and-region0-outside-adoption.patch`: `3797cf41ec539d38042943d0f37afe264b1f6f193ea4e788300df558167764c6` -> `74a7bb0ecea73485b198167b716e18633625f8c361eea4cee86fc7b3c65d804d` (111408 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4-rc2: Fail-Closed Region0 Adoption, bindfs_vget Guard & RamBlock Telemetry
+- `configs/profiles/piano-120hz-v2.toml`: `02aa32e3012e36784bb83936486d0f114d55c3a78ea3b3ec6dd25507fecde8bf` -> `2d1982e1576713d85a71496505d0347415cdd53de0e1609164cddf66b34ff44a` (5026 bytes, Class A, `committed`)
+- `tools/tests/test_profile_and_userland.py`: `0aadf4ce214ba88925277165b380212471669b24bb4ec54bf9c161a95c53d7d8` -> `c0f2df8067ae849f4aeee20b328adb838a5bdf8d430d9679fc3d21c59bb9640c` (21824 bytes, Class A, `committed`)
+- `firmware/patches/darwinboot/0005-DarwinBoot-22g-excluded-and-region0-outside-adoption.patch`: `74a7bb0ecea73485b198167b716e18633625f8c361eea4cee86fc7b3c65d804d` -> `a8b64a7b88c23b574dbc73375fc1c7362328e723932bb8e4cf8884e2c048441b` (111470 bytes, Class A, `committed`)
+- `tools/tests/test_memory_adoption_geometry.py`: `32ef636c6af4b9118e96f4fa99c8afb1b00c84f99962919d4ee0e19b5f0cb26b` -> `e6c97da9b2aa50ea945a82f468006d6d6357c630db6e23a4b8f0d78ada252ab5` (61570 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4-rc2: Zero-Click Camera SystemExtension Baking & PianoCameraCapture Trustcache
+- `items[seed.stage-userland]` (`tooling/userland/stage.py`): `82bfb035e4940507ad2bccd75855ac1c6066d97c000bf70717290dd3e5fe3330` -> `f9f76e0b34fa864a63889e328b082473087b3a458aff1d629f191d24dec2c0cb` (103760 bytes, Class A, `committed`)
+- `tooling/userland/stage.py`: `82bfb035e4940507ad2bccd75855ac1c6066d97c000bf70717290dd3e5fe3330` -> `f9f76e0b34fa864a63889e328b082473087b3a458aff1d629f191d24dec2c0cb` (103760 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4-rc2: Idempotent start-sysextd.sh & 0005 Comment Sync
+- `firmware/patches/darwinboot/0005-DarwinBoot-22g-excluded-and-region0-outside-adoption.patch`: `a8b64a7b88c23b574dbc73375fc1c7362328e723932bb8e4cf8884e2c048441b` -> `82f35e8a3f14d63a278e5a5e461cebd97c2592f7071a5923355d5f4e1f9bdbba` (111435 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4-rc3: NativeUfs Snapshot Async Callback & Context Before hostSlotGive
+- `drivers/NativeUfs/NativeUfs.cpp` (`nativeufs.cpp.current`): `7181864ab5254c1302e1db1338494b803ac525ebb8deba932c09228d08b30cea` -> `6d187192e325eda5d986969ca7b2685cae13fa3b272741f4430fef9e99f039d7` (232332 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4 Hexagon V79 CDSP/NPU & Fail-Safe ANE Out-of-Box
+- `items[seed.stage-userland]` (`tooling/userland/stage.py`): `f9f76e0b34fa864a63889e328b082473087b3a458aff1d629f191d24dec2c0cb` -> `c21ab0489aca99a2f603f275ae321ca4091072621f06013124262310b3445d5c` (108570 bytes, Class A, `committed`)
+- `configs/profiles/piano-120hz-v2.toml`: `2d1982e1576713d85a71496505d0347415cdd53de0e1609164cddf66b34ff44a` -> `1a32da60711a30cf737518b49781e36555add260599bfda9fddd86fd6adedf75` (5045 bytes, Class A, `committed`)
+- `tooling/linux/build-all-linux.sh`: `072d8e44478295afb66c9e243df04a3085610950e0feff3e37d9b4354b4c0cea` -> `360f49a92ed94845d804e8f6d4f2b7efb073f81b815ae63c41d9abd3abd78269` (25226 bytes, Class A, `committed`)
+- `tooling/userland/stage.py`: `f9f76e0b34fa864a63889e328b082473087b3a458aff1d629f191d24dec2c0cb` -> `c21ab0489aca99a2f603f275ae321ca4091072621f06013124262310b3445d5c` (108570 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4 Native PianoAlsService Auto-Brightness Toggle & +530 MiB Region0 Reclaim
+- `tooling/k27/build-native-piano-sensors.sh`: `2321984a1e8818177f87ee008a243fbc404d680c370923b6fd838a7e64f6fb2a` -> `1e5fe7eda4c3eddf2f927f3975185d34b16833a13948bfde2885f1e869614979` (3972 bytes, Class A, `committed`)
+- `configs/profiles/piano-120hz-v2.toml`: `1a32da60711a30cf737518b49781e36555add260599bfda9fddd86fd6adedf75` -> `31c2021001df13894cdd57148b93c0aa9431c3fdf1867962d0111d7f819ba3ab` (5073 bytes, Class A, `committed`)
+- `tools/tests/test_profile_and_userland.py`: `c0f2df8067ae849f4aeee20b328adb838a5bdf8d430d9679fc3d21c59bb9640c` -> `d07777e88ba3b47d1d2b8d390176d7c7e71886f137b7d8ab707b007d4d0472a9` (21686 bytes, Class A, `committed`)
+- `firmware/patches/darwinboot/0005-DarwinBoot-22g-excluded-and-region0-outside-adoption.patch`: `82f35e8a3f14d63a278e5a5e461cebd97c2592f7071a5923355d5f4e1f9bdbba` -> `74a7bb0ecea73485b198167b716e18633625f8c361eea4cee86fc7b3c65d804d` (111408 bytes, Class A, `committed`)
+- `tools/tests/test_memory_adoption_geometry.py`: `e6c97da9b2aa50ea945a82f468006d6d6357c630db6e23a4b8f0d78ada252ab5` -> `32ef636c6af4b9118e96f4fa99c8afb1b00c84f99962919d4ee0e19b5f0cb26b` (61556 bytes, Class A, `committed`)
+- `drivers/PianoSensors/IOKit/hid/IOHIDEvent.h`: `6126eebe62108e9b0083194ee069a724e3bb3d814371b622680cf843b14d6c6a` (667 bytes, Class A, `committed`)
+- `drivers/PianoSensors/PianoSensors.cpp`: `be1f1e7c47d73bca620bed9f77f073a460984fed32afd72f0b705e5aa2dee9e6` (71737 bytes, Class A, `committed`)
+- `tooling/k27/kext/PianoSensors.json`: `5d753f3302d7c7d67fc28d99577aff7bdd4701b391f3d275e209324e14d50c34` (1112 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4-rc4: Sensors Graphics Includes & Linux LLD/Hexagon Toolchain Auto-Probe
+- `tooling/k27/build-native-piano-sensors.sh`: `1e5fe7eda4c3eddf2f927f3975185d34b16833a13948bfde2885f1e869614979` -> `7caf7f0b02d226daaf764ce2df6aa16c0ee70cdeaf7f31a3a6409a027e42151e` (4038 bytes, Class A, `committed`)
+- `tooling/linux/build-all-linux.sh`: `360f49a92ed94845d804e8f6d4f2b7efb073f81b815ae63c41d9abd3abd78269` -> `ccc23b83a0e4d426ffda3729f255748fc8cb97e0d3644ba1f9b329d284c35de9` (25735 bytes, Class A, `committed`)
+
+### 2026-12-25 v0.7.4 Release Docs, Trilingual README Sync, KB Snapshot & README Freshness Gate
+- `README.md`: `ccb81f5be72408b49e3fc841df0b73fe07c686785e68e1b031a47356ccecbf46` -> `8af1d5722a2be21079d40bd591080fc23a136d8441e4aee79b949e45b707f506` (17257 bytes, Class A, `committed`)
+- `docs/kb/current-state.md`: `fee53cd08050e4970e8d18481e6240f81b3fd923cf126eacbae65a97fd08eefe` -> `36f147ee2ba150c79f1f860c429504e79b1c011b5f8bd8dac5992225d4b12c57` (4987 bytes, Class A, `committed`)
+- `docs/kb/issues.json`: `f044b777893f2a958da99070dc851d7728479fdf56901f5ca3c298a1810691c6` -> `b4612eab4d13f75ed264a5c46ab269bf3f13c86f33fa96a835c1b614b2615926` (17122 bytes, Class A, `committed`)
+
+### 2026-12-25 Upstream `v0.7.4` (`827cd28`) Merge & `k273` `0032..0033` Renumbering
+- Merged `main` (`827cd28`, tag `v0.7.4`: Hexagon V79 CDSP/FastRPC/NPU Live Text, +530 MiB Region 0 memory reclaim, offline camera SystemExtension seed baking, native ALS auto-brightness toggle, universal 3/4-OS ESP multiboot, and `NativeUfs` async callback snapshot `0111b0d`).
+- Renumbered local `26C62` XNU `k273` patches `0029..0030` to `0032-k273-launch-constraint-data-getters.patch` and `0033-k273-dt-platform-preserve-nvram-options.patch` after upstream `0029..0031`, combined `PianoScmTagCdsp` + `PianoScmTagDevAuth` in `drivers/include/PianoScmLock.h`, restored `0755` executable mode bits on `tools/check-piano-adt-invariants.py` and `drivers/PianoVideo/tests/run-bringup-host.sh`, and synced `docs/reproducible-build/inventory.json`.

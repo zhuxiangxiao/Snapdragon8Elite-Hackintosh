@@ -7,9 +7,10 @@ order, and the underflow-free table count that no longer subtracts counters), th
 fragmentation backoff (2 ms stall threshold, 2 s inert window, host-test determinism preserved),
 the pt5 telemetry row exposing the unique mapped bytes, the non-render wired bytes and the L2
 promotions through the whole chain (stats struct, VM, line formatter, sysctl row count), the
-host regression asserting the promotion reclaims the emptied L3 page, and the camera's lazy raw
-capture buffer (allocated outside the lock on first request, published under the lock, dropped
-on sleep with the release after the unlock).
+unique-surface add_bytes pre-check symmetry (the alias delta only, no imported() skew, with the
+owned-BO double-map host regression), the host regression asserting the promotion reclaims the
+emptied L3 page, and the camera's lazy raw capture buffer (allocated outside the lock on first
+request, published under the lock, dropped on sleep with the release after the unlock).
 """
 import pathlib
 import unittest
@@ -23,6 +24,7 @@ VM_CPP = ROOT / "drivers" / "PianoA830" / "adreno830" / "NativeAdrenoVm.cpp"
 LINE_H = ROOT / "drivers" / "PianoA830" / "adreno830" / "NativeAdrenoPagedLine.h"
 BOARD_CPP = ROOT / "drivers" / "PianoA830" / "board" / "PianoA830.cpp"
 VM_TEST = ROOT / "drivers" / "PianoA830" / "adreno830" / "tests" / "test_vm_paged2m.cpp"
+PAGED_TEST = ROOT / "drivers" / "PianoA830" / "adreno830" / "tests" / "test_pagedvm.cpp"
 CAMERA_CPP = ROOT / "drivers" / "PianoCamera" / "PianoCamera.cpp"
 
 
@@ -124,6 +126,30 @@ class HostRegressionInvariants(unittest.TestCase):
         self.assertIn("st.l2_promotions==1", test)
         self.assertIn("st.table_pages==tables_with_empty_l3-1", test)
         self.assertIn("auditTables(&audit)==kIOReturnSuccess", test)
+
+    def test_owned_bo_double_map_regression_case(self):
+        # The unique-accounting pre-check must stay symmetric with the commit
+        # path: an owned BO's second mapping costs the alias delta (zero near
+        # the cap), not the full bytes.
+        test = read(PAGED_TEST)
+        self.assertIn("p.vm.mapClient(&owned,0x200000,R|W,0,2,&hb,1,1)==kIOReturnSuccess && hb", test)
+        self.assertIn("p.vm.uniqueMappedBytes()==UniqueBytes", test)
+
+
+class UniqueSurfaceAccountingInvariants(unittest.TestCase):
+    def test_add_bytes_precheck_matches_the_commit_path(self):
+        source = read(VM_CPP)
+        # The pre-check carries the same non-Privileged gate as the commit and
+        # no imported() skew: aliasNewBytes counts exactly the pages aliasRecord
+        # would add.
+        self.assertIn(
+            "const uint64_t add_bytes=(unique && !(permissions&ArmSmmu4KPrivileged))?aliasNewBytes(memory):bytes;",
+            source)
+        pre = between(source, "const uint64_t cur_bytes=", "const uint64_t others=")
+        self.assertNotIn("memory->imported()", pre)
+        commit = between(source, "const size_t slot=size_t(record-mappings_);", "if(needsSubmitMaintenance")
+        self.assertIn("aliasRecord(memory,aliasCls2(writeback,shareability))", commit)
+        self.assertIn("if(!(permissions&ArmSmmu4KPrivileged))", commit)
 
 
 class CameraLazyRawBufferInvariants(unittest.TestCase):

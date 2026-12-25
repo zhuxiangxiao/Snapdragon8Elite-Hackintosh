@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -46,6 +47,7 @@ ROOT = 'EFI/UniXNU'
 PAYLOADS = ROOT + '/Payloads'
 PREV = 'Payloads/previous'   # the --keep-prev rollback directory, relative to EFI/UniXNU
 TOML = ROOT + '/unixnu.toml'
+PROTECTED_DIRS = ('EFI/Microsoft', 'EFI/systemd', 'EFI/ubuntu', 'EFI/debian', 'loader')
 DEFAULT_PROFILE = D / 'configs/profiles/piano-120hz-v2.toml'
 DEFAULT_FIRMWARE = D / 'out/firmware'
 # The payload roles and the file names DarwinBoot loads below EFI/UniXNU (tooling/k273/build-k273-esp.py's layout).
@@ -102,8 +104,48 @@ def fastboot_entry():
     return {'id': 'fastboot', 'title': 'Reboot to Bootloader', 'type': 'action', 'action': 'fastboot'}
 
 
-def linux_entry(kernel, dtb, root_part):
-    return {'id': 'linux', 'title': 'Linux', 'type': 'linux', 'path': kernel, 'dtb': dtb, 'root': root_part}
+def linux_entry(kernel, dtb, root_part, initrd=None):
+    entry = {'id': 'linux', 'title': 'Linux', 'type': 'linux', 'path': kernel, 'dtb': dtb, 'root': root_part}
+    if initrd:
+        entry['initrd'] = initrd
+    return entry
+
+
+def windows_entry(path):
+    return {'id': 'windows', 'title': 'Windows', 'type': 'efi', 'path': path}
+
+
+def find_ci_path(base, parts, require_file=False):
+    """Case-insensitive traversal below BASE for FAT32 paths; backtracks across case-colliding dirs."""
+    cur = Path(base)
+    if not parts:
+        return cur
+    if not cur.is_dir():
+        return None
+    want = parts[0].lower()
+    matches = [child for child in sorted(cur.iterdir(), key=lambda p: p.name.lower())
+               if child.name.lower() == want]
+    if len(parts) == 1:
+        for child in matches:
+            if not require_file or child.is_file():
+                return child
+        return None
+    for child in matches:
+        if not child.is_dir():
+            continue
+        hit = find_ci_path(child, parts[1:], require_file=require_file)
+        if hit is not None:
+            return hit
+    return None
+
+
+def detect_windows(esp):
+    """UEFI backslash path when EFI/Microsoft/Boot/bootmgfw.efi exists (case-insensitive) on ESP."""
+    hit = find_ci_path(esp, ('EFI', 'Microsoft', 'Boot', 'bootmgfw.efi'), require_file=True)
+    if hit is None:
+        return None
+    rel = hit.relative_to(esp).parts
+    return '\\' + '\\'.join(rel)
 
 
 def esp_path(path, esp, root_dir):
@@ -115,19 +157,51 @@ def esp_path(path, esp, root_dir):
 
 
 def detect_linux(esp, root_dir):
-    """(kernel, dtb) entry paths when a Linux-yz vmlinuz + .dtb exists under EFI/UniXNU/ or the ESP root."""
-    for base in (root_dir, esp):
-        kernel = base / 'Linux-yz/vmlinuz'
+    """(kernel, dtb, initrd_or_none) entry paths in priority order across standard ESP Linux directories."""
+    search_dirs = (
+        root_dir / 'Linux-yz',
+        esp / 'Linux-yz',
+        esp / 'EFI/linux',
+        esp / 'Linux',
+    )
+    for candidate_dir in search_dirs:
+        if not candidate_dir.is_dir():
+            continue
+        kernel = candidate_dir / 'vmlinuz'
         if not kernel.is_file():
             continue
         dtb = kernel.with_name(kernel.stem + '.dtb')
         if not dtb.is_file():
-            candidates = sorted(base.glob('Linux-yz/*.dtb'))
+            candidates = sorted(candidate_dir.glob('*.dtb'))
             dtb = candidates[0] if candidates else None
         if dtb is None or not dtb.is_file():
             continue
-        return (os.path.relpath(kernel, root_dir), os.path.relpath(dtb, root_dir))
+        initrd = None
+        for name in ('initrd', 'initrd.img'):
+            cand = candidate_dir / name
+            if cand.is_file():
+                initrd = os.path.relpath(cand, root_dir)
+                break
+        return (os.path.relpath(kernel, root_dir), os.path.relpath(dtb, root_dir), initrd)
     return None
+
+
+def load_gpt_plan(gpt_device=None, gpt_file=None, partition=None):
+    """Read-only call into sibling gpt-layout.py to resolve data_store_lba, root_part, and linux_root."""
+    helper = Path(__file__).resolve().with_name('gpt-layout.py')
+    spec = importlib.util.spec_from_file_location('piano_gpt_layout', helper)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    src = gpt_device if gpt_device is not None else gpt_file
+    gpt = mod.read_gpt(Path(src))
+    plan = mod.plan_macos_layout(gpt, partition_name=partition, device_path=gpt_device)
+    roles = plan.get('multiboot') or mod.detect_multiboot_partitions(gpt)
+    linux_role = roles.get('linux_root')
+    return {
+        'root_part': plan['partition'],
+        'data_store_lba': plan['data_store_lba'],
+        'linux_root': linux_role['name'] if linux_role else 'linux_data',
+    }
 
 
 def ram_dir_sources(ram_dir):
@@ -198,12 +272,19 @@ def main():
     p.add_argument('--ram-dir', type=Path, help='a RAM build directory: discovers the payloads from build-A-bundled.json')
     p.add_argument('--firmware-dir', type=Path, help=f'firmware to carry (default: {DEFAULT_FIRMWARE})')
     p.add_argument('--profile', type=Path, default=DEFAULT_PROFILE, help='the boot-args profile (default: piano-120hz-v2.toml)')
-    p.add_argument('--data-store-lba', type=int, metavar='N',
+    p.add_argument('--data-store-lba', type=int, default=None, metavar='N',
                    help='bind the Data store to LBA N (data-persist=2); unset keeps data-persist=0 volatile-safe')
-    p.add_argument('--root-part', default='macos', metavar='NAME', help='the root image partition (default: macos)')
+    p.add_argument('--root-part', default=None, metavar='NAME', help='the root image partition (default: macos, or GPT-detected)')
+    gpt_src = p.add_mutually_exclusive_group()
+    gpt_src.add_argument('--gpt-device', type=Path, help='read-only block device for automatic root-part/linux-root/data-store-lba')
+    gpt_src.add_argument('--gpt-file', type=Path, help='read-only GPT dump file for automatic root-part/linux-root/data-store-lba')
     p.add_argument('--linux-kernel', type=Path, help='a Linux kernel on the ESP to add as an entry')
     p.add_argument('--linux-dtb', type=Path, help='its device tree blob')
-    p.add_argument('--linux-root', default='linux_data', metavar='PARTLABEL', help='the Linux entry root partition')
+    p.add_argument('--linux-root', default=None, metavar='PARTLABEL', help='the Linux entry root partition (default: linux_data, or GPT-detected)')
+    win_opt = p.add_mutually_exclusive_group()
+    win_opt.add_argument('--windows-efi', default=None, metavar='PATH',
+                         help='explicit Windows UEFI loader path (e.g. \\EFI\\Microsoft\\Boot\\bootmgfw.efi)')
+    win_opt.add_argument('--no-windows', action='store_true', help='omit the Windows entry even if bootmgfw.efi is present')
     p.add_argument('--logo-bmp', type=Path, help='a boot logo BMP (copied to EFI/UniXNU/logo.bmp)')
     p.add_argument('--keep-prev', action='store_true', help='back the current payloads up to Payloads/previous/ + a macos-prev entry')
     p.add_argument('--dry-run', action='store_true', help='print the full plan and the generated unixnu.toml; write nothing')
@@ -211,7 +292,22 @@ def main():
 
     if not a.profile.is_file():
         raise SystemExit(f'--profile {a.profile}: not a file')
-    args_line = boot_args(a.profile, a.root_part, a.data_store_lba)
+
+    gpt_info = None
+    if a.gpt_device or a.gpt_file:
+        gpt_info = load_gpt_plan(gpt_device=a.gpt_device, gpt_file=a.gpt_file, partition=a.root_part)
+    root_part = a.root_part if a.root_part is not None else (gpt_info['root_part'] if gpt_info else 'macos')
+    if a.data_store_lba is not None:
+        data_store_lba = a.data_store_lba
+        lba_source = 'explicit'
+    elif gpt_info is not None:
+        data_store_lba = gpt_info['data_store_lba']
+        lba_source = f'auto:gpt ({a.gpt_device or a.gpt_file})'
+    else:
+        data_store_lba = None
+        lba_source = 'none (volatile data-persist=0)'
+    linux_root = a.linux_root if a.linux_root is not None else (gpt_info['linux_root'] if gpt_info else 'linux_data')
+    args_line = boot_args(a.profile, root_part, data_store_lba)
 
     sources = {}
     for role, flag in (('kc', a.kc), ('adt', a.adt), ('trust', a.trust), ('seed', a.seed)):
@@ -231,15 +327,22 @@ def main():
         if dtb is None or not dtb.is_file():
             raise SystemExit('--linux-kernel needs a --linux-dtb that exists')
         if esp is None:
-            linux = (str(a.linux_kernel), str(dtb))   # dry-run without an ESP: print as given
+            linux = (str(a.linux_kernel), str(dtb), None)   # dry-run without an ESP: print as given
         else:
             kernel = esp_path(a.linux_kernel, esp, root_dir)
             blob = esp_path(dtb, esp, root_dir)
             if kernel is None or blob is None:
                 raise SystemExit('--linux-kernel/--linux-dtb must live on the ESP (the menu resolves them below EFI/UniXNU)')
-            linux = (kernel, blob)
-    elif esp is not None and root_dir.is_dir():
+            linux = (kernel, blob, None)
+    elif esp is not None and (root_dir.is_dir() or esp.is_dir()):
         linux = detect_linux(esp, root_dir)
+
+    windows = None
+    if not a.no_windows:
+        if a.windows_efi:
+            windows = a.windows_efi
+        elif esp is not None and esp.is_dir():
+            windows = detect_windows(esp)
 
     def entries_with(prev):
         rows = [macos_entry(args_line)]
@@ -249,14 +352,20 @@ def main():
                                     title='macOS (previous)', ident='macos-prev'))
         rows.append(android_entry())
         if linux:
-            rows.append(linux_entry(linux[0], linux[1], a.linux_root))
+            rows.append(linux_entry(linux[0], linux[1], linux_root, initrd=linux[2]))
+        if windows:
+            rows.append(windows_entry(windows))
         rows.append(fastboot_entry())
         return rows
 
     if a.dry_run:
         prev = bool(a.keep_prev and esp is not None and (root_dir / 'kernel.macho').is_file())
         missing = [role for role, _n, _m in ROLES if role not in sources]
+        detected_ids = [e['id'] for e in entries_with(prev)]
         print('== dry run: nothing is written ==')
+        print(f'  entries: {", ".join(detected_ids)}')
+        print(f'  data-store-lba: {data_store_lba if data_store_lba is not None else "unset"} ({lba_source})')
+        print(f'  protected (untouched): {", ".join(PROTECTED_DIRS)}')
         for role, name, _mode in ROLES:
             src = sources.get(role)
             print(f'  {ROOT}/{name} <- {src}' if src else f'  {ROOT}/{name} <- (no source: {", ".join(missing) or "?"})')
@@ -334,7 +443,8 @@ def main():
     if toml_path.read_text() != text:
         raise SystemExit(f'{ROOT}/unixnu.toml: read-back differs after the write')
     print(f'{ROOT}/unixnu.toml: written (macos{" + macos-prev" if backed_prev else ""}'
-          f'{", linux" if linux else ""} + android + fastboot; the UniXNU UEFI menu switches between them)')
+          f' + android{", linux" if linux else ""}{", windows" if windows else ""} + fastboot; '
+          f'the UniXNU UEFI menu switches between them)')
     return 0
 
 

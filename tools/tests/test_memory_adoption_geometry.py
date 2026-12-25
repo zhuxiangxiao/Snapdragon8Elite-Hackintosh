@@ -23,6 +23,8 @@ from pathlib import Path
 DEVICE = Path(__file__).resolve().parents[2]
 PATCH_0005 = DEVICE / "firmware/patches/darwinboot/0005-DarwinBoot-22g-excluded-and-region0-outside-adoption.patch"
 PATCH_0021 = DEVICE / "k27/patches/k273/0021-vm-adopt-outside-dram-and-excluded-region1-holes.patch"
+PATCH_0029 = DEVICE / "k27/patches/k273/0029-vm-memwired-booter-size-accounting.patch"
+PATCH_0030 = DEVICE / "k27/patches/k273/0030-vm-preserve-transient-shared-cache-page-faults.patch"
 
 
 def load_module(name, path):
@@ -50,8 +52,7 @@ WINDOW_22G = 0x580000000
 
 BLACKLIST = (
     (0x80000000, 0x89e00000),
-    (0x9b000000, 0x9ee00000),
-    (0xa3400000, 0xa7000000),
+    (0x9b000000, 0xa7000000),
     (0xb8000000, 0xbd980000),
     (0xd4e00000, 0xd4f00000),
     (0xd7f00000, 0xd8000000),
@@ -70,8 +71,11 @@ BANKS = (
 )
 PIL = (
     (0x89e00000, 0x11200000),
-    (0x9ee00000, 0x4600000),
 )
+# The post-EBS reclaimable Kernel staging window (piano-outside-kernel=1,
+# default 1): mirror of DARWIN_KERNEL_REGION_BASE/END in the 0005 patch.
+KERNEL_REGION_BASE = 0xa8000000
+KERNEL_REGION_END = 0xb8000000
 ADOPTED_RUNS = (
     (REGION1_BASE, 0x8af6fd000),
     (0x8b0000000, 0x8b5500000),
@@ -230,7 +234,8 @@ def _map_walk(base, end, entries, accept):
         cursor = nxt
 
 
-def finalize_outside(abl_memory, abl_reserved, allow_pil, entries, max_pairs=64):
+def finalize_outside(abl_memory, abl_reserved, allow_pil, entries, max_pairs=64,
+                     allow_kernel=False):
     """Pure mirror of DarwinMemFinalizeOutside; returns sorted (base, size)
     pairs (4 KiB aligned, merged) or raises OverflowError on a full table."""
     if not abl_memory:
@@ -260,7 +265,8 @@ def finalize_outside(abl_memory, abl_reserved, allow_pil, entries, max_pairs=64)
             end = base + size
             covered = _fully_covered(abl_memory, base, end)
             overlaps = any(lo < end and base < hi for lo, hi in BLACKLIST)
-            if not covered or overlaps:
+            reserved_overlap = any(lo < end and base < hi for lo, hi in abl_reserved)
+            if not covered or overlaps or reserved_overlap:
                 continue
             ok = True
             # the PIL candidate needs the whole range covered by reserved,
@@ -294,6 +300,45 @@ def finalize_outside(abl_memory, abl_reserved, allow_pil, entries, max_pairs=64)
                 cursor = nxt
             if ok:
                 pil_ok.append((base, end))
+    kernel_ok = []
+    if allow_kernel:
+        base, end = KERNEL_REGION_BASE, KERNEL_REGION_END
+        covered = _fully_covered(abl_memory, base, end)
+        overlaps = any(lo < end and base < hi for lo, hi in BLACKLIST)
+        reserved_overlap = any(lo < end and base < hi for lo, hi in abl_reserved)
+        if covered and not overlaps and not reserved_overlap:
+            ok = True
+            # the Kernel window needs every segment covered by non-runtime
+            # EfiReservedMemoryType or reclaimable entries only (atomic
+            # interval shrink, as the C header's walk).
+            cursor = base
+            while cursor < end and ok:
+                present = False
+                nxt = end
+                for entry_base, entry_size, entry_type, entry_attr in entries:
+                    if entry_size == 0:
+                        continue
+                    start = entry_base
+                    dend = start + entry_size
+                    if dend <= cursor or start >= end:
+                        continue
+                    if start > cursor:
+                        nxt = min(nxt, start)
+                        continue
+                    present = True
+                    if entry_attr & EFI_RUNTIME_ATTR or (
+                            entry_type != EFI_RESERVED and not reclaimable(entry_type, entry_attr)):
+                        ok = False
+                        break
+                    nxt = min(nxt, dend)
+                if not ok:
+                    break
+                if not present or nxt <= cursor:
+                    ok = False
+                    break
+                cursor = nxt
+            if ok:
+                kernel_ok.append((base, end))
     kept = []
     for base, end in candidates:
         for seg_base, seg_end in _map_walk(base, end, entries, reclaimable):
@@ -304,12 +349,13 @@ def finalize_outside(abl_memory, abl_reserved, allow_pil, entries, max_pairs=64)
                 kept.append((seg_base, seg_end))
             else:
                 raise OverflowError("kept table full")
-    # validated PIL candidates join whole; the reclaimable walk above is for
-    # the conventional envelope pieces only
-    if pil_ok:
-        if len(kept) + len(pil_ok) > max_pairs * 2:
+    # validated PIL and Kernel candidates join whole; the reclaimable walk
+    # above is for the conventional envelope pieces only
+    joined = pil_ok + kernel_ok
+    if joined:
+        if len(kept) + len(joined) > max_pairs * 2:
             raise OverflowError("kept table full")
-        kept.extend(pil_ok)
+        kept.extend(joined)
     kept.sort()
     pairs = []
     for base, end in kept:
@@ -429,7 +475,7 @@ ABL_MEMORY = ((REGION0_BASE, REGION0_END),)
 
 class TestBlacklistMirror(unittest.TestCase):
     def test_mirror_shape(self):
-        self.assertEqual(len(BLACKLIST), 8)
+        self.assertEqual(len(BLACKLIST), 7)
         prev_end = None
         for base, end in BLACKLIST:
             self.assertGreaterEqual(base, REGION0_BASE)
@@ -442,23 +488,26 @@ class TestBlacklistMirror(unittest.TestCase):
             prev_end = end
 
     def test_adsp_overlap_sealed(self):
-        base, end = BLACKLIST[3]
+        base, end = BLACKLIST[2]
         self.assertEqual(base, 0xb8000000)
         self.assertEqual(end, 0xbd980000)
         self.assertGreaterEqual(0xbd930000, base)
         self.assertLessEqual(0xbd980000, end)
         self.assertEqual(0xbd980000 - 0xbd930000, 0x50000)   # 320 KiB
+        # pil-tail (0x9ee00000..0xa3400000, 70 MiB) is sealed inside entry 1 for DSP DMA.
+        self.assertLessEqual(BLACKLIST[1][0], 0x9ee00000)
+        self.assertGreaterEqual(BLACKLIST[1][1], 0xa3400000)
 
     def test_patch_byte_identity(self):
         text = PATCH_0005.read_text()
-        pairs = parse_pairs_from_patch(text, "DarwinPianoRegion0Blacklist[8]")
+        pairs = parse_pairs_from_patch(text, "DarwinPianoRegion0Blacklist[7]")
         self.assertEqual(pairs, list(BLACKLIST))
         self.assertNotIn("DarwinPianoRegion1Holes", text)
         self.assertNotIn("DarwinPianoAdoptedRuns", text)
         self.assertIn("DarwinMemPlanAdoptedWindow", text)
         banks = parse_pairs_from_patch(text, "DarwinPianoDramBanks[3]")
         self.assertEqual(banks, list(BANKS))
-        pil = parse_pairs_from_patch(text, "DarwinPianoPilCandidates[2]")
+        pil = parse_pairs_from_patch(text, "DarwinPianoPilCandidates[1]")
         self.assertEqual(pil, list(PIL))
 
 
@@ -493,7 +542,7 @@ class TestDynamicAdoptedWindow(unittest.TestCase):
         main_net = wsize - excluded
         self.assertAlmostEqual(main_net / GiB, 21.78, delta=0.01)
         self.assertAlmostEqual((main_net + 948 * MiB + MiB // 2) / GiB, 22.71, delta=0.01)
-        self.assertAlmostEqual((main_net + 1292 * MiB + MiB // 2) / GiB, 23.04, delta=0.01)
+        self.assertAlmostEqual((main_net + 1222 * MiB + MiB // 2) / GiB, 22.97, delta=0.01)
 
     def test_legacy_three_hole_layout(self):
         plan = plan_adopted_window(self.LEGACY_3HOLE_MAP, 0, 0x57fe00000, 0x10000000)
@@ -666,24 +715,26 @@ class TestFinalizeSimulation(unittest.TestCase):
     def test_pil_enables_candidates(self):
         pairs = finalize_outside(ABL_MEMORY, (), True, TEST_MAP)
         total = sum(size for _, size in pairs)
-        self.assertEqual(total, 1292 * MiB + MiB // 2)
+        self.assertEqual(total, 1222 * MiB + MiB // 2)
         self.assertEqual(pairs[0], (0x89e00000, 0x11200000))       # modem 274 MiB
-        self.assertEqual(pairs[1], (0x9ee00000, 0x4600000))        # pil-tail 70 MiB
+        for base, size in pairs:
+            self.assertFalse(0x9ee00000 < base + size and base < 0xa3400000)
 
     def test_pil_out_of_order_runtime_excluded(self):
         # A runtime sub-segment listed before the covering reserved entry:
-        # the atomic-shrink walk rejects the modem candidate whole; the
-        # clean pil-tail candidate still joins.
+        # the atomic-shrink walk rejects the modem candidate whole; pil-tail
+        # remains excluded by the blacklist.
         entries = (
             (0x8a200000, 0x200000, EFI_RESERVED, EFI_RUNTIME_ATTR),
             (0x89e00000, 0x11200000, EFI_RESERVED, 0),
             (0x9ee00000, 0x4600000, EFI_RESERVED, 0),
         ) + TEST_MAP[:4]
         pairs = finalize_outside(ABL_MEMORY, (), True, entries)
-        self.assertEqual(len(pairs), 5)
-        self.assertEqual(sum(size for _, size in pairs), 948 * MiB + MiB // 2 + 70 * MiB)
+        self.assertEqual(len(pairs), 4)
+        self.assertEqual(sum(size for _, size in pairs), 948 * MiB + MiB // 2)
         self.assertNotIn((0x89e00000, 0x11200000), pairs)
-        self.assertIn((0x9ee00000, 0x4600000), pairs)
+        for base, size in pairs:
+            self.assertFalse(0x9ee00000 < base + size and base < 0xa3400000)
 
     def test_fragmented_map_online_merge(self):
         # 272 adjacent 1 MiB conventional descriptors tile the first fragment
@@ -700,9 +751,9 @@ class TestFinalizeSimulation(unittest.TestCase):
     def test_totals_gib(self):
         holes = sum(end - base for base, end in HOLES)
         default_total = WINDOW_22G - holes + 948 * MiB + MiB // 2
-        pil_total = WINDOW_22G - holes + 1292 * MiB + MiB // 2
+        pil_total = WINDOW_22G - holes + 1222 * MiB + MiB // 2
         self.assertAlmostEqual(default_total / GiB, 22.78, delta=0.01)
-        self.assertAlmostEqual(pil_total / GiB, 23.11, delta=0.01)
+        self.assertAlmostEqual(pil_total / GiB, 23.04, delta=0.01)
 
     def test_missing_abl_fail_closed(self):
         self.assertEqual(finalize_outside((), (), True, TEST_MAP), [])
@@ -728,6 +779,94 @@ class TestFinalizeSimulation(unittest.TestCase):
     def test_uncovered_fail_closed(self):
         # a map that says nothing about region0 adopts nothing
         self.assertEqual(finalize_outside(ABL_MEMORY, (), False, ()), [])
+
+
+# The real pianoPkg MemoryMapLib.c Region 0 layout the v0.7.2 live map shows:
+# PIL_Reserved 0x89E00000+274 MiB and 0x9EE00000+70 MiB EfiReserved, the 16 MiB
+# boot FD window 0xA7000000..0xA8000000 BsData around 4 KiB Info_Blk + 32 KiB
+# Log_Buffer RtData(6), the 256 MiB Kernel staging window EfiReserved, and the
+# 256 MiB CMA pool Conventional.
+PIANO_MAP = (
+    (0x89e00000, 0x11200000, EFI_RESERVED, 0),           # PIL_Reserved modem
+    (0x9ee00000, 0x4600000, EFI_RESERVED, 0),            # PIL_Reserved tail
+    (0xa7000000, 0x1000, 6, 0),                          # FD Info_Blk RtData
+    (0xa7001000, 0xff7000, EFI_BS_DATA, 0),              # FD body BsData
+    (0xa7ff8000, 0x8000, 6, 0),                          # FD Log_Buffer RtData
+    (KERNEL_REGION_BASE, 0x10000000, EFI_RESERVED, 0),   # Kernel staging
+    (0xe3800000, 0x10000000, EFI_CONVENTIONAL, 0),       # CMA pool
+)
+# 272 MiB - 36 KiB: the FD body (16 MiB less the two RtData pieces) + CMA, the
+# exact v0.7.2 live adoption (15.96 MiB + 256 MiB).
+PIANO_BASE_BYTES = 272 * MiB - 0x9000
+
+
+class TestPianoRealMemoryMapMirror(unittest.TestCase):
+    def test_v072_live_baseline(self):
+        # piano-outside-kernel=0: the v0.7.2 live result, fail closed on the
+        # EfiReserved Kernel window and the two EfiReserved PIL candidates.
+        pairs = finalize_outside(ABL_MEMORY, (), False, PIANO_MAP)
+        self.assertEqual(pairs, [(0xa7001000, 0xff7000), (0xe3800000, 0x10000000)])
+        self.assertEqual(sum(sz for _, sz in pairs), PIANO_BASE_BYTES)
+
+    def test_kernel_opt_in(self):
+        # piano-outside-kernel=1: +256 MiB Kernel staging window (528 MiB - 36 KiB).
+        pairs = finalize_outside(ABL_MEMORY, (), False, PIANO_MAP, allow_kernel=True)
+        self.assertEqual(pairs, [(0xa7001000, 0xff7000), (KERNEL_REGION_BASE, 0x10000000),
+                                 (0xe3800000, 0x10000000)])
+        self.assertEqual(sum(sz for _, sz in pairs), PIANO_BASE_BYTES + 256 * MiB)
+
+    def test_pil_and_kernel_full(self):
+        # piano-outside-pil=1 piano-outside-kernel=1: +274 MiB modem PIL + 256 MiB Kernel
+        # = +530 MiB (802 MiB - 36 KiB), all four runs sorted ascending; pil-tail stays blacklisted.
+        pairs = finalize_outside(ABL_MEMORY, (), True, PIANO_MAP, allow_kernel=True)
+        self.assertEqual(len(pairs), 4)
+        self.assertEqual(sum(sz for _, sz in pairs), PIANO_BASE_BYTES + 530 * MiB)
+        self.assertEqual(pairs[0], (0x89e00000, 0x11200000))
+        self.assertEqual(pairs[1], (0xa7001000, 0xff7000))
+        self.assertEqual(pairs[2], (KERNEL_REGION_BASE, 0x10000000))
+        self.assertEqual(pairs[3], (0xe3800000, 0x10000000))
+        for base, size in pairs:
+            self.assertFalse(0x9ee00000 < base + size and base < 0xa3400000)
+
+    def test_abl_reserved_rejects_modem_alone(self):
+        # An active ABL /reserved-memory over the modem candidate rejects it
+        # alone; the FD body, Kernel and CMA runs survive, pil-tail stays blacklisted.
+        pairs = finalize_outside(ABL_MEMORY, ((0x89e00000, 0x9b000000),), True, PIANO_MAP,
+                                 allow_kernel=True)
+        self.assertEqual(len(pairs), 3)
+        self.assertEqual(sum(sz for _, sz in pairs), PIANO_BASE_BYTES + 256 * MiB)
+        self.assertNotIn((0x89e00000, 0x11200000), pairs)
+        self.assertEqual(pairs[0], (0xa7001000, 0xff7000))
+        for base, size in pairs:
+            self.assertFalse(0x9ee00000 < base + size and base < 0xa3400000)
+
+    def test_abl_reserved_rejects_kernel_alone(self):
+        # An active ABL /reserved-memory over the Kernel window rejects it
+        # alone; the modem PIL candidate, FD body and CMA survive.
+        pairs = finalize_outside(ABL_MEMORY, ((KERNEL_REGION_BASE, KERNEL_REGION_END),), True,
+                                 PIANO_MAP, allow_kernel=True)
+        self.assertEqual(len(pairs), 3)
+        self.assertEqual(sum(sz for _, sz in pairs), PIANO_BASE_BYTES + 274 * MiB)
+        self.assertNotIn((KERNEL_REGION_BASE, 0x10000000), pairs)
+
+    def test_runtime_kernel_fails_closed(self):
+        # EFI_MEMORY_RUNTIME anywhere in the Kernel window fails the whole
+        # region closed: only the FD body and CMA remain.
+        entries = (PIANO_MAP[:5]
+                   + ((KERNEL_REGION_BASE, 0x10000000, EFI_RESERVED, EFI_RUNTIME_ATTR),)
+                   + PIANO_MAP[6:])
+        pairs = finalize_outside(ABL_MEMORY, (), False, entries, allow_kernel=True)
+        self.assertEqual(pairs, [(0xa7001000, 0xff7000), (0xe3800000, 0x10000000)])
+
+    def test_rtdat_kernel_fails_closed(self):
+        # An RtData(6) segment inside the Kernel window fails the whole region
+        # closed as well.
+        entries = (PIANO_MAP[:5]
+                   + ((KERNEL_REGION_BASE, 0x1000000, 6, 0),
+                      (0xa9000000, 0xf000000, EFI_RESERVED, 0))
+                   + PIANO_MAP[6:])
+        pairs = finalize_outside(ABL_MEMORY, (), False, entries, allow_kernel=True)
+        self.assertEqual(pairs, [(0xa7001000, 0xff7000), (0xe3800000, 0x10000000)])
 
 
 class TestModeParsingMirror(unittest.TestCase):
@@ -756,6 +895,28 @@ class TestModeParsingMirror(unittest.TestCase):
             enabled = 1 if value.isdigit() and int(value) != 0 else 0
         return enabled
 
+    @staticmethod
+    def kernel_enabled(cmdline):
+        # Mirror of DarwinOutsideKernelEnabled: default 1, last occurrence
+        # wins, a non-numeric value fails closed to 0.
+        key = b"piano-outside-kernel="
+        enabled = 1
+        if cmdline is None:
+            return 1
+        for tok in cmdline.split(b" "):
+            if not tok.startswith(key) or len(tok) <= len(key):
+                continue
+            value = 0
+            digits = False
+            for ch in tok[len(key):]:
+                if not (48 <= ch <= 57):
+                    break
+                digits = True
+                if value < 1000000:
+                    value = value * 10 + (ch - 48)
+            enabled = 1 if digits and value != 0 else 0
+        return enabled
+
     def test_mode(self):
         self.assertEqual(self.mode_adopted(None), 0)
         self.assertEqual(self.mode_adopted(b""), 0)
@@ -771,10 +932,20 @@ class TestModeParsingMirror(unittest.TestCase):
         self.assertEqual(self.pil_enabled(b"piano-outside-pil=1"), 1)
         self.assertEqual(self.pil_enabled(b"x piano-outside-pil=0 y piano-outside-pil=1"), 1)
 
+    def test_kernel(self):
+        self.assertEqual(self.kernel_enabled(None), 1)
+        self.assertEqual(self.kernel_enabled(b""), 1)
+        self.assertEqual(self.kernel_enabled(b"piano-outside-kernel=0"), 0)
+        self.assertEqual(self.kernel_enabled(b"piano-outside-kernel=abc"), 0)
+        self.assertEqual(self.kernel_enabled(b"piano-outside-kernel=1"), 1)
+        self.assertEqual(self.kernel_enabled(b"x piano-outside-kernel=0 y piano-outside-kernel=1"), 1)
+        self.assertEqual(self.kernel_enabled(b"x piano-outside-kernel=1 y piano-outside-kernel=0"), 0)
+
     def test_patch_carries_the_keys(self):
         text = PATCH_0005.read_text()
         self.assertIn("piano-mem-mode=", text)
         self.assertIn("piano-outside-pil=", text)
+        self.assertIn("piano-outside-kernel=", text)
 
 
 class TestWbwWcExclusion(unittest.TestCase):
@@ -813,6 +984,11 @@ class TestPatch0021Completeness(unittest.TestCase):
         self.assertIn("darwinboot-dram-banks", text)
         self.assertIn("arm_is_dram_address", text)
         self.assertIn("arm_aperture_contains_pa", text)
+        # The full-table and oversize-span paths log and truncate/skip instead
+        # of panicking the boot.
+        self.assertNotIn("panic(\"outside memory range table full\")", text)
+        self.assertIn("range table full (%u); truncating remaining outside memory", text)
+        self.assertIn("exceeds 4 GiB limit; skipping outside memory", text)
 
     def test_dram_bank_filter_and_first_pnum(self):
         # the zero-slot bank filter and the first_dram_pa-based pmap_first_pnum
@@ -843,7 +1019,11 @@ class TestPatch0021Completeness(unittest.TestCase):
         self.assertIn("if (size == 0) { continue; }", text)
         self.assertIn("if (base > ~0ULL - size) { return 0; }", text)
         self.assertIn("if (size == 0 || addr > ~0ULL - size) { return 0; }", text)
-        self.assertIn("if (child_no_map || !child_reusable)", text)
+        self.assertIn("if (!child_disabled && (child_no_map || !child_reusable))", text)
+        self.assertIn("DarwinMemFdtStatusDisabled", text)
+        self.assertIn("DarwinOutsideKernelEnabled", text)
+        self.assertIn("#define DARWIN_KERNEL_REGION_BASE 0xa8000000ULL", text)
+        self.assertIn("#define DARWIN_KERNEL_REGION_END  0xb8000000ULL", text)
         self.assertIn("Kernel.Base & (BLOCK_SIZE - 1)", text)
         self.assertIn("DarwinMemPlanAdoptedWindow", text)
         self.assertIn("STATIC DARWIN_MEM_RANGE  mAdoptedRuns[DARWIN_ADOPTED_MAX_RUNS];", text)
@@ -860,6 +1040,11 @@ class TestPatch0021Completeness(unittest.TestCase):
         self.assertIn("abl-fdt src=%a pa=0x%lx", text)
         self.assertIn("testHobLookup();", text)
         self.assertIn("testAblFdtParser();", text)
+        # Region0 diagnostics and the EBS retry ladder added with the Kernel region.
+        self.assertIn("DARWINBOOT: r0-hold 0x%lx+0x%lx type=%u attr=0x%lx", text)
+        self.assertIn("(HoldPrinted < 12)", text)
+        self.assertIn("for (Attempt = 0; Attempt < 16; Attempt++)", text)
+        self.assertIn("testPianoRealMemoryMap();", text)
         self.assertGreaterEqual(
             text.count("Run->NumberOfPages > ((MAX_UINT64 - start) >> EFI_PAGE_SHIFT)"), 2)
 
@@ -901,7 +1086,7 @@ class TestPatch0021Completeness(unittest.TestCase):
         pairs_default = finalize_outside(abl_mem, abl_rsv_no_cma, False, TEST_MAP)
         self.assertEqual(sum(sz for _, sz in pairs_default), 948 * MiB + MiB // 2)
         pairs_pil = finalize_outside(abl_mem, abl_rsv_no_cma, True, TEST_MAP)
-        self.assertEqual(sum(sz for _, sz in pairs_pil), 1292 * MiB + MiB // 2)
+        self.assertEqual(sum(sz for _, sz in pairs_pil), 1222 * MiB + MiB // 2)
         # If reusable CMA had been wrongly put in abl_reserved, 256 MiB would be lost:
         pairs_if_cma_blocked = finalize_outside(
             abl_mem, abl_rsv_no_cma + ((0xe3800000, 0xf3800000),), False, TEST_MAP)
@@ -937,15 +1122,73 @@ class TestPatch0021Completeness(unittest.TestCase):
         boot_args = load_module("boot_args_geo", DEVICE / "tooling/adt/boot_args.py")
         self.assertIn("piano-mem-mode", boot_args.KEEP)
         self.assertIn("piano-outside-pil", boot_args.KEEP)
+        self.assertIn("piano-outside-kernel", boot_args.KEEP)
         smmu_c = (DEVICE / "drivers/PianoA830/kits/ArmSmmu4K/ArmSmmu4KPaged.c").read_text()
         self.assertIn("if(x->tables_new)--x->tables_new;give_back(", smmu_c)
 
     def test_zero_internal_labels(self):
-        for path in (PATCH_0021, PATCH_0005):
+        for path in (PATCH_0021, PATCH_0005, PATCH_0029, PATCH_0030):
             labels = re.findall(
                 r"\b(M0|M1a|M1b|M2a|M2b|M3a|M3b|M4|Batch|Wave|Carbon|mem-research|"
                 r"mem-dev|mem-reviewer|P0|P1|P2)\b", path.read_text())
             self.assertEqual(labels, [], f"{path.name}: {sorted(set(labels))}")
+
+
+class TestPatch0029And0030Completeness(unittest.TestCase):
+    def _assert_hunks_closed(self, text):
+        """Every hunk header's counts match its body (context+minus / context+plus)."""
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines = lines[:-1]
+        hdr = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+        hunks = 0
+        for i, ln in enumerate(lines):
+            m = hdr.match(ln)
+            if not m:
+                continue
+            o_c = int(m.group(2) or 1)
+            n_c = int(m.group(4) or 1)
+            body_old = body_new = 0
+            j = i + 1
+            while j < len(lines) and not hdr.match(lines[j]) and not lines[j].startswith("diff "):
+                c = lines[j][:1]
+                if c == " " or lines[j] == "":
+                    body_old += 1
+                    body_new += 1
+                elif c == "-":
+                    body_old += 1
+                elif c == "+":
+                    body_new += 1
+                else:
+                    break
+                j += 1
+            self.assertEqual(body_old, o_c, f"hunk at line {i + 1}: old count")
+            self.assertEqual(body_new, n_c, f"hunk at line {i + 1}: new count")
+            hunks += 1
+        self.assertGreater(hunks, 0)
+
+    def test_0029_booter_size_guard(self):
+        text = PATCH_0029.read_text()
+        self.assertIn("--- a/osfmk/arm/machine_routines_common.c", text)
+        self.assertIn("@@ -1274,6 +1274,15 @@", text)
+        self.assertIn("if (BootArgs->memSizeActual != 0 && size < BootArgs->memSize) {", text)
+        self.assertIn("+\t\treturn 0;", text)
+        self._assert_hunks_closed(text)
+
+    def test_0030_transient_fault_guard(self):
+        text = PATCH_0030.read_text()
+        self.assertIn("--- a/osfmk/vm/vm_shared_region_pager.c", text)
+        # The pre-image is the pager state after the release-the-source-page
+        # patch (0bafe6f); the post-image is e567037.
+        self.assertIn("index 0bafe6f..e567037 100644", text)
+        self.assertIn("struct vm_object_fault_info local_fault;", text)
+        self.assertIn("local_fault = *fault_info;", text)
+        self.assertIn("struct vm_object_fault_info window_fault = fault_info;", text)
+        self.assertIn("case VM_FAULT_BUSY:", text)
+        self.assertIn("return KERN_ALREADY_WAITING;", text)
+        self.assertIn("OS_FALLTHROUGH;", text)
+        self.assertIn("kr == MACH_SEND_INTERRUPTED || kr == KERN_ALREADY_WAITING", text)
+        self._assert_hunks_closed(text)
 
 
 class TestToolingEndToEnd(unittest.TestCase):

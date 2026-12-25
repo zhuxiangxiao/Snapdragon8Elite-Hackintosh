@@ -80,34 +80,35 @@ The historical translation-path peak was 14,387, but the main line stays native 
 
 | Subsystem / Feature | Status | Notes |
 | --- | :---: | --- |
-| **CPU** · Oryon 8 cores | ✅ | Full SMP, Android-aligned frequency curve, TSENS thermal throttling |
-| **Memory** · 24 GB variant | ✅ | **22.05 GiB** usable: Mu-Silicium HOB-FDT live memory table + reusable-CMA skip + 4 KiB desktop VM alignment and shared AUTH cache |
-| **GPU** · Adreno 830 native Metal (zero translation) | ✅ | 120 Hz zero-copy compositing, native Metal V2 (AIR → NIR → IR3 → PM4, zero translation), 4 KiB paged VRAM, 802 MiB shared GPU Tier and Adreno 830 hardware 10-bit P010 zero-copy liquid/dynamic wallpaper rendering |
-| **Display** · Built-in display 120 Hz | ✅ | 120 Hz refresh rate, 4-tier native HiDPI scaling, `GopScale` scaled dirty-rect smooth window dragging, Night Shift (DSPP PCC), native screenshots (note: auto brightness requires `piano-backlight-auto=1` plus this unit's `sensors/piano-sensors.pack`) |
-| **Storage** · UFS / APFS persistent install | ✅ | UFS 4.0 native 256-PRDT zero-copy + 8 MiB QD8 async engine (GIC SPI 297 interrupt + S2R drain barrier), adaptive-capacity APFS Data persistent volume (689 GiB on the 1 TB model) and write-back acceleration |
-| **Input** · Touchscreen | ✅ | Native built-in multi-touch gestures (tap, long-press, scroll, pinch zoom, rotate, palm rejection), IRQ-first low latency and connected-domain centroid eliminating heavy-press jitter, bound to the built-in display |
-| **Input** · Keyboard cover / trackpad | ✅ | Native typing and trackpad, usable in the login window and boot menu |
-| **Network** · Wi-Fi | ✅ | Bound to `en0` (auto-healed on `--live` upgrades), auto-connect on boot, toggle control, automatic reconnect |
-| **Wireless** · Bluetooth | ✅ | Bluetooth keyboard, mouse/trackpad, headphone/speaker audio, phone pairing |
-| **Ecosystem** · AirDrop / Handoff | ✅ | AirDrop (AWDL) bidirectional transfer, Handoff and other Apple ecosystem features |
-| **Audio** · Speakers / microphone | ✅ | Stock Dolby audio output, built-in microphone (with RNNoise noise reduction) and active full-duplex; note: Siri voice input pending `IOAudio2` DataSource controls (`AUDIO-003`) |
-| **Power** · Battery & charging | ✅ | Battery and charging status, about 22.5 W fast charging with the stock Xiaomi 67W charger, 80% charge limit supported |
-| **Imaging** · Camera | ✅ | Zero-cert front + rear dual camera (`PianoCamera.app` + `sysextd`, built into the pure-Linux default build chain), Photo Booth live preview and front/rear video recording |
-| **Media** · Hardware video decoding | ✅ | Iris video core H.264 / HEVC hardware decoding (smooth Safari, QuickTime, Chrome playback) |
-| **Browser** · Safari / Chrome GPU acceleration | ✅ | Parameter-free WebGL 2 and WebGPU (Adreno 830 hardware adaptation) |
-| **Boot** · Multi-system switching (Android / macOS / Debian) | ✅ | UniXNU boot menu three-system switching (reserved Windows partition untouched) |
-| **Desktop & Build Chain** · Pure-Linux full flow | ✅ | Menu-bar `PianoStatus.app`, Dynamic Island `MenuBarAgent`, native liquid/dynamic wallpaper, pure-Linux zero-Mac full build and install chain (`MacOSX.sdk` extracted without Apple ID) |
-| **Peripherals** · USB Host / OTG (10 Gbps + UASP) | ✅ | USB-C DRD role switching, external NVMe SSD verified at 10 Gbps SuperSpeed+ (**695 MB/s** seq write / **584 MB/s** seq read / 7.1k 4K random-read IOPS), UASP and `fskitd` mount verified on real hardware |
-| **Apps** · Third-party Metal app compatibility | 🔧 | Maps, Torchlight II and others restored to normal rendering; QQ 7.0.6 (Electron/ANGLE) partial-rendering issue tracked (`GPU-005`) |
-| **Media** · Hardware video encoding (Iris VPU) | 🔧 | 480p / 1080p H.264 hardware encoding self-tests pass; system-level integration in debugging |
-| **Display** · External display (USB-C DP) | 🔧 | In debugging |
-| **Input** · Auto-rotation | 🔧 | Accelerometer data flows; everyday auto-rotation in debugging |
-| **Power** · Sleep and wake | ⏳ | Cover and power-key policies in place; physical hardware verification pending |
-| **Imaging** · FaceTime | ⏳ | Camera and microphone permissions ready; video-call preview pending verification |
+| **CPU** · Oryon 8-core | ✅ | Full SMP with stock-aligned frequency curve and thermal throttling |
+| **Memory** · 24 GB model | ✅ | 22.97 GiB usable RAM |
+| **GPU** · Adreno 830 | ✅ | Native zero-translation Metal V2, 120 Hz compositing, liquid & dynamic wallpapers |
+| **NPU / ANE** · Hexagon V79 | ✅ | Hexagon V79 NPU & Apple Neural Engine with Live Text and Copy Subject |
+| **Display** · Built-in 120 Hz | ✅ | 120 Hz refresh rate, 4 native HiDPI scales, Night Shift, screenshots, System Settings auto-brightness |
+| **Storage** · UFS 4.0 / APFS | ✅ | Native UFS 4.0 storage and persistent APFS system installation |
+| **Input** · Touchscreen | ✅ | Native multi-touch gestures (tap, long-press, scroll, pinch zoom, rotate, palm rejection) |
+| **Input** · Keyboard cover / trackpad | ✅ | Native typing and trackpad, works in login window and boot menu |
+| **Network** · Wi-Fi | ✅ | Bound to `en0`, auto-connect on boot, toggle control, auto-reconnect |
+| **Wireless** · Bluetooth | ✅ | Keyboards, mice/trackpads, headphones/speakers audio, phone pairing |
+| **Ecosystem** · AirDrop / Handoff | ✅ | Bidirectional AirDrop, Handoff and Apple ecosystem features |
+| **Audio** · Speakers / microphone | ✅ | Stock Dolby speakers, built-in microphone with noise reduction and full-duplex audio |
+| **Power** · Battery & charging | ✅ | Battery/charging status, ~22.5 W fast charging on 67 W stock charger, 80% charge limit |
+| **Imaging** · Camera | ✅ | Front & rear cameras out of the box, Photo Booth live preview and video recording |
+| **Media** · Hardware video decode | ✅ | H.264 / HEVC hardware decoding in Safari, QuickTime, and Chrome |
+| **Media** · Hardware video encode | ✅ | H.264 / HEVC hardware encoding (Iris VPU / VideoToolbox) |
+| **Browser** · GPU acceleration | ✅ | Native WebGL 2 and WebGPU in Safari / Chrome |
+| **Boot** · Multi-OS switching | ✅ | Multi-OS boot menu supporting Android / macOS / Linux / Windows |
+| **Desktop & Build** · Tooling | ✅ | Menu-bar status app, Dynamic Island, full pure-Linux build and install flow |
+| **Peripherals** · USB Host / OTG | ✅ | USB-C 10 Gbps (UASP), external NVMe verified at 584 MB/s read / 695 MB/s write |
+| **Apps** · Third-party Metal apps | 🔧 | Maps, Torchlight II, etc. work normally; QQ partial UI rendering under optimization |
+| **Display** · External display (USB-C DP) | 🔧 | In progress |
+| **Input** · Auto-rotation | 🔧 | Sensor data working; auto-rotation in progress |
+| **Power** · Sleep & wake | ⏳ | Pending hardware verification |
+| **Imaging** · FaceTime | ⏳ | Pending hardware verification |
 
 ✅ Verified on real hardware · 🔧 In debugging · ⏳ To be verified
 
-Supported scope: Xiaomi Pad 8 Pro · stock ROM OS3.0.303.0 / OS4.0.5 · 144 Hz, fingerprint and NPU are not supported.
+Supported scope: Xiaomi Pad 8 Pro · stock ROM OS4.0.0 / OS4.0.5 · 144 Hz and fingerprint are not supported.
 
 ## Quick Start
 
@@ -129,7 +130,7 @@ fastboot boot boot-piano-macos-ram-<variant>.img
 ### Before Upgrading: Clean Install vs. Existing Persistent Disk
 
 - **Clean install (first boot or newly built persistent Data volume)**: run `fastboot boot boot-piano-macos-ram-<variant>.img` directly — it boots straight to the desktop with no extra step.
-- **Upgrading an existing persistent disk across versions (e.g., `v0.7.2.x → v0.7.3` — REQUIRED BEFORE BOOTING)**:
+- **Upgrading an existing persistent disk across versions (e.g., `v0.7.3 → v0.7.4` — REQUIRED BEFORE BOOTING)**:
   1. **Do NOT `fastboot boot` the new image directly onto an older persistent disk**: the new Kernel Collection's TrustCache enforces the new CDHash for `/Library/GPUBundles/NativeAdrenoMetalV2.bundle` and userland binaries. Booting with stale userland files on disk stalls at the Apple progress bar.
   2. **Apply `userland-update.tar` inside your currently working macOS first**: copy the newly built `out/userland/userland-update.tar` to macOS, extract it, and run:
 
@@ -138,7 +139,7 @@ fastboot boot boot-piano-macos-ram-<variant>.img
      sudo sh apply-update.sh
      ```
 
-     `apply-update.sh` updates `NativeAdrenoMetalV2`, HiDPI display overrides, and userland daemons, and automatically heals `Wi-Fi → en0` under `--live` (~15 s, preserving all Wi-Fi credentials, accounts, and user data).
+     `apply-update.sh` updates `NativeAdrenoMetalV2`, HiDPI display overrides, the NPU/ANE runtime, the offline-baked camera `sysext-seed`, and userland daemons, and automatically heals `Wi-Fi → en0` under `--live` (~15 s, preserving all Wi-Fi credentials, accounts, and user data).
   3. Reboot into Fastboot and run `fastboot boot <new-image.img>`.
   4. **Recovery if you already booted the new image and stalled on the Apple progress bar**: no wipe or reinstall needed — keep USB connected, open the USB debug serial root shell (e.g., `/dev/cu.usbmodem*` on macOS), run `sudo sh apply-update.sh`, and reboot/re-boot the new image.
 

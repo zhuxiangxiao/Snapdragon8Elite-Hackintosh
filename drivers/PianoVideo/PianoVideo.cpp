@@ -60,7 +60,7 @@ extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // PianoA830's too (board/PianoA830.cpp).
 extern volatile uint32_t piano_mm_votes_owner;
 extern volatile uint32_t piano_mm_votes[32];
-volatile uint32_t sm8750_apps_smmu_owner = 0;
+extern volatile uint32_t sm8750_apps_smmu_owner;
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t piano_video_stage = 0;
 }

@@ -1,0 +1,145 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -49,6 +49,7 @@
+ #include <sys/kauth.h>
+ #include <sys/codesign.h>
+ #include <sys/code_signing.h>
++#include <sys/sysctl.h>
+ #include <vm/vm_kern_xnu.h>
+ 
+ #include <mach/sdt.h>
+@@ -3723,6 +3724,108 @@
+ }
+ 
+ 
++extern "C" void proc_selfname(char * buf, int size);
++
++/*
++ * Default OFF (0): preserves the 0xfe00 ADT identity invariant on normal boot.
++ * Enabled explicitly via `sysctl -w debug.piano_ane_chipid=1` alongside piano-aned.
++ */
++static uint32_t piano_ane_chipid_enable = 0;
++static uint32_t piano_ane_chipid_hits = 0;
++
++SYSCTL_UINT(_debug, OID_AUTO, piano_ane_chipid,
++    CTLFLAG_RW | CTLFLAG_LOCKED,
++    &piano_ane_chipid_enable, 0,
++    "Return synthetic Apple chip-id on /chosen for non-desktop user processes");
++SYSCTL_UINT(_debug, OID_AUTO, piano_ane_chipid_hits,
++    CTLFLAG_RD | CTLFLAG_LOCKED,
++    &piano_ane_chipid_hits, 0,
++    "Count of synthetic /chosen chip-id lookups");
++
++/*
++ * Expose an Apple Silicon chip-id on IODeviceTree:/chosen to non-desktop
++ * user processes when explicitly enabled so Core ML / E5RT / Vision route
++ * ANE workloads while WindowServer and core desktop processes keep 0xfe00.
++ */
++static OSObject *
++piano_copy_user_ane_chipid(IORegistryEntry * regEntry, const char * name)
++{
++	static const char * const desktopCoreProcs[] = {
++		"WindowServer",
++		"Dock",
++		"loginwindow",
++		"Finder",
++		"SystemUIServer",
++		"ControlCenter",
++		"WallpaperAgent",
++		"NotificationCenter",
++		"chronod",
++		"Spotlight",
++		"universalaccessd",
++		"CoreServicesUIAgent",
++		"OSDUIHelper",
++		"talagent",
++	};
++
++	if (!__atomic_load_n(&piano_ane_chipid_enable, __ATOMIC_ACQUIRE) ||
++	    !regEntry || !name) {
++		return NULL;
++	}
++	bool wantChipId = (strcmp(name, "chip-id") == 0);
++	bool wantSocGen = (strcmp(name, "soc-generation") == 0);
++	if (!wantChipId && !wantSocGen) {
++		return NULL;
++	}
++	if (current_task() == kernel_task) {
++		return NULL;
++	}
++	if (!gIODTPlane || !regEntry->inPlane(gIODTPlane)) {
++		return NULL;
++	}
++	const char * entryName = regEntry->getName(gIODTPlane);
++	if (!entryName) {
++		return NULL;
++	}
++	if (wantChipId && strcmp(entryName, "chosen") != 0) {
++		return NULL;
++	}
++	if (wantSocGen && strcmp(entryName, "arm-io") != 0) {
++		return NULL;
++	}
++	IORegistryEntry * parent = regEntry->copyParentEntry(gIODTPlane);
++	IORegistryEntry * grand = parent ? parent->copyParentEntry(gIODTPlane) : NULL;
++	bool isTargetNode = (grand == IORegistryEntry::getRegistryRoot());
++	OSSafeReleaseNULL(grand);
++	OSSafeReleaseNULL(parent);
++	if (!isTargetNode) {
++		return NULL;
++	}
++
++	/* proc_selfname() copies p->p_comm, which XNU truncates to MAXCOMLEN (16). */
++	char comm[MAXCOMLEN + 1] = {0};
++	proc_selfname(comm, sizeof(comm));
++	if (strncmp(comm, "Wallpaper", 9) == 0 ||
++	    strncmp(comm, "Neptune", 7) == 0 ||
++	    strncmp(comm, "ScreenSaver", 11) == 0 ||
++	    strnstr(comm, "Widg", sizeof(comm)) != NULL ||
++	    strnstr(comm, "ScreenSaver", sizeof(comm)) != NULL) {
++		return NULL;
++	}
++	for (size_t i = 0; i < sizeof(desktopCoreProcs) / sizeof(desktopCoreProcs[0]); ++i) {
++		if (strncmp(comm, desktopCoreProcs[i], MAXCOMLEN) == 0) {
++			return NULL;
++		}
++	}
++
++	OSIncrementAtomic(reinterpret_cast<volatile SInt32 *>(&piano_ane_chipid_hits));
++	if (wantSocGen) {
++		static const char soc_gen[] = "H16G";
++		return OSData::withBytes(soc_gen, sizeof(soc_gen));
++	}
++	const uint32_t chip_id = 0x00008132u;
++	return OSData::withBytes(&chip_id, sizeof(chip_id));
++}
++
+ static OSObject *
+ IOCopyPropertyCompatible(IORegistryEntry * regEntry, const char * name)
+ {
+@@ -3730,6 +3833,10 @@
+ 	OSObject     * compatProperties;
+ 	OSDictionary * props;
+ 
++	if ((obj = piano_copy_user_ane_chipid(regEntry, name)) != NULL) {
++		return obj;
++	}
++
+ 	obj = regEntry->copyProperty(name);
+ 	if (obj) {
+ 		return obj;
+@@ -3895,8 +4002,11 @@
+ 	}
+ #endif
+ 
+-	obj = entry->copyProperty( property_name,
+-	    IORegistryEntry::getPlane( plane ), options );
++	obj = piano_copy_user_ane_chipid(entry, property_name);
++	if (!obj) {
++		obj = entry->copyProperty( property_name,
++		    IORegistryEntry::getPlane( plane ), options );
++	}
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}

@@ -38,9 +38,11 @@ class ProfileTests(unittest.TestCase):
         for token in ('piano-dpu-modes=120', 'piano-metal-v2-ws=1', 'piano-wifi-awdl=1',
                       'piano-video=6', 'piano-video-vt=1', 'piano-aks-ui=1', 'piano-bt=5',
                       'piano-audio=10', 'piano-keyboard-mt2=1', 'native-gop-display-dyn-refresh=1',
-                      'piano-backlight-full-range=1', 'data-persist=2', 'native-ufs-root-part=macos'):
+                      'piano-backlight-full-range=1', 'data-persist=2', 'native-ufs-root-part=macos',
+                      'piano-gpu-pt-2m=1', 'piano-outside-pil=1'):
             self.assertIn(token, values['args'])
         self.assertNotIn('piano-dpu-modes=60', values['args'])
+        self.assertNotIn('piano-gpu-pt-2m=0', values['args'])
         for forbidden in ('piano-reset-after', 'data-store-lba=', 'bluetoothd', 'MLB', 'serial-number',
                           'piano-wifi-country=', 'debug='):
             self.assertNotIn(forbidden, raw)
@@ -77,6 +79,7 @@ class ProfileTests(unittest.TestCase):
         # Key-level absence (any future value or comment cannot slip past or false-fail).
         arg_keys = {a.split('=', 1)[0] for a in values['args']}
         self.assertNotIn('piano-cpufreq-boost', arg_keys)
+        self.assertNotIn('piano-backlight-auto', arg_keys)
         for gone in ('piano-cpufreq-perf=2', 'piano-cpuidle=1', 'piano-cpuidle-period=0'):
             self.assertNotIn(gone, values['args'])
         # The composed 8-CPU loader line stays inside the 1013-byte refusal budget; the split
@@ -139,6 +142,36 @@ class ProfileTests(unittest.TestCase):
         self.assertLessEqual(len(smp.encode()), 1008)
         merged_bytes = len(smp.encode()) + (1 + len(' '.join(tail).encode()) if tail else 0)
         self.assertLessEqual(merged_bytes, 4095)
+
+    def test_adopted_pil_and_debug_still_fit(self):
+        # The memory-management keys: piano-gpu-pt-2m=1 and piano-outside-pil=1
+        # ship in the default profile (piano-outside-pil=1 is a no-op on
+        # legacy21g); stacked with piano-mem-mode=adopted (the --memory-adoption
+        # build path), the US wifi country and the debug flags, the loader lines
+        # and the merged boot-args stay inside their budgets with no duplicate key.
+        profile = ROOT / 'configs/profiles/piano-120hz-v2.toml'
+        values = tomllib.loads(profile.read_text())
+        self.assertIn('piano-gpu-pt-2m=1', values['args'])
+        self.assertIn('piano-outside-pil=1', values['args'])
+        helper = load_module('profile_args_test', ROOT / 'tooling/adt/profile_args.py')
+        builder = load_module('ram_builder_test', ROOT / 'tooling/bootimg/build-ram-images.py')
+        boot = load_module('boot_args_test', ROOT / 'tooling/adt/boot_args.py')
+        args = helper.load_profile(profile, {'PIANO_DATA_STORE_LBA': SYNTHETIC_LBA,
+                                             'PIANO_WIFI_COUNTRY': 'US',
+                                             'PIANO_DEBUG_FLAGS': 'debug=0x14e'})
+        self.assertIn('piano-wifi-country=US', args)
+        self.assertIn('debug=0x14e', args)
+        args = helper.merge_args(args, ['piano-mem-mode=adopted'])
+        base = builder.deny_exec(args, (), [])
+        base = [x for x in base if x.split('=', 1)[0] != 'data-persist'] + ['data-persist=2',
+                                                                             'droidvm-utc=20261220120000']
+        one, smp, tail = builder.boot_entry_args(boot, base)
+        self.assertLessEqual(len(one.encode()), 1008)
+        self.assertLessEqual(len(smp.encode()), 1008)
+        merged_bytes = len(smp.encode()) + (1 + len(' '.join(tail).encode()) if tail else 0)
+        self.assertLessEqual(merged_bytes, 4095)
+        names = [x.split('=', 1)[0] for x in base]
+        self.assertEqual(len(names), len(set(names)))
 
     def test_long_argument_split_still_fits(self):
         boot = load_module('boot_args_test', ROOT / 'tooling/adt/boot_args.py')

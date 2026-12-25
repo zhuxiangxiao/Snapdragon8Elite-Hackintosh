@@ -159,5 +159,9 @@ args = [
   "piano-power-hv=1" ,
   "piano-power-hv-caps=1" ,
   "piano-gpu-pt-2m=1" ,
+  # piano-outside-pil=1: no-op on legacy21g; under piano-mem-mode=adopted enables 4-way-verified
+  # unused PIL reclamation (modem 274 MiB; pil-tail 70 MiB stays blacklisted for DSP DMA), opt-out via piano-outside-pil=0.
+  "piano-outside-pil=1" ,
   "piano-gpu-app-inflight=2" ,
+  "piano-cdsp=2" ,
 ]

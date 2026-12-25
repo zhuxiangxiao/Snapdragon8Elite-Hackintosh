@@ -1067,6 +1067,26 @@ static void testUniqueSurface()
         CHECK(first.release()==kIOReturnSuccess && second.release()==kIOReturnSuccess);
         native_adreno_gpu_mem_unique_surface=1;
     }
+    /* An owned BO mapped a second time (the same physical pages at another IOVA, one client re-mapping its own buffer): the
+     * pre-check must count exactly what the commit adds - the alias index's 0->1 transitions - so the second mapping costs
+     * nothing of the cap. Against the 96 KiB cap the first mapping already holds 64 KiB; pre-fix the owned path pre-counted
+     * the full 64 KiB (128 KiB > cap, a false Cap refusal) while the commit would have added 0. */
+    {
+        fixture.next_physical=UniqueBase;
+        NativeAdrenoMemory owned;
+        CHECK(owned.allocate(UniqueBytes,36,false,UniqueBytes)==kIOReturnSuccess);
+        Paged p;
+        CHECK(attachUnique(p)==kIOReturnSuccess && p.vm.attached() && !p.vm.poisoned());
+        uint64_t ha=0,hb=0;
+        CHECK(p.vm.mapClient(&owned,0x100000,R|W,0,2,&ha,1,1)==kIOReturnSuccess && ha);
+        CHECK(p.vm.uniqueMappedBytes()==UniqueBytes);
+        CHECK(p.vm.mapClient(&owned,0x200000,R|W,0,2,&hb,1,1)==kIOReturnSuccess && hb);
+        CHECK(p.vm.uniqueMappedBytes()==UniqueBytes);
+        CHECK(p.vm.unmap(hb)==kIOReturnSuccess && p.vm.uniqueMappedBytes()==UniqueBytes);
+        CHECK(p.vm.unmap(ha)==kIOReturnSuccess && p.vm.uniqueMappedBytes()==0);
+        CHECK(p.vm.detach()==kIOReturnSuccess && p.vm.releasePaged()==kIOReturnSuccess);
+        CHECK(owned.release()==kIOReturnSuccess);
+    }
 }
 int main(int argc,char **argv)
 {

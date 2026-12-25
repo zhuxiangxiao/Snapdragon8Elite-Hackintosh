@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-24",
+  "updated": "2026-12-25",
   "note": "Index of recorded engineering issues. Each path is relative to the repo root and must exist. New issues follow docs/kb/templates/issue.md and land in the current version snapshot directory.",
   "issues": [
     {
@@ -370,6 +370,46 @@
       "status": "resolved",
       "snapshot": "v0.7.3-20261225",
       "path": "docs/kb/v0.7.3-20261225/issues/userland/USERLAND-003-live-wifi-en0-parity-no-nohup-and-dump-seed.md"
+    },
+    {
+      "id": "BOOT-004",
+      "domain": "boot",
+      "title": "+530 MiB region0 reclaim (22.97 GiB usable, pil-tail 70 MiB blacklisted) and universal 3/4-OS ESP auto-installer + GPT wizard",
+      "status": "resolved",
+      "snapshot": "v0.7.4-20261225",
+      "path": "docs/kb/v0.7.4-20261225/issues/boot/BOOT-004-region0-530mib-reclaim-and-universal-esp-multiboot.md"
+    },
+    {
+      "id": "STORAGE-002",
+      "domain": "storage",
+      "title": "NativeUfs async slot callback/ctx snapshot before hostSlotGive eliminates heavy-load APFS deadlock + bindfs vfs_busy guard",
+      "status": "resolved",
+      "snapshot": "v0.7.4-20261225",
+      "path": "docs/kb/v0.7.4-20261225/issues/storage/STORAGE-002-nativeufs-async-slot-use-after-give-deadlock.md"
+    },
+    {
+      "id": "NPU-001",
+      "domain": "npu",
+      "title": "Out-of-box Hexagon V79 CDSP/NPU, ANE Live Text & Copy Subject, fail-safe rollback, and platform-name=t8132 SiriTTS fix",
+      "status": "resolved",
+      "snapshot": "v0.7.4-20261225",
+      "path": "docs/kb/v0.7.4-20261225/issues/npu/NPU-001-hexagon-v79-cdsp-ane-live-text-and-siritts-parity.md"
+    },
+    {
+      "id": "DISPLAY-006",
+      "domain": "display",
+      "title": "Native System Settings auto-brightness toggle via PianoAlsService (IOHIDEventService) and CoreBrightness",
+      "status": "resolved",
+      "snapshot": "v0.7.4-20261225",
+      "path": "docs/kb/v0.7.4-20261225/issues/display/DISPLAY-006-native-als-auto-brightness-toggle.md"
+    },
+    {
+      "id": "CAM-003",
+      "domain": "camera",
+      "title": "Zero-click offline-baked camera sysext-seed, idempotent start-sysextd install, and PianoCameraCapture static TrustCache",
+      "status": "resolved",
+      "snapshot": "v0.7.4-20261225",
+      "path": "docs/kb/v0.7.4-20261225/issues/camera/CAM-003-zero-click-offline-baked-sysext-seed.md"
     }
   ]
 }

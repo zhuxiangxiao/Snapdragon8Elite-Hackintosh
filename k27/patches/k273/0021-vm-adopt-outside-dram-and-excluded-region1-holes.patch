@@ -564,7 +564,7 @@ index f7f387e..41790cb 100644
  
  	vm_size_t len;
  	for (size_t i = 0; (i < PTOV_TABLE_SIZE) && (ptov_table[i].len != 0); i++) {
-@@ -455,6 +531,231 @@ round_up_pte_hint_address(vm_offset_t address)
+@@ -455,6 +531,235 @@ round_up_pte_hint_address(vm_offset_t address)
  	return (address + (hint_size - 1)) & ~(hint_size - 1);
  }
  
@@ -721,7 +721,9 @@ index f7f387e..41790cb 100644
 +		return;
 +	}
 +	if (arm_vm_outside_count == ARM_VM_OUTSIDE_RANGES) {
-+		panic("outside memory range table full");
++		printf("arm_vm_outside: range table full (%u); truncating remaining outside memory\n",
++		    ARM_VM_OUTSIDE_RANGES);
++		return;
 +	}
 +	arm_vm_outside_table[arm_vm_outside_count].base = base;
 +	arm_vm_outside_table[arm_vm_outside_count].end = end;
@@ -774,6 +776,8 @@ index f7f387e..41790cb 100644
 +	}
 +	/* The aperture's addresses for the span come out of the kernel's address space: no more than 4 GiB of it. */
 +	if (high <= low || high - low > ((pmap_paddr_t)4 << 30)) {
++		printf("arm_vm_outside: span 0x%llx..0x%llx exceeds 4 GiB limit; skipping outside memory\n",
++		    (unsigned long long)low, (unsigned long long)high);
 +		arm_vm_outside_count = 0;
 +		return;
 +	}
@@ -796,7 +800,7 @@ index f7f387e..41790cb 100644
  /* allocate a page for a page table: we support static and dynamic mappings.
   *
   * returns a virtual address for the allocated page
-@@ -1550,7 +1851,31 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+@@ -1550,7 +1855,31 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
  	assert((temp_ptov_table[ptov_index].va & ARM_PGMASK) == 0);
  	temp_ptov_table[ptov_index].len = round_page(len);
  	pa_offset = temp_ptov_table[ptov_index].va - orig_va;
@@ -829,7 +833,7 @@ index f7f387e..41790cb 100644
  	++ptov_index;
  }
  
-@@ -1650,6 +1975,17 @@ arm_vm_physmap_init(boot_args *args)
+@@ -1650,6 +1979,17 @@ arm_vm_physmap_init(boot_args *args)
  
  	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
  
@@ -847,7 +851,7 @@ index f7f387e..41790cb 100644
  	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
  	// segments should be placed earliest in the table to optimize lookup performance.
  	qsort(temp_ptov_table, PTOV_TABLE_SIZE, sizeof(temp_ptov_table[0]), cmp_ptov_entries);
-@@ -1910,6 +2246,21 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1910,6 +2250,21 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  #else
  	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
  	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
@@ -869,7 +873,7 @@ index f7f387e..41790cb 100644
  #endif // ARM_LARGE_MEMORY
  #endif
  
-@@ -1962,6 +2313,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1962,6 +2317,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 * to trampoline to KVA. this requires only 3 pages to stay resident.
  	 */
  	first_avail_phys = avail_start = args->topOfKernelData;
@@ -877,7 +881,7 @@ index f7f387e..41790cb 100644
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
  	arm_replace_identity_map();
-@@ -2209,6 +2561,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2209,6 +2565,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	// global table pointers may need to be different due to physical aperture remapping
  	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
  	invalid_tte = (tt_entry_t*)(phystokv(invalid_ttep));
@@ -887,7 +891,7 @@ index f7f387e..41790cb 100644
  
  	// From here on out, we're off the bootstrap translation tables.
  
-@@ -2257,8 +2612,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2257,8 +2616,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		flush_mmu_tlb();
  	}
  
@@ -899,7 +903,7 @@ index f7f387e..41790cb 100644
  	vm_kernel_slid_base = segLOWESTTEXT;
  	// vm_kernel_slide is set by arm_init()->arm_slide_rebase_and_sign_image()
  	vm_kernel_stext = segTEXTB;
-@@ -2428,6 +2784,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2428,6 +2788,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	port_crumb = 42;
  #endif
  	first_avail = avail_start;

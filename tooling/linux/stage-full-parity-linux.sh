@@ -227,6 +227,13 @@ stage_env=()
 [ -n "$DI_RUNTIME" ] && stage_env+=("PIANO_DI_RUNTIME=$DI_RUNTIME")
 [ "$SKIP_CAMERA" = 0 ] && stage_env+=("PIANO_CAMERA_LINUX_RUNTIME=$CAMERA_RUNTIME")
 [ "$SKIP_STATUS" = 0 ] && stage_env+=("PIANO_STATUS_APP=$STATUS_APP")
+if [ "${PIANO_CDSP_NPU:-1}" != 0 ]; then
+  if [ -n "${PIANO_CDSP_NPU_DIR:-}" ]; then
+    stage_env+=("PIANO_CDSP_NPU_DIR=$PIANO_CDSP_NPU_DIR")
+  elif [ -f "$D/out/cdsp-npu/piano-npud" ]; then
+    stage_env+=("PIANO_CDSP_NPU_DIR=$D/out/cdsp-npu")
+  fi
+fi
 [ -n "${MACOS_SDK:-}" ] && stage_env+=("MACOS_SDK=$MACOS_SDK")
 if [ "$DRY_RUN" = 1 ]; then
   echo "would run: env ${stage_env[*]-} python3 tooling/userland/stage.py --gpu-bundle $GPU_BUNDLE --seed $SEED --trust $TRUST --out $OUT"

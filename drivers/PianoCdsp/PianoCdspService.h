@@ -1,0 +1,172 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/*
+ * PianoCdspService.h: IOKit IOService (PianoCdsp), IOUserClient (PianoCdspUserClient),
+ * and ANE tunnel nubs (ANEDriver, H11ANEIn, H11ANEInUserClient, H11ANEInDirectPathClient)
+ * for Qualcomm SM8750 Hexagon V79 CDSP.
+ */
+#pragma once
+
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <libkern/libkern.h>
+#include <stdint.h>
+
+#include "PianoCdspAbi.h"
+#include "PianoCdspSmmu.h"
+
+class PianoCdsp : public IOService {
+    OSDeclareDefaultStructors(PianoCdsp)
+public:
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) override;
+    void publishStatusProperties();
+};
+
+class PianoCdspUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(PianoCdspUserClient)
+    friend struct CdspCallGuard;
+public:
+    static constexpr uint32_t kMaxClientBufs = 256u;
+    static constexpr uint32_t kCtrlSlotCount = 8u;
+    static constexpr uint32_t kCtrlSlotBytes = 128u * 1024u;
+    static constexpr uint32_t kCtrlDmaBytes  = kCtrlSlotCount * kCtrlSlotBytes;
+
+    struct ClientBuf {
+        bool                 inUse;
+        bool                 imported;
+        bool                 readOnly;
+        bool                 cleanSynced;
+        uint32_t             memFlags;
+        uint32_t             bufId;
+        uint32_t             cpuToken;
+        uint64_t             reqBytes;
+        uint64_t             alignedBytes;
+        uint64_t             dspIova;
+        IOMemoryDescriptor  *md;
+        OSObject            *retainedSurf;
+    };
+
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type,
+                      OSDictionary *properties) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn clientClose() override;
+    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
+                                 IOMemoryDescriptor **memory) override;
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
+
+private:
+    IOReturn handleGetInfo(IOExternalMethodArguments *args);
+    IOReturn handleInitAttach(IOExternalMethodArguments *args);
+    IOReturn handleInitCreate(IOExternalMethodArguments *args);
+    IOReturn handleBufAlloc(IOExternalMethodArguments *args);
+    IOReturn handleBufImport(IOExternalMethodArguments *args);
+    IOReturn handleBufFree(IOExternalMethodArguments *args);
+    IOReturn handleInvoke(IOExternalMethodArguments *args);
+    IOReturn handlePerfVote(IOExternalMethodArguments *args);
+    IOReturn handleAneDequeue(IOExternalMethodArguments *args);
+    IOReturn handleAneComplete(IOExternalMethodArguments *args);
+    IOReturn handleSurfaceRW(IOExternalMethodArguments *args);
+    IOReturn handleBootPas(IOExternalMethodArguments *args);
+    IOReturn handleSetConfig(IOExternalMethodArguments *args);
+    IOReturn handleGetStats(IOExternalMethodArguments *args);
+    IOReturn handleReadDspPart(IOExternalMethodArguments *args);
+
+    bool ensureClientSmmu();
+    bool enterCall();
+    void leaveCall();
+    void cleanupClient();
+    int acquireCtrlSlot(uint8_t **outVa, uint64_t *outIova);
+    void releaseCtrlSlot(int slotIdx);
+    ClientBuf *allocBufSlotLocked();
+    ClientBuf *findBufLocked(uint32_t bufId);
+    ClientBuf *findBufByTokenLocked(uint32_t token);
+    void releaseBufLocked(ClientBuf *buf);
+
+    task_t                 fTask          = TASK_NULL;
+    IOLock                *fLock          = nullptr;
+    ClientBuf             *fBufs          = nullptr;
+    uint32_t               fNextBufId     = 1u;
+    uint32_t               fNextCpuToken  = 0x4E500001u;
+    uint64_t               fMappedBytes   = 0ULL;
+    uint32_t               fCtrlSlotMask  = 0u;
+    uint32_t               fInFlightCalls = 0u;
+    bool                   fClosing       = false;
+    bool                   fCleanedUp     = false;
+
+    piano_cdsp_smmu::CdspSmmuContext fSmmu{};
+    bool                             fSmmuReady = false;
+    IOBufferMemoryDescriptor        *fCtrlMd    = nullptr;
+    uint8_t                         *fCtrlVa    = nullptr;
+    uint64_t                         fCtrlIova  = 0ULL;
+    uint64_t                         fCtrlAligned = 0ULL;
+
+    IOMemoryDescriptor       *fShellMd      = nullptr;
+    uint64_t                  fShellIova    = 0ULL;
+    uint64_t                  fShellAligned = 0ULL;
+    bool                      fShellRo      = true;
+
+    IOBufferMemoryDescriptor *fInitMd       = nullptr;
+    uint64_t                  fInitIova     = 0ULL;
+    uint64_t                  fInitAligned  = 0ULL;
+
+    bool                      fHasPd        = false;
+    bool                      fCountsUserPd = false;
+    uint32_t                  fPdMode       = 0u;
+    int32_t                   fClientId     = 0;
+    bool                      fPerfVoted    = false;
+    bool                      fIsAneWorker  = false;
+    bool                      fWorkerClosed = false;
+};
+
+class ANEDriver : public IOService {
+    OSDeclareDefaultStructors(ANEDriver)
+public:
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) override;
+};
+
+class H11ANEIn : public IOService {
+    OSDeclareDefaultStructors(H11ANEIn)
+public:
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           OSDictionary *properties, IOUserClient **handler) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                           IOUserClient **handler) override;
+};
+
+class H11ANEInUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(H11ANEInUserClient)
+public:
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type,
+                      OSDictionary *properties) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn clientClose() override;
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                            IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) override;
+
+private:
+    task_t   fTask = TASK_NULL;
+    UInt32   fType = 0u;
+    uint64_t fFrameDoneFunc   = 0ULL;
+    uint64_t fFrameDoneRefcon = 0ULL;
+};
+
+class H11ANEInDirectPathClient : public H11ANEInUserClient {
+    OSDeclareDefaultStructors(H11ANEInDirectPathClient)
+};

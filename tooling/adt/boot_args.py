@@ -47,7 +47,7 @@ SET_MAX = 15           # PIANO_BOOT_ARGS_SET_MAX
 KC_MARKER = b'piano-boot-args: /chosen/%s (%u bytes): %u bytes appended'
 MERGED_SYSCTL_MARKER = b'Piano merged boot arguments (0066 ADT tail)\0'
 READER_ABI = b'kern.piano_bootargs\0PianoBootArgs ABI 1\0'
-KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage', 'piano-mem-mode', 'piano-outside-pil', PROP)
+KEEP = ('piano-reset-after', 'piano-reset-to', 'piano-boot-guard', 'piano-extra-ram-stage', 'piano-mem-mode', 'piano-outside-pil', 'piano-outside-kernel', PROP)
 SET_RE = re.compile(r'[A-Za-z0-9._-]{1,%d}' % SET_MAX)
 
 MERGED_READERS = {
@@ -70,9 +70,9 @@ LEGACY_READERS = {
 }
 SHORT_READERS = {'NativeSoftMetal', 'NativeAdrenoMetal'}  # pass 1023 bytes to sysctl, including the NUL
 LEGACY_KEYS = {key for keys in LEGACY_READERS.values() for key in keys}
-ADT_DISPLAY_KEYS = {'native-gop-display-builtin', 'native-gop-display-flip-lossless',
-                    'native-gop-display-shot', 'native-gop-display-night-shift',
-                    'native-gop-display-dyn-refresh'}
+ADT_DISPLAY_KEYS = {'native-gop-display-builtin', 'native-gop-display-flip',
+                    'native-gop-display-flip-lossless', 'native-gop-display-shot',
+                    'native-gop-display-night-shift', 'native-gop-display-dyn-refresh'}
 
 
 def name_of(arg):

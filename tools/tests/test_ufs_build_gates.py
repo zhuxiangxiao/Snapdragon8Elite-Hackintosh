@@ -255,6 +255,30 @@ class UfsBuildGateTest(unittest.TestCase):
         concurrent = CONCURRENT_HEADER.read_text()
         self.assertNotIn("!ov.hasRange(", concurrent)
 
+    def test_native_ufs_store_async_snapshot_before_slot_give(self):
+        # Mirror finishDirectAsync's free-before-deref guard on NativeUfs: both hostStoreAsyncDone
+        # and hostStoreRequeueRun must snapshot done/ctx before calling hostSlotGive, so concurrent
+        # slot reuse cannot overwrite gStoreAsync[slot] and orphan the original request.
+        source = DRIVER_SOURCE.read_text()
+
+        start = source.index("static void hostStoreAsyncDone")
+        end = source.index("\n}\n", start)
+        done_body = source[start:end]
+        give = done_body.index("hostSlotGive (slot, true);")
+        self.assertLess(done_body.index("const auto done = sa->done;"), give)
+        self.assertLess(done_body.index("void *const ctx = sa->ctx;"), give)
+        self.assertNotIn("sa->", done_body[give:])
+
+        start = source.index("static void hostStoreRequeueRun")
+        end = source.index("\n}\n", start)
+        requeue_body = source[start:end]
+        first_give = requeue_body.index("hostSlotGive (s, true);")
+        self.assertLess(requeue_body.index("const auto done = sa.done;"), first_give)
+        self.assertLess(requeue_body.index("void *const ctx = sa.ctx;"), first_give)
+        self.assertEqual(requeue_body.count("hostSlotGive (s, true);"), 3)
+        self.assertNotIn("sa.done", requeue_body[first_give:])
+        self.assertNotIn("sa.ctx", requeue_body[first_give:])
+
 
 if __name__ == "__main__":
     unittest.main()

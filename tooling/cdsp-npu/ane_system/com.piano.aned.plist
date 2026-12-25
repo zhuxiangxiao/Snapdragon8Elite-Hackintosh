@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.piano.aned</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/piano-aned</string>
+    </array>
+    <key>MachServices</key>
+    <dict>
+        <key>com.apple.appleneuralengine</key>
+        <true/>
+        <key>com.apple.appleneuralengine.private</key>
+        <true/>
+        <key>com.apple.aneuserd</key>
+        <true/>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>PathState</key>
+        <dict>
+            <key>/private/var/db/piano-ane-disabled</key>
+            <false/>
+        </dict>
+    </dict>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>Nice</key>
+    <integer>-5</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>X1E_NPU_DAEMON</key>
+        <string>1</string>
+        <key>MallocSpaceEfficient</key>
+        <string>1</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>/var/log/piano-aned.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/piano-aned.log</string>
+</dict>
+</plist>

@@ -121,4 +121,4 @@ KERNEL=${K27_KERNEL:-$K/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}
 # PianoA830's lock words (DRV-2, the secure-call lock, the shared multimedia votes' lock and state) and NativeUfs's partition reader (the firmware loader's ESP source) come from
 # those kexts (libraries in PianoVideo.json, both linked before PianoVideo in configs/k27-native-kexts.txt), resolved by the KC link.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix _sm8750_rpmh_drv2_owner \
-  --library-prefix _sm8750_scm_owner --library-prefix _piano_mm_votes --library-prefix _native_ufs_part_ | cut -c1-160 >&2
+  --library-prefix _sm8750_scm_owner --library-prefix _sm8750_apps_smmu_owner --library-prefix _piano_mm_votes --library-prefix _native_ufs_part_ | cut -c1-160 >&2

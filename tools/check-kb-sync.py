@@ -27,6 +27,10 @@ r"""KB sync gate: the docs/kb invariants, checked mechanically.
    language heading; every data row's status icon (✅ / 🔧 / ⏳) sequence
    must be non-empty and 100% identical across the three languages, so a
    missed translation row or a flipped icon fails the gate.
+7. README release freshness (readme-release-freshness): README.md,
+   README.en.md and README.zh-TW.md must each mention the latest
+   (most recently appended) versions.json tag, so a release cannot ship
+   with stale README upgrade/version references.
 
 Exit 0 when all checks pass, 1 otherwise (each failure printed on its own
 line). `--json` prints a single {"ok": ..., "problems": [...]} object.
@@ -273,6 +277,15 @@ def main(argv: list[str] | None = None) -> int:
                                     f'{base_name} has {b_icon} ({b_row[:60]}), '
                                     f'{name} has {r_icon} ({r_row[:60]})')
                     break
+
+    # ---- Check 7: README release freshness ----
+    if versions:
+        last_tag = versions[-1].get('tag')
+        if last_tag:
+            for name in README_MATRIX_FILES:
+                rpath = repo / name
+                if rpath.is_file() and last_tag not in rpath.read_text(errors='replace'):
+                    problems.append(f'readme-freshness: {name} does not mention latest release {last_tag}')
 
     if args.json:
         print(json.dumps({'ok': not problems, 'problems': problems}, indent=2))
