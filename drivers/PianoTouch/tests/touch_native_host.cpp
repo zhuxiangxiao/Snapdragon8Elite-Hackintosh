@@ -737,6 +737,17 @@ static void testRecoveryTimers()
     CHECK(!stepPalmLockout(true, true, extA, 2, st, 1000, nullptr));
     CHECK(!stepPalmLockout(true, true, extB, 1, st, 2000, nullptr) && st.sinceMs == 2000);
   }
+
+  // 5) Null contacts pointer with non-zero count fails closed and resets state without UB.
+  {
+    PalmLockoutState st{1000, 12345ull, 100, 200, 0, 0};
+    uint64_t outElapsed = 777;
+    CHECK(!stepPalmLockout(true, true, nullptr, 2, st, 5000, &outElapsed));
+    CHECK(st.sinceMs == 0 && st.trackSig == 0 && outElapsed == 777);
+    st = PalmLockoutState{1000, 12345ull, 100, 200, 0, 0};
+    CHECK(!stepPalmLockout(true, false, nullptr, 1, st, 5000, &outElapsed));
+    CHECK(st.sinceMs == 0 && st.trackSig == 0 && outElapsed == 777);
+  }
 }
 
 int main()

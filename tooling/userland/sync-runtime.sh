@@ -62,23 +62,56 @@ install_file() {
   if [[ $ROOT == / ]]; then chown "root:$OWNER_GROUP" "$dst"; fi
   printf '%s\t%s\t%s\n' "$STAMP" "$label" "$("${HASH_CMD[@]}" "$dst" | awk '{print $1}')" >> "$RECEIPT"
 }
+has_restricted_flag() {
+  local flags
+  flags=$(stat -f '%Sf' "$1" 2>/dev/null || true)
+  case ",$flags," in *,restricted,*) return 0 ;; *) return 1 ;; esac
+}
+apply_darwin_tree_metadata() {
+  local dst=$1
+  chown -R "root:$OWNER_GROUP" "$dst"
+  chflags -R restricted "$dst" 2>/dev/null || true
+  # XNU 0078 (native_macos_gpu_bundle_vnode_allowed) requires /Library/GPUBundles itself to carry root:wheel + SF_RESTRICTED.
+  if [[ $dst == /Library/GPUBundles/* ]]; then
+    chown "root:$OWNER_GROUP" /Library/GPUBundles && chmod 755 /Library/GPUBundles
+    chflags restricted /Library/GPUBundles 2>/dev/null || true
+  fi
+}
+tree_needs_darwin_repair() {
+  local dst=$1 entry
+  [[ $ROOT == / && "$(uname)" == Darwin ]] || return 1
+  if [[ $dst == /Library/GPUBundles/* ]]; then
+    [[ -d /Library/GPUBundles ]] || return 0
+    [[ $(stat_owner /Library/GPUBundles 2>/dev/null || true) == "root:$OWNER_GROUP" ]] || return 0
+    [[ $(stat_mode /Library/GPUBundles 2>/dev/null || true) == 755 ]] || return 0
+    has_restricted_flag /Library/GPUBundles || return 0
+  fi
+  while IFS= read -r -d '' entry; do
+    [[ $(stat_owner "$entry" 2>/dev/null || true) == "root:$OWNER_GROUP" ]] || return 0
+    has_restricted_flag "$entry" || return 0
+  done < <(find "$dst" -print0 2>/dev/null)
+  return 1
+}
 install_tree() {
   local src=$1 dst=$2 label=$3
   [[ -d $src ]] || { echo "missing directory: $src" >&2; return 1; }
-  if [[ -d $dst ]] && diff -qr "$src" "$dst" >/dev/null 2>&1; then echo "unchanged $label"; return 0; fi
+  if [[ -d $dst ]] && diff -qr "$src" "$dst" >/dev/null 2>&1; then
+    if tree_needs_darwin_repair "$dst"; then
+      echo "would repair metadata $label"; CHANGES=$((CHANGES + 1)); ((APPLY)) || return 0
+      chmod -R go-w "$dst"
+      apply_darwin_tree_metadata "$dst"
+      printf '%s\t%s\t%s\n' "$STAMP" "$label" "$(find "$dst" -type f -exec "${HASH_CMD[@]}" {} \; | "${HASH_CMD[@]}" | awk '{print $1}')" >> "$RECEIPT"
+      return 0
+    fi
+    echo "unchanged $label"; return 0
+  fi
   echo "would install $label"; CHANGES=$((CHANGES + 1)); ((APPLY)) || return 0
   backup_file "$dst"; mkdir -p "$(dirname "$dst")"
   # An already-restricted bundle on the live root cannot be rm -rf'd: clear SF_RESTRICTED first (Darwin only).
   if [[ $ROOT == / && "$(uname)" == Darwin && -e $dst ]]; then chflags -R norestricted "$dst" 2>/dev/null || true; fi
   rm -rf "$dst"; cp -R "$src" "$dst"; chmod -R go-w "$dst"
   if [[ $ROOT == / && "$(uname)" == Darwin ]]; then
-    chown -R "root:$OWNER_GROUP" "$dst"
-    chflags -R restricted "$dst" 2>/dev/null || true
-    # XNU 0078 (native_macos_gpu_bundle_vnode_allowed) requires /Library/GPUBundles itself to carry root:wheel + SF_RESTRICTED.
-    if [[ $dst == /Library/GPUBundles/* ]]; then
-      chown "root:$OWNER_GROUP" /Library/GPUBundles && chmod 755 /Library/GPUBundles
-      chflags restricted /Library/GPUBundles 2>/dev/null || true
-    fi
+    apply_darwin_tree_metadata "$dst"
   fi
   printf '%s\t%s\t%s\n' "$STAMP" "$label" "$(find "$dst" -type f -exec "${HASH_CMD[@]}" {} \; | "${HASH_CMD[@]}" | awk '{print $1}')" >> "$RECEIPT"
 }

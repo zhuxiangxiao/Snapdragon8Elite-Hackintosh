@@ -194,3 +194,66 @@ piano_find_macos_sdk() {
   fi
   return 1
 }
+
+# Build a Darwin/Mach-O static archive (.a) portably across macOS (xcrun libtool)
+# and Linux ($UNIXNU_TOOLCHAIN cctools libtool, llvm-libtool-darwin, or llvm-ar --format=darwin).
+# Never invokes GNU autotools libtool or ELF binutils ar.
+piano_archive_macho_static() {
+  local out_archive=$1
+  shift
+  local cand=""
+  if [ "$(uname -s)" = Darwin ] && command -v xcrun >/dev/null 2>&1; then
+    cand=$(xcrun -f libtool 2>/dev/null || true)
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      "$cand" -static -o "$out_archive" "$@"
+      return $?
+    fi
+  fi
+  for cand in \
+    "${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}/CommandLineTools/usr/bin/libtool" \
+    "${LLVM_BIN:-}/llvm-libtool-darwin" \
+    "${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}/llvm/bin/llvm-libtool-darwin" \
+    /usr/lib/llvm-24/bin/llvm-libtool-darwin /usr/lib/llvm-23/bin/llvm-libtool-darwin \
+    /usr/lib/llvm-22/bin/llvm-libtool-darwin /usr/lib/llvm-21/bin/llvm-libtool-darwin \
+    /usr/lib/llvm-20/bin/llvm-libtool-darwin /usr/lib/llvm-19/bin/llvm-libtool-darwin \
+    /usr/lib/llvm-18/bin/llvm-libtool-darwin; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      "$cand" -static -o "$out_archive" "$@"
+      return $?
+    fi
+  done
+  for cand in llvm-libtool-darwin llvm-libtool-darwin-24 llvm-libtool-darwin-23 \
+              llvm-libtool-darwin-22 llvm-libtool-darwin-21 llvm-libtool-darwin-20 \
+              llvm-libtool-darwin-19 llvm-libtool-darwin-18; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      "$cand" -static -o "$out_archive" "$@"
+      return $?
+    fi
+  done
+  for cand in \
+    "${LLVM_BIN:-}/llvm-ar" \
+    "${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}/llvm/bin/llvm-ar" \
+    /usr/lib/llvm-24/bin/llvm-ar /usr/lib/llvm-23/bin/llvm-ar \
+    /usr/lib/llvm-22/bin/llvm-ar /usr/lib/llvm-21/bin/llvm-ar \
+    /usr/lib/llvm-20/bin/llvm-ar /usr/lib/llvm-19/bin/llvm-ar \
+    /usr/lib/llvm-18/bin/llvm-ar; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      rm -f "$out_archive"
+      "$cand" --format=darwin rcs "$out_archive" "$@"
+      return $?
+    fi
+  done
+  for cand in llvm-ar llvm-ar-24 llvm-ar-23 llvm-ar-22 llvm-ar-21 llvm-ar-20 llvm-ar-19 llvm-ar-18; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      rm -f "$out_archive"
+      "$cand" --format=darwin rcs "$out_archive" "$@"
+      return $?
+    fi
+  done
+  if command -v libtool >/dev/null 2>&1 && libtool -V 2>&1 | grep -qiE 'cctools|apple'; then
+    libtool -static -o "$out_archive" "$@"
+    return $?
+  fi
+  echo "Error: no Mach-O static archiver found (install llvm for llvm-libtool-darwin/llvm-ar, or cctools libtool in UNIXNU_TOOLCHAIN)" >&2
+  return 1
+}

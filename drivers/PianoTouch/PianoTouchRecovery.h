@@ -58,6 +58,10 @@ inline bool stepPalmLockout(bool reporting, bool nativeBlocked,
                             PalmLockoutState &state, uint64_t passMs,
                             uint64_t *elapsedOut = nullptr)
 {
+  if (!contacts && count > 0) {
+    state = PalmLockoutState{};
+    return false;
+  }
   bool hasPalm = false, hasActiveFinger = false;
   uint64_t sigXor = 0, sigSum = 0;
   int64_t sumX = 0, sumY = 0;

@@ -123,7 +123,7 @@
       "category": "kernel",
       "path": "out/native-kexts/PianoA830/NativeAdrenoSubmit.o (fix14 build, 2026-12-18)",
       "sha256": "b5448d34e35b31cc0a30345d1f1d1b154ee9a0f95de",
-      "origin": "compiled from 02f05be9… cpp on Debian; .o overwritten by Round-2 rebuild (2026-12-20)",
+      "origin": "compiled from 02f05be9\u2026 cpp on Debian; .o overwritten by Round-2 rebuild (2026-12-20)",
       "class": "A",
       "status": "backup-only",
       "note": "fix14 .o not retained separately; today's rebuild has different hashes (see today.NativeAdrenoSubmit.o)",
@@ -461,7 +461,7 @@
       "category": "bundle.F1",
       "path": "native-metal-v2/f1-stage-c-work/.fix14-artifacts-keep/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2",
       "sha256": "b580e735ecee488ded2de383b3da1c3aa3510f2eafe9aa9be6f49fd3f488147e",
-      "origin": "fix14 bundle; CDHash ae520765…",
+      "origin": "fix14 bundle; CDHash ae520765\u2026",
       "class": "A",
       "status": "generated",
       "check": "manual"
@@ -526,7 +526,7 @@
       "category": "today",
       "path": "bo-lifetime-validation/candidate-r2/kernel.macho.trustcache (Debian)",
       "sha256": "f42a11ee4533cedc233cb0b99df3f6289e50f1b577bdeb45d47d2b23b8693fd3",
-      "origin": "base c5b6ebad… + new bundle CDHash f92c9d32… (18,895 total)",
+      "origin": "base c5b6ebad\u2026 + new bundle CDHash f92c9d32\u2026 (18,895 total)",
       "class": "A",
       "status": "generated",
       "check": "debian",
@@ -568,7 +568,7 @@
       "category": "firmware",
       "path": "unit-fw/qcom/gen80000_sqe.fw",
       "sha256": "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5",
-      "origin": "Qualcomm GPU firmware (device/OTA-extracted); pin in piano-gpu-firmware.json is stale (30ee3301…, 111,476 B vs actual 111,892 B)",
+      "origin": "Qualcomm GPU firmware (device/OTA-extracted); pin in piano-gpu-firmware.json is stale (30ee3301\u2026, 111,476 B vs actual 111,892 B)",
       "class": "B",
       "status": "untracked",
       "check": "debian",
@@ -590,7 +590,7 @@
       "category": "firmware",
       "path": "unit-fw/qcom/gen80000_aqe.fw",
       "sha256": "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20",
-      "origin": "Qualcomm firmware; pin 67562ad5… in piano-gpu-firmware.json (re-verify in phase 1)",
+      "origin": "Qualcomm firmware; pin 67562ad5\u2026 in piano-gpu-firmware.json (re-verify in phase 1)",
       "class": "B",
       "status": "untracked",
       "check": "debian",
@@ -1009,18 +1009,18 @@
     {
       "id": "switch.layout.initial-2026-11-11",
       "category": "switch.layout",
-      "path": "docs/persistent-boot.md §1 (LUN 0, 4096-byte LBAs, 124552192 blocks)",
+      "path": "docs/persistent-boot.md \u00a71 (LUN 0, 4096-byte LBAs, 124552192 blocks)",
       "sha256": null,
-      "origin": "UPSTREAM lenzhang 512 GB reference unit only (docs/persistent-boot.md §1) — NOT the user device",
+      "origin": "UPSTREAM lenzhang 512 GB reference unit only (docs/persistent-boot.md \u00a71) \u2014 NOT the user device",
       "class": "A",
       "status": "untracked"
     },
     {
       "id": "switch.layout.current-13.8",
       "category": "switch.layout",
-      "path": "docs/persistent-boot.md §13.8 / docs/data-store.md §1",
+      "path": "docs/persistent-boot.md \u00a713.8 / docs/data-store.md \u00a71",
       "sha256": null,
-      "origin": "UPSTREAM lenzhang reference unit only (docs/persistent-boot.md §13.8) — NOT the user device",
+      "origin": "UPSTREAM lenzhang reference unit only (docs/persistent-boot.md \u00a713.8) \u2014 NOT the user device",
       "class": "A",
       "status": "untracked"
     },
@@ -1056,7 +1056,7 @@
       "category": "switch.debian",
       "path": "out/inputs/piano-boot.dtb",
       "sha256": null,
-      "origin": "Ubuntu vendor_boot_a DTB, used by ABL pairing (hash in persistent-boot.md: 50f70e36… vendor_boot_a)",
+      "origin": "Ubuntu vendor_boot_a DTB, used by ABL pairing (hash in persistent-boot.md: 50f70e36\u2026 vendor_boot_a)",
       "class": "B",
       "status": "untracked"
     },
@@ -1065,7 +1065,7 @@
       "category": "switch.bootflag",
       "path": "firmware/selector/bootflag.h + selector.c (tooling/firmware/selector/)",
       "sha256": null,
-      "origin": "SDAM 0x71:0x49 boot flag (ONCE_ANDROID/ONCE_MACOS/DEFAULT_ANDROID; ONCE_LINUX/ONCE_FASTBOOT missing in frozen 5ba8df86 — see PIANO-8PRO-BOOT-IMAGE-BUILD-DIFF.md)",
+      "origin": "SDAM 0x71:0x49 boot flag (ONCE_ANDROID/ONCE_MACOS/DEFAULT_ANDROID; ONCE_LINUX/ONCE_FASTBOOT missing in frozen 5ba8df86 \u2014 see PIANO-8PRO-BOOT-IMAGE-BUILD-DIFF.md)",
       "class": "A",
       "status": "committed"
     },
@@ -1391,13 +1391,13 @@
     "PIANO_DATA_PERSIST": "2",
     "PIANO_INSTALLED_SEED": "8ce07faaa6b6f7c5345dbca91708f6748a06d1fad0f068b6080dd36945c8f967",
     "PIANO_SEED": "out/base/8ce07faaa6b6f7c5/scratch-data.img (pinned base)",
-    "PIANO_TRUST": "fix14: base + bundle CDHash module (0c8fc418…); candidate-r2: f42a11ee…",
+    "PIANO_TRUST": "fix14: base + bundle CDHash module (0c8fc418\u2026); candidate-r2: f42a11ee\u2026",
     "PIANO_DATA_STORE_RELAYOUT": "not used by fix14-21g; candidate-r2 set it but macos branch ignores it",
     "PIANO_FW_ADDON": "1",
-    "PIANO_SENSOR_PACK": "out/sensors/piano-sensors.pack (6c441219…)",
+    "PIANO_SENSOR_PACK": "out/sensors/piano-sensors.pack (6c441219\u2026)",
     "PIANO_K27_TREE": "out/k273/k27-tree (Debian)",
     "UNIXNU_RESEARCH": "unixnu-research",
-    "PIANO_MKBOOTIMG": "tools/mkbootimg.py (37d84b3d…)"
+    "PIANO_MKBOOTIMG": "tools/mkbootimg.py (37d84b3d\u2026)"
   },
   "check_roots": {
     "local_default": ".",
@@ -1635,7 +1635,7 @@
     {
       "path": "drivers/PianoTouch/tests/touch_native_host.cpp",
       "old_sha256": "51ee8165cb596a96250da71f078b03a9bc35d98b2857ca50668c89820f82724b",
-      "new_sha256": "e000cd0f2885ee7975a254575fb13fb132afd6f8f86b3f5e2b327879d8a9f4ba",
+      "new_sha256": "29a744e13f38eeb10ae7206458bb00ddc2f2ccb4ffa26e58f23aa1d57d5c816a",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1675,7 +1675,7 @@
     {
       "path": "metal-v2/bin/darwin-a830-ld",
       "old_sha256": "39dfe5f06d56894a69aff09d50f21751ad0b73e8335b466e3c15986a89796196",
-      "new_sha256": "890229efb185fa82cebcbd8fb59c5d3a2f848a1e1d025ac9dc91c9ebc17f112f",
+      "new_sha256": "c9d51c30a89782d3404940a8bce343eefc82d4bf07e678a42ece17fc576ce8b5",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -1915,7 +1915,7 @@
     {
       "path": "tooling/k27/build-native-piano-touch.sh",
       "old_sha256": "b48b482c8634443f61a89b1a063a7ce5965c594dd269d590f93ebdd1d3c3900c",
-      "new_sha256": "388e2c85ade04855ded883e7b26239a1f5a0b69eb54cee2eb97bf58b7182ea8f",
+      "new_sha256": "f2a0b9f20b82b2210e25595d5679665eb89412d4ef21409b188334a4f99fabdf",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -2075,7 +2075,7 @@
     {
       "path": "tooling/k273/prepare-k27-tree.sh",
       "old_sha256": "be2dfb45b902cb509bb5b381d031945b02a2982234755b055eaf89eb03058968",
-      "new_sha256": "e4bc50cbb53794eefc76a4f386c84a454dea367fbe212dea503811d9c2b92d84",
+      "new_sha256": "212a5f474a9a9296e16a23a7f2983448dcbaa6d86a956f52e1c5ff7251a6e1e7",
       "source": "fix/oss-linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -2363,7 +2363,7 @@
     {
       "path": "tooling/userland/sync-runtime.sh",
       "old_sha256": "41634a8a0d4058db9159222157faf83cc0c579c183bdbc76d03a3e3f6c361359",
-      "new_sha256": "268cb82e43117b573ce5cdd127fb714fbf245b1a49fc3f0432150a8366df16a6",
+      "new_sha256": "3957de78984f6c7f684818a6a92623f281fa8a2e63c3028d45c080bc3aa18de9",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -2579,7 +2579,7 @@
     {
       "path": "tools/tests/test_linux_clean_clone_build.py",
       "old_sha256": "752e2fe9c5a1d9a69b5ee39ba36ebe07971600ce9ebff6585c5f52911666f2d8",
-      "new_sha256": "20dffe06cec4ff02331616ca5608977eab6a1e745ae97b1f65277c49bb83e483",
+      "new_sha256": "0691a0c83faa46475beacf224d3a917d7e20c50a8865e0449e27ab58a0e73388",
       "source": "fix/oss-linux-build-and-ci",
       "class": "A",
       "status": "committed"
@@ -2622,7 +2622,7 @@
       "status": "committed",
       "source": "first-party Linux bootstrap & CI artifact pipeline",
       "old_sha256": null,
-      "new_sha256": "0c927f14e52c545608b241a9d95e66b7e38b990d20a2c38bdc43575f1f44f1d8"
+      "new_sha256": "214b9fd9032cd8d55fcdd03388a4833aa11a2ae6f3a4716798ff55fa5c870571"
     },
     {
       "path": "tooling/linux/bootstrap-k27-linux.sh",
@@ -2947,7 +2947,7 @@
     {
       "path": "tooling/k27/trust_helpers.py",
       "old_sha256": null,
-      "new_sha256": "bd618c12a98e5d0229023f2e20ae68173db6c96dcbac7ab7d5d032f18dd78a98",
+      "new_sha256": "57936610457d29d2d228437f9eaf7f2c87560f148547328b53128c8390200687",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3107,7 +3107,7 @@
     {
       "path": "tooling/userland/stage.py",
       "old_sha256": "02630d8e9cf29feb98ca7dddaa930cb34e70f40400c1180cab47cf5250ffe3ac",
-      "new_sha256": "1f429952436de0779d30c48c4d5297be9a2447c9dc87e8d36a6f932cc15378f1",
+      "new_sha256": "b303aa8072ac8aa263f803e7de7aff8ecee737f026c8ae742b533d0267be0c13",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3731,7 +3731,7 @@
     {
       "path": "drivers/PianoTouch/PianoTouchRecovery.h",
       "old_sha256": null,
-      "new_sha256": "6b109cf1cd22a58243d7d2e5e1daadbab736d9f08a81a560b0a07a41cbab2dd1",
+      "new_sha256": "49b8acf7d806e52e4769b82b0ed62110302dd42a7bf55177a91e699c55857dee",
       "source": "public-main",
       "class": "A",
       "status": "committed"

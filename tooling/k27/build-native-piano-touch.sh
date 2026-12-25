@@ -89,7 +89,7 @@ SKIP_CAL_GEN=0
 if [ "${PIANO_TOUCH_CALIBRATION+set}" = set ]; then
   [ -n "$PIANO_TOUCH_CALIBRATION" ] && CAL_ARGS=("$PIANO_TOUCH_CALIBRATION") || CAL_ARGS=(--none)
 elif [ -f "$O/gen/PianoTouchCalibration.h" ] && grep -q 'kUnitCalibrationPresent = true;' "$O/gen/PianoTouchCalibration.h"; then
-  if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?PIANO_TOUCH_CALIBRATION=.+' "$HOME/.config/piano/env" 2>/dev/null; then
+  if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?PIANO_TOUCH_CALIBRATION=.*' "$HOME/.config/piano/env" 2>/dev/null; then
     SKIP_CAL_GEN=1
     echo "calibration: preserving existing unit calibration header at $O/gen/PianoTouchCalibration.h" >&2
   fi

@@ -40,22 +40,20 @@ REDUCE_TRANSPARENCY = (
     'defaults write com.apple.universalaccess reduceTransparency -bool true'
 )
 
-_PACKED_RAMDISK = None
+_PACKED_RAMDISK: dict[tuple[str, str], object] = {}
 
 
 def load_packed_ramdisk():
-    """Load DarwinBoot's packed_ramdisk.py from the configured k27 tree or unixnu-research."""
-    global _PACKED_RAMDISK
-    if _PACKED_RAMDISK is not None:
-        return _PACKED_RAMDISK
+    """Load DarwinBoot's packed_ramdisk.py from explicit UNIXNU_RESEARCH, configured k27 tree, or local unixnu-research."""
+    cache_key = (
+        os.environ.get('PIANO_K27_TREE', '').strip(),
+        os.environ.get('UNIXNU_RESEARCH', '').strip(),
+    )
+    cached = _PACKED_RAMDISK.get(cache_key)
+    if cached is not None:
+        return cached
     candidates: list[Path] = []
-    try:
-        sys.path.insert(0, str(D / 'tooling/k27'))
-        from k27_tree import k27_tree
-        candidates.append(k27_tree() / 'sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py')
-    except SystemExit:
-        pass
-    env_ur = os.environ.get('UNIXNU_RESEARCH')
+    env_ur = cache_key[1]
     if env_ur:
         ur = Path(env_ur).expanduser()
         candidates.extend([
@@ -63,6 +61,12 @@ def load_packed_ramdisk():
             ur / 'k27-tree/sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py',
             ur / 'UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py',
         ])
+    try:
+        sys.path.insert(0, str(D / 'tooling/k27'))
+        from k27_tree import k27_tree
+        candidates.append(k27_tree() / 'sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py')
+    except SystemExit:
+        pass
     candidates.extend([
         D / 'unixnu-research/DarwinBoot/Test/packed_ramdisk.py',
         D / 'unixnu-research/k27-tree/sources/UniXNU/drivers/DarwinBoot/Test/packed_ramdisk.py',
@@ -73,7 +77,7 @@ def load_packed_ramdisk():
             spec = importlib.util.spec_from_file_location('packed_ramdisk', cand)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            _PACKED_RAMDISK = mod
+            _PACKED_RAMDISK[cache_key] = mod
             return mod
     tried = ', '.join(str(c) for c in candidates)
     raise SystemExit(

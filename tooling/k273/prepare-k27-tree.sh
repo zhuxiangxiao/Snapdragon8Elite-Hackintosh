@@ -18,6 +18,7 @@ set -euo pipefail
 # Deterministic commit identity for the clone's patch commits (a fresh clone may have no git config).
 GIT_COMMIT_ID=(-c user.name="piano-build" -c user.email="build@localhost")
 D=$(cd "$(dirname "$0")/../.." && pwd); cd "$D"
+. "$D/tooling/lib/portable.sh"
 . "$D/tooling/k27/k27-tree.sh"
 SRC=$PIANO_K27_TREE
 WC=${PIANO_K27_GPU_TIER_WC:-1}
@@ -126,7 +127,7 @@ cd "$T"
 # Ensure libArmDTPlatform.a linked into the 27.3 kernel carries k27/patches/platform/*.patch
 # (ArmDTPlatform::excludeList() returning "('options')", required by k273/0030 & check-kc-gates Gate 4).
 DT_LIB="$T/out/x12377/un/build/platform-12377-arm64e/ArmDTPlatform/libArmDTPlatform.a"
-if [ ! -f "$DT_LIB" ] || ! python3 -c 'import pathlib,sys; sys.exit(0 if b"(\x27options\x27)" in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "$DT_LIB" 2>/dev/null; then
+if [ ! -f "$DT_LIB" ] || ! python3 -c 'import pathlib,sys; sys.exit(0 if b"(\x27options\x27)\x00" in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "$DT_LIB" 2>/dev/null; then
   DT_SRC=""
   for cand_root in "${UNIXNU_RESEARCH:-}" "$D/unixnu-research" "$D/out/ci/src" "$T/sources" "$SRC/sources"; do
     [ -n "$cand_root" ] && [ -d "$cand_root/ArmDTPlatform" ] || continue
@@ -168,13 +169,9 @@ PYEOF
   PIANO_K27_TREE="$RECIPE_TREE" python3 "$D/tooling/k27/build-native-kext.py" ArmDTPlatform "$DT_TMP/src/ArmDTPlatform.cpp" \
     --out "$DT_TMP/out" -I "$DT_TMP/src"
   mkdir -p "$(dirname "$DT_LIB")"
-  if command -v xcrun >/dev/null 2>&1; then
-    xcrun libtool -static -o "$DT_LIB" "$DT_TMP/out"/*.o
-  else
-    libtool -static -o "$DT_LIB" "$DT_TMP/out"/*.o
-  fi
+  piano_archive_macho_static "$DT_LIB" "$DT_TMP/out"/*.o || { rm -rf "$DT_TMP"; exit 1; }
   rm -rf "$DT_TMP"
-  python3 -c 'import pathlib,sys; sys.exit(0 if b"(\x27options\x27)" in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "$DT_LIB" || {
+  python3 -c 'import pathlib,sys; sys.exit(0 if b"(\x27options\x27)\x00" in pathlib.Path(sys.argv[1]).read_bytes() else 1)' "$DT_LIB" || {
     echo "Error: rebuilt $DT_LIB still missing ('options')" >&2
     exit 1
   }

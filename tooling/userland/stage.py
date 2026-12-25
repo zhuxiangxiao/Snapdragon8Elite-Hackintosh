@@ -774,13 +774,20 @@ def _resolve_macos_sdk() -> str:
 
 
 def toolchain():
-    """What a build depends on beyond its sources: cross-compiler, SDK path, and signer."""
+    """What a build depends on beyond its sources: cross-compiler, SDK path/version, and signer."""
     global _TOOLCHAIN
     if _TOOLCHAIN is None:
         cc = _resolve_cc_wrapper()
         sdk = _resolve_macos_sdk()
         r = sh([*cc, '--version'], timeout=60, capture_output=True, text=True)
         parts = [(r.stdout + r.stderr).strip(), f'MACOS_SDK={sdk}']
+        if not sdk and sys.platform == 'darwin' and shutil.which('xcrun'):
+            sdk_p = sh(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], timeout=30, capture_output=True, text=True)
+            sdk_b = sh(['xcrun', '--sdk', 'macosx', '--show-sdk-build-version'], timeout=30, capture_output=True, text=True)
+            parts.append(f'DARWIN_SDK={sdk_p.stdout.strip()}:{sdk_b.stdout.strip()}')
+        signer = D / 'tooling/k27/sign_macho_4k.py'
+        if signer.is_file():
+            parts.append(f'SIGNER_SHA256={sha(signer.read_bytes())}')
         _TOOLCHAIN = '\n'.join(parts)
     return _TOOLCHAIN
 

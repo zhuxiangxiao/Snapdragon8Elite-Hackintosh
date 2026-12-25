@@ -15,6 +15,7 @@ if [ -z "${DARWIN_LLD:-}" ] && [ "$(uname -s)" = Darwin ] && command -v xcrun >/
     for a in "$@"; do
       case "$a" in
         --icf=none) args+=(-no_deduplicate) ;;
+        --icf=*|--color-diagnostics|--color-diagnostics=*|--no-color-diagnostics|--no-rosegment|--threads=*|--thinlto-jobs=*|--deduplicate-strings|--no-deduplicate-strings|--lto-O*|--start-group|--end-group) ;;
         *) args+=("$a") ;;
       esac
     done

@@ -615,5 +615,66 @@ class TestStepImageAutomation(unittest.TestCase):
             self.assertIn(explicit_id[:16], proc_bad.stderr)
 
 
+class TestCrossPlatformArchiverAndLinker(unittest.TestCase):
+    """Portability guards for piano_archive_macho_static, prepare-k27-tree.sh NUL check,
+    darwin-a830-ld Apple ld flag translation, and sync-runtime.sh metadata repair."""
+
+    def test_prepare_k27_tree_uses_portable_macho_archiver_and_nul_check(self):
+        text = (REPO / "tooling/k273/prepare-k27-tree.sh").read_text()
+        self.assertIn('tooling/lib/portable.sh', text)
+        self.assertIn('piano_archive_macho_static "$DT_LIB"', text)
+        self.assertNotIn("libtool -static", text)
+        self.assertGreaterEqual(text.count(r'b"(\x27options\x27)\x00"'), 2)
+
+    def test_portable_macho_archiver_rejects_gnu_libtool_and_uses_llvm_fallbacks(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            fake_bin = base / "bin"
+            fake_bin.mkdir()
+            # Fake GNU autotools libtool that fails -V and rejects -static
+            gnu_lt = fake_bin / "libtool"
+            gnu_lt.write_text("#!/bin/sh\nexit 1\n")
+            gnu_lt.chmod(0o755)
+            # Fake uname returning Linux so Darwin xcrun is skipped
+            fake_uname = fake_bin / "uname"
+            fake_uname.write_text("#!/bin/sh\necho Linux\n")
+            fake_uname.chmod(0o755)
+            # Fake llvm-ar writing --format=darwin trace
+            fake_ar = fake_bin / "llvm-ar-22"
+            fake_ar.write_text('#!/bin/sh\nprintf "%s\\n" "$*" > "$3"\n')
+            fake_ar.chmod(0o755)
+
+            out_a = base / "libTest.a"
+            obj_o = base / "test.o"
+            obj_o.write_bytes(b"OBJ")
+            env = {
+                "PATH": f"{fake_bin}:/usr/bin:/bin",
+                "UNIXNU_TOOLCHAIN": str(base / "no-tc"),
+                "LLVM_BIN": str(base / "no-llvm"),
+            }
+            cmd = (
+                f'. "{REPO / "tooling/lib/portable.sh"}"; '
+                f'piano_archive_macho_static "{out_a}" "{obj_o}"'
+            )
+            proc = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("--format=darwin rcs", out_a.read_text())
+
+    def test_darwin_a830_ld_filters_lld_only_flags_on_macos(self):
+        text = (REPO / "metal-v2/bin/darwin-a830-ld").read_text()
+        self.assertIn("--icf=none) args+=(-no_deduplicate)", text)
+        for flag in ("--icf=*", "--color-diagnostics", "--no-rosegment", "--threads=*"):
+            self.assertIn(flag, text)
+
+    def test_sync_runtime_repairs_gpu_bundle_metadata_on_unchanged_bytes(self):
+        text = (REPO / "tooling/userland/sync-runtime.sh").read_text()
+        self.assertIn("has_restricted_flag()", text)
+        self.assertIn('case ",$flags," in *,restricted,*)', text)
+        self.assertIn("tree_needs_darwin_repair()", text)
+        self.assertIn('echo "would repair metadata $label"', text)
+
+
 if __name__ == "__main__":
     unittest.main()
