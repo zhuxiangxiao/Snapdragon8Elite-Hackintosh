@@ -289,13 +289,28 @@ class TestGate4(unittest.TestCase):
         self.assertIn("need >= 74", detail)
 
     def test_allow_no_usbhost_accepts_legacy_fixture(self):
-        # --allow-no-usbhost allows legacy non-A2 fixtures (>= 29 / keeping >= 60).
+        # --allow-no-usbhost allows legacy non-A2 fixtures (>= 28 / keeping >= 60).
         bundles = sorted(gates.MANDATORY_BUNDLES_BASE) + [f"Legacy{i}" for i in range(15)]
         kc = make_kc(bundles=bundles)
         self.assertFalse(gates.gate4_kext_integrity(kc)[0])
         log = "vtable check A vs B: 0 problem slots\nkeeping 60 kexts\n"
         ok, detail = gates.gate4_kext_integrity(kc, log, allow_no_usbhost=True)
         self.assertTrue(ok, detail)
+
+    def test_m1_bundle_count_29_without_nativeramblock(self):
+        self.assertEqual(gates.MIN_BUNDLES_DEFAULT, 29)
+        self.assertEqual(gates.MIN_BUNDLES_LEGACY, 28)
+        self.assertNotIn("NativeRamBlock", gates.MANDATORY_BUNDLES_BASE)
+        self.assertNotIn("NativeRamBlock", gates.MANDATORY_BUNDLES)
+        bundles_29 = sorted(gates.MANDATORY_BUNDLES) + [f"Extra{i}" for i in range(14)]
+        self.assertEqual(len(bundles_29), 29)
+        log = "vtable check A vs B: 0 problem slots\nkeeping 74 kexts\n"
+        ok, detail = gates.gate4_kext_integrity(make_kc(bundles=bundles_29), log)
+        self.assertTrue(ok, detail)
+        bundles_28 = bundles_29[:-1]
+        self.assertEqual(len(bundles_28), 28)
+        ok_low, _ = gates.gate4_kext_integrity(make_kc(bundles=bundles_28), log)
+        self.assertFalse(ok_low)
 
 
     def test_no_vtable_evidence_and_nonzero_ending_in_zero_fail(self):
@@ -316,6 +331,13 @@ class TestGate5(unittest.TestCase):
     def test_fail_too_few_entries(self):
         ok, _ = gates.gate5_trustcache(make_trustcache(num_entries=100), CDHASH)
         self.assertFalse(ok)
+
+    def test_fail_short_or_non_40_hex_cdhash(self):
+        tc = make_trustcache()
+        for bad in ("00", CDHASH[:38], CDHASH + "00", "zz" * 20, ""):
+            ok, detail = gates.gate5_trustcache(tc, bad)
+            self.assertFalse(ok, f"expected Gate 5 rejection for cdhash={bad!r}")
+            self.assertIn("40 hex", detail)
 
 
 class TestGitClean(unittest.TestCase):
@@ -576,6 +598,457 @@ class TestAlignKcCpusubtype(unittest.TestCase):
         kc[i:i + 16] = b"com.apple.other\x00"
         path = self._write(bytes(kc))
         self.assertEqual(self.align.main(path), 2)
+
+
+# --------------------------------------------------------------------------
+# M0 Gate 3 OSS Mode, Standalone --esp-dir, and M1 Gate 6A unixnu.toml tests
+# --------------------------------------------------------------------------
+
+nvv3 = load_module("nvv3_kc_gates_test", REPO / "tooling" / "adt" / "nvv3.py")
+
+
+def make_fw_pin(rel_path, size, digest_bytes, flags=0):
+    return struct.pack("<8s88sII32s", b"PianoFw1", rel_path.encode("ascii"), size, flags, digest_bytes)
+
+
+def make_oss_fw_fixtures():
+    sqe = b"\x51" * 4096
+    boe = b"\x42" * 4096
+    kbd = b"\x4b" * 4096
+    return {
+        "PianoA830/gen80000_sqe.fw": sqe,
+        "PianoTouch/novatek_nt36532_piano_fw_boe.bin": boe,
+        "PianoKeyboard/MCU_Upgrade.bin": kbd,
+    }
+
+
+def make_oss_kc(fw_files=None, extra_pins=b""):
+    if fw_files is None:
+        fw_files = make_oss_fw_fixtures()
+    pins = b"".join(
+        make_fw_pin(rel, len(data), hashlib.sha256(data).digest())
+        for rel, data in fw_files.items()
+    )
+    return make_kc(include_sqe=False) + b"\x00" + pins + extra_pins
+
+
+def _pack_adt_node(node):
+    props, children = node
+    out = struct.pack("<II", len(props), len(children))
+    for name, value in props:
+        out += name.encode().ljust(32, b"\0")
+        out += struct.pack("<I", len(value))
+        out += value + bytes((-len(value)) & 3)
+    for child in children:
+        out += _pack_adt_node(child)
+    return out
+
+
+def make_synth_273_adt(serial=b"DVMPIANO001".ljust(32, b"\x00"),
+                       boot_args=b"piano-dpu-modes=120"):
+    bank = nvv3.build(mlb="0123456789ABCDEFG", rom=bytes.fromhex("02abcdef0102"))
+    chosen_props = [
+        ("name", b"chosen\0"),
+        ("text-fixups", b"Storage,1,2,3\x00PlistFile,4,5,6\x00"),
+        ("root-matching", b"<dict><key>IOProviderClass</key><string>IOMedia</string></dict>"),
+        ("piano-boot-args-ram", boot_args),
+        ("unique-device-id", bytes.fromhex("0123456789abcdef0123456789abcdef")),
+        ("nvram-bank-size", struct.pack("<I", len(bank))),
+        ("nvram-proxy-data", bank),
+        ("nvram-raw", struct.pack("<I", 0)),
+    ]
+    defaults_props = [
+        ("name", b"defaults\0"),
+        ("no-effaceable-storage", struct.pack("<I", 1)),
+    ]
+    product_props = [
+        ("name", b"product\0"),
+        ("product-soc-name", b"Snapdragon 8 Elite\0"),
+    ]
+    root_props = [
+        ("model", b"Mac17,11\0"),
+        ("serial-number", serial),
+    ]
+    return _pack_adt_node((root_props, [(chosen_props, []), (defaults_props, []), (product_props, [])]))
+
+
+def make_synth_ram_img(adt_bytes, unixnu_toml_bytes=None):
+    """Build a minimal synthetic Android v2 boot image with a FAT32 ramdisk."""
+    bps, spc = 512, 1
+    cluster = bps * spc
+    reserved, nfats, fat_size = 1, 1, 2
+    fat_offset = reserved * bps
+    data_offset = (reserved + nfats * fat_size) * bps
+    # Clusters: 2=root, 3=EFI, 4=UniXNU, 5=Payloads, 6..=adt, then unixnu.toml if present
+    adt_clusters = max(1, (len(adt_bytes) + cluster - 1) // cluster)
+    toml_clusters = max(1, (len(unixnu_toml_bytes) + cluster - 1) // cluster) if unixnu_toml_bytes is not None else 0
+    total_clusters = 4 + adt_clusters + toml_clusters  # clusters 2 .. 2+total_clusters-1
+    ramdisk = bytearray(data_offset + total_clusters * cluster)
+    struct.pack_into("<H", ramdisk, 11, bps)
+    ramdisk[13] = spc
+    struct.pack_into("<H", ramdisk, 14, reserved)
+    ramdisk[16] = nfats
+    struct.pack_into("<I", ramdisk, 36, fat_size)
+    struct.pack_into("<I", ramdisk, 44, 2)
+    ramdisk[54:62] = b"FAT32   "
+
+    def fat_set(c, val):
+        struct.pack_into("<I", ramdisk, fat_offset + c * 4, val)
+
+    fat_set(0, 0x0FFFFFF8)
+    fat_set(1, 0x0FFFFFFF)
+    for c in (2, 3, 4, 5):
+        fat_set(c, 0x0FFFFFFF)
+
+    def put_chain(start_c, data):
+        n = max(1, (len(data) + cluster - 1) // cluster)
+        for i in range(n):
+            c = start_c + i
+            fat_set(c, c + 1 if i + 1 < n else 0x0FFFFFFF)
+            off = data_offset + (c - 2) * cluster
+            chunk = data[i * cluster:(i + 1) * cluster]
+            ramdisk[off:off + len(chunk)] = chunk
+
+    def sfn(name8, ext3, attr, first, size):
+        e = bytearray(32)
+        e[0:8] = name8.encode().ljust(8)[:8]
+        e[8:11] = ext3.encode().ljust(3)[:3]
+        e[11] = attr
+        struct.pack_into("<H", e, 20, (first >> 16) & 0xFFFF)
+        struct.pack_into("<H", e, 26, first & 0xFFFF)
+        struct.pack_into("<I", e, 28, size)
+        return bytes(e)
+
+    def lfn(long_name):
+        # Split into 13-char UTF-16LE chunks emitted in reverse order
+        chunks = [long_name[i:i + 13] for i in range(0, len(long_name), 13)]
+        out = b""
+        for idx in range(len(chunks), 0, -1):
+            seq = idx | (0x40 if idx == len(chunks) else 0)
+            part = chunks[idx - 1]
+            # Pad with NUL then 0xFFFF per FAT LFN spec
+            u16 = (part.encode("utf-16-le") + b"\x00\x00").ljust(26, b"\xff")[:26]
+            e = bytearray(32)
+            e[0] = seq
+            e[11] = 0x0F
+            e[1:11] = u16[:10]
+            e[14:26] = u16[10:22]
+            e[28:32] = u16[22:26]
+            out += bytes(e)
+        return out
+
+    def put_dir(c, raw):
+        off = data_offset + (c - 2) * cluster
+        ramdisk[off:off + len(raw)] = raw
+
+    put_dir(2, sfn("EFI", "", 0x10, 3, 0) + b"\x00" * 32)
+    unixnu_entries = sfn("PAYLOADS", "", 0x10, 5, 0)
+    adt_start = 6
+    put_chain(adt_start, adt_bytes)
+    put_dir(5, lfn("kernel.macho.adt") + sfn("KERNEL~1", "ADT", 0x01, adt_start, len(adt_bytes)) + b"\x00" * 32)
+    if unixnu_toml_bytes is not None:
+        toml_start = adt_start + adt_clusters
+        put_chain(toml_start, unixnu_toml_bytes)
+        unixnu_entries += lfn("unixnu.toml") + sfn("UNIXNU~1", "TOM", 0x01, toml_start, len(unixnu_toml_bytes))
+    put_dir(4, unixnu_entries + b"\x00" * 32)
+    put_dir(3, sfn("UNIXNU", "", 0x10, 4, 0) + b"\x00" * 32)
+
+    page_size = 4096
+    kernel = b"\x00" * 16
+    hdr = bytearray(page_size)
+    hdr[:8] = b"ANDROID!"
+    struct.pack_into("<10I", hdr, 8, len(kernel), 0, len(ramdisk), 0, 0, 0, 0, page_size, 0, 0)
+    k_padded = kernel.ljust(page_size, b"\x00")
+    return bytes(hdr) + k_padded + bytes(ramdisk)
+
+
+class TestGate3OssMode(unittest.TestCase):
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, str(TOOLS / "check-kc-gates.py"), *map(str, args)],
+            capture_output=True, text=True)
+
+    def test_oss_mode_passes_with_valid_pins_and_no_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kc = Path(tmp) / "kc.bin"
+            kc.write_bytes(make_oss_kc())
+            trust = Path(tmp) / "kernel.macho.trustcache"
+            trust.write_bytes(make_trustcache())
+            log = Path(tmp) / "kc-build.log"
+            log.write_text("vtable check A vs B: 0 problem slots\nkeeping 74 kexts\n")
+            proc = self._run("--kc", kc, "--oss-mode", "--trustcache", trust,
+                             "--kc-log", log, "--expect-bundle-cdhash", CDHASH)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            for gate in ("Gate 1", "Gate 2", "Gate 3", "Gate 4", "Gate 5"):
+                self.assertIn(f"PASS  {gate}", proc.stdout)
+
+    def test_oss_mode_fails_missing_required_pin(self):
+        for omitted in gates.OSS_REQUIRED_PINS:
+            fw_files = {k: v for k, v in make_oss_fw_fixtures().items() if k != omitted}
+            ok, detail = gates.gate3_oss_runtime_pins(make_oss_kc(fw_files=fw_files))
+            self.assertFalse(ok, detail)
+            self.assertIn(omitted, detail)
+
+    def test_oss_mode_fails_zero_and_empty_hash_or_zero_size_pins(self):
+        base = make_oss_fw_fixtures()
+        bad_variants = [
+            make_fw_pin("PianoA830/gen80000_sqe.fw", 0, hashlib.sha256(b"x").digest()),
+            make_fw_pin("PianoA830/gen80000_sqe.fw", 4096, b"\x00" * 32),
+            make_fw_pin("PianoTouch/novatek_nt36532_piano_fw_boe.bin", 4096,
+                        bytes.fromhex(gates.EMPTY_SHA256)),
+        ]
+        for bad_pin in bad_variants:
+            kc = make_kc(include_sqe=False) + bad_pin
+            ok, detail = gates.gate3_oss_runtime_pins(kc)
+            self.assertFalse(ok, detail)
+            self.assertIn("invalid PianoFw1 pin", detail)
+        # Also verify passing a valid KC plus an invalid pin fails closed.
+        kc_mixed = make_oss_kc(fw_files=base, extra_pins=bad_variants[1])
+        ok, detail = gates.gate3_oss_runtime_pins(kc_mixed)
+        self.assertFalse(ok, detail)
+
+    def test_oss_mode_fails_when_payload_embedded_in_kc(self):
+        fw_files = make_oss_fw_fixtures()
+        sqe = fw_files["PianoA830/gen80000_sqe.fw"]
+        embedded_kc = make_oss_kc(fw_files=fw_files) + sqe + b"\x00" * 4 + struct.pack("<Q", len(sqe))
+        ok, detail = gates.gate3_oss_runtime_pins(embedded_kc)
+        self.assertFalse(ok, detail)
+        self.assertIn("embedded proprietary firmware payload", detail)
+
+    def test_oss_mode_supports_multiversion_pins(self):
+        fw_files = make_oss_fw_fixtures()
+        boe_v2 = b"\x77" * 8192
+        extra = make_fw_pin("PianoTouch/novatek_nt36532_piano_fw_boe.bin",
+                            len(boe_v2), hashlib.sha256(boe_v2).digest())
+        kc = make_oss_kc(fw_files=fw_files, extra_pins=extra)
+        with tempfile.TemporaryDirectory() as tmp:
+            esp_uni = Path(tmp) / "EFI/UniXNU"
+            fw_dir = esp_uni / "firmware"
+            for rel, data in fw_files.items():
+                p = fw_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(boe_v2 if rel.endswith("_boe.bin") else data)
+            ok, detail = gates.gate3_oss_runtime_pins(kc, esp_root=esp_uni)
+            self.assertTrue(ok, detail)
+
+
+class TestStandaloneEspDir(unittest.TestCase):
+    CLEAN_TOML = (
+        'version = 1\n'
+        '[boot]\ntimeout = 5\ndefault = "macos"\n'
+        '[[entry]]\nid = "macos"\ntitle = "macOS"\ntype = "xnu"\n'
+        'path = "kernel.macho"\n'
+        'args = "kt_fixed_zones=120 native-ufs-root=1 native-ufs-root-part=macos"\n'
+    )
+
+    def _stage_esp(self, tmp, *, payloads_subdir=True, toml_text=CLEAN_TOML,
+                   fw_files=None, kc_bytes=None, adt_bytes=None):
+        esp = Path(tmp) / "esp"
+        uni = esp / "EFI" / "UniXNU"
+        target_dir = (uni / "Payloads") if payloads_subdir else uni
+        target_dir.mkdir(parents=True, exist_ok=True)
+        fw_files = fw_files if fw_files is not None else make_oss_fw_fixtures()
+        kc_data = kc_bytes if kc_bytes is not None else make_oss_kc(fw_files=fw_files)
+        adt_data = adt_bytes if adt_bytes is not None else make_synth_273_adt()
+        (target_dir / "kernel.macho").write_bytes(kc_data)
+        (target_dir / "kernel.macho.adt").write_bytes(adt_data)
+        (target_dir / "kernel.macho.trustcache").write_bytes(make_trustcache())
+        if toml_text is not None:
+            (uni / "unixnu.toml").write_text(toml_text)
+        for rel, data in fw_files.items():
+            p = uni / "firmware" / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        log = Path(tmp) / "kc-build.log"
+        log.write_text("vtable check A vs B: 0 problem slots\nkeeping 74 kexts\n")
+        return esp, uni, log
+
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, str(TOOLS / "check-kc-gates.py"), *map(str, args)],
+            capture_output=True, text=True)
+
+    def test_esp_dir_passes_both_layouts_and_skips_6b_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            esp, uni, log = self._stage_esp(tmp, payloads_subdir=True)
+            # Contract form: --esp-dir <ESP_MOUNT>/EFI/UniXNU
+            proc = self._run("--esp-dir", uni, "--kc-log", log,
+                             "--expect-bundle-cdhash", CDHASH, "--json")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            for gate in ("Gate 1", "Gate 2", "Gate 3", "Gate 4", "Gate 5", "Gate 6A"):
+                self.assertIn(f"PASS  {gate}", proc.stdout)
+            self.assertIn("SKIP  Gate 6B", proc.stdout)
+            self.assertIn("N/A", proc.stdout)
+            report = json.loads(proc.stdout[proc.stdout.index("{"):])
+            self.assertTrue(report["pass"])
+            self.assertEqual(len(report["results"]), 6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            esp, _uni, log = self._stage_esp(tmp, payloads_subdir=False)
+            # Normalized mount-root form: --esp-dir <ESP_MOUNT> with root-level payloads
+            proc = self._run("--esp-dir", esp, "--kc-log", log,
+                             "--expect-bundle-cdhash", CDHASH)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("ALL GATES PASS", proc.stdout)
+
+    def test_esp_dir_fail_closed_when_kc_log_or_cdhash_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _esp, uni, log = self._stage_esp(tmp)
+            no_log = self._run("--esp-dir", uni, "--expect-bundle-cdhash", CDHASH)
+            self.assertEqual(no_log.returncode, 1)
+            self.assertIn("FAIL  Gate 4", no_log.stdout)
+
+            no_cdhash = self._run("--esp-dir", uni, "--kc-log", log)
+            self.assertEqual(no_cdhash.returncode, 1)
+            self.assertIn("FAIL  Gate 5", no_cdhash.stdout)
+
+    def test_esp_dir_fail_closed_missing_or_mismatched_firmware(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _esp, uni, log = self._stage_esp(tmp)
+            (uni / "firmware/PianoKeyboard/MCU_Upgrade.bin").unlink()
+            proc = self._run("--esp-dir", uni, "--kc-log", log,
+                             "--expect-bundle-cdhash", CDHASH)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("FAIL  Gate 3", proc.stdout)
+            self.assertIn("MCU_Upgrade.bin", proc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _esp, uni, log = self._stage_esp(tmp)
+            (uni / "firmware/PianoTouch/novatek_nt36532_piano_fw_boe.bin").write_bytes(b"corrupt")
+            proc = self._run("--esp-dir", uni, "--kc-log", log,
+                             "--expect-bundle-cdhash", CDHASH)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("FAIL  Gate 3", proc.stdout)
+
+    def test_esp_dir_detects_raw_embedded_payload_in_kc(self):
+        fw_files = make_oss_fw_fixtures()
+        raw_embedded = make_oss_kc(fw_files=fw_files) + fw_files["PianoA830/gen80000_sqe.fw"]
+        with tempfile.TemporaryDirectory() as tmp:
+            _esp, uni, log = self._stage_esp(tmp, fw_files=fw_files, kc_bytes=raw_embedded)
+            proc = self._run("--esp-dir", uni, "--kc-log", log,
+                             "--expect-bundle-cdhash", CDHASH)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("FAIL  Gate 3", proc.stdout)
+            self.assertIn("embedded proprietary firmware payload", proc.stdout)
+
+    def test_esp_dir_with_baseline_runs_gate6b(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sub_a = Path(tmp) / "a"
+            sub_b = Path(tmp) / "b"
+            sub_a.mkdir()
+            sub_b.mkdir()
+            _esp_a, uni_a, log = self._stage_esp(sub_a, adt_bytes=make_synth_273_adt(
+                serial=b"DVMPIANO001".ljust(32, b"\x00")))
+            _esp_b, uni_b, _ = self._stage_esp(sub_b, adt_bytes=make_synth_273_adt(
+                serial=b"DVMPIANO002".ljust(32, b"\x00")))
+            ok_proc = self._run("--esp-dir", uni_a, "--kc-log", log,
+                                "--expect-bundle-cdhash", CDHASH,
+                                "--baseline-img", uni_b)
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stdout + ok_proc.stderr)
+            self.assertIn("PASS  Gate 6B", ok_proc.stdout)
+
+            # Unallowlisted ADT drift fails Gate 6B
+            _esp_c, uni_c, _ = self._stage_esp(Path(tmp) / "c", adt_bytes=make_synth_273_adt(
+                boot_args=b"piano-dpu-modes=120 piano-extra=1"))
+            # Add /:serial-number only is allowed; /chosen:piano-boot-args-ram is also allowed;
+            # remove a file from c to verify file-list drift fails 6B.
+            (uni_c / "unixnu.toml").write_text(self.CLEAN_TOML)
+            (uni_c / "extra.txt").write_bytes(b"drift")
+            bad_proc = self._run("--esp-dir", uni_a, "--kc-log", log,
+                                 "--expect-bundle-cdhash", CDHASH,
+                                 "--baseline-img", uni_c)
+            self.assertEqual(bad_proc.returncode, 1)
+            self.assertIn("FAIL  Gate 6B", bad_proc.stdout)
+
+
+class TestGate6aUnixnuToml(unittest.TestCase):
+    def _run(self, *args):
+        return subprocess.run(
+            [sys.executable, str(TOOLS / "check-kc-gates.py"), *map(str, args)],
+            capture_output=True, text=True)
+
+    def test_gate6a_rejects_retired_data_persist_and_lba_in_unixnu_toml(self):
+        adt = make_synth_273_adt()
+        clean = (
+            'version = 1\n[[entry]]\nid = "macos"\ntype = "xnu"\n'
+            'args = "kt_fixed_zones=120 native-ufs-root-part=macos"\n'
+        )
+        ok, detail = gates.gate6a_adt_boot_properties(adt, unixnu_toml=clean)
+        self.assertTrue(ok, detail)
+        self.assertIn("unixnu.toml clean", detail)
+
+        bad_persist = (
+            'version = 1\n[[entry]]\nid = "macos"\ntype = "xnu"\n'
+            'args = "kt_fixed_zones=120 data-persist=2 native-ufs-root-part=macos"\n'
+        )
+        ok, detail = gates.gate6a_adt_boot_properties(adt, unixnu_toml=bad_persist)
+        self.assertFalse(ok)
+        self.assertIn("data-persist=", detail)
+
+        bad_lba = (
+            'version = 1\n[[entry]]\nid = "macos"\ntype = "xnu"\n'
+            'args = "kt_fixed_zones=120 data-store-lba=130000000"\n'
+        )
+        ok, detail = gates.gate6a_adt_boot_properties(adt, unixnu_toml=bad_lba)
+        self.assertFalse(ok)
+        self.assertIn("data-store-lba=", detail)
+
+    def test_ram_img_fat32_unixnu_toml_check(self):
+        adt = make_synth_273_adt()
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Existing synthetic --ram-img without unixnu.toml still passes Gate 6A
+            no_toml_img = Path(tmp) / "no-toml.img"
+            no_toml_img.write_bytes(make_synth_ram_img(adt, None))
+            p1 = self._run("--adt-only", "--ram-img", no_toml_img)
+            self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+
+            # 2. --ram-img with clean unixnu.toml passes Gate 6A
+            clean_toml = (
+                b'version = 1\n[[entry]]\nid = "macos"\ntype = "xnu"\n'
+                b'args = "kt_fixed_zones=120 native-ufs-root-part=macos"\n'
+            )
+            clean_img = Path(tmp) / "clean.img"
+            clean_img.write_bytes(make_synth_ram_img(adt, clean_toml))
+            p2 = self._run("--adt-only", "--ram-img", clean_img)
+            self.assertEqual(p2.returncode, 0, p2.stdout + p2.stderr)
+            self.assertIn("unixnu.toml clean", p2.stdout)
+
+            # 3. --ram-img with data-persist= in unixnu.toml fails Gate 6A
+            bad_toml = (
+                b'version = 1\n[[entry]]\nid = "macos"\ntype = "xnu"\n'
+                b'args = "kt_fixed_zones=120 data-persist=2 native-ufs-root-part=macos"\n'
+            )
+            bad_img = Path(tmp) / "bad.img"
+            bad_img.write_bytes(make_synth_ram_img(adt, bad_toml))
+            p3 = self._run("--adt-only", "--ram-img", bad_img)
+            self.assertEqual(p3.returncode, 1)
+            self.assertIn("FAIL  Gate 6A", p3.stdout)
+            self.assertIn("data-persist=", p3.stdout)
+
+    def test_esp_dir_rejects_data_persist_in_unixnu_toml(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            esp = Path(tmp) / "esp"
+            uni = esp / "EFI/UniXNU"
+            (uni / "Payloads").mkdir(parents=True)
+            fw_files = make_oss_fw_fixtures()
+            (uni / "Payloads/kernel.macho").write_bytes(make_oss_kc(fw_files=fw_files))
+            (uni / "Payloads/kernel.macho.adt").write_bytes(make_synth_273_adt())
+            (uni / "Payloads/kernel.macho.trustcache").write_bytes(make_trustcache())
+            (uni / "unixnu.toml").write_text(
+                'version = 1\n[[entry]]\nid = "macos"\ntype = "xnu"\n'
+                'args = "kt_fixed_zones=120 data-persist=2"\n'
+            )
+            for rel, data in fw_files.items():
+                p = uni / "firmware" / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            log = Path(tmp) / "kc-build.log"
+            log.write_text("vtable check A vs B: 0 problem slots\nkeeping 74 kexts\n")
+            proc = self._run("--esp-dir", uni, "--kc-log", log,
+                             "--expect-bundle-cdhash", CDHASH)
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("FAIL  Gate 6A", proc.stdout)
+            self.assertIn("data-persist=", proc.stdout)
 
 
 if __name__ == "__main__":

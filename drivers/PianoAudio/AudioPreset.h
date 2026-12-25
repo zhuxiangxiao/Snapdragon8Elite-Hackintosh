@@ -19,7 +19,9 @@
 extern "C" {
 #endif
 
+#define AUDIO_PRESET_PARTITION_MACOS "macos_esp"
 #define AUDIO_PRESET_PARTITION "esp"
+#define AUDIO_PRESET_PARTITION_ALT "sunuefi_esp"
 #define AUDIO_PRESET_PATH "EFI/UniXNU/piano-fs19xx.fsm"   /* a long name: FAT keeps its case */
 enum {AP_OK = 0, AP_NOT_FOUND = 1, AP_EMPTY = 2, AP_TOO_BIG = 3, AP_READ = 4};
 

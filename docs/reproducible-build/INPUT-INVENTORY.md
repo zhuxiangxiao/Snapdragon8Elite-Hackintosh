@@ -983,3 +983,121 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 - `README.md`: `ccb81f5be72408b49e3fc841df0b73fe07c686785e68e1b031a47356ccecbf46` -> `8af1d5722a2be21079d40bd591080fc23a136d8441e4aee79b949e45b707f506` (17257 bytes, Class A, `committed`)
 - `docs/kb/current-state.md`: `fee53cd08050e4970e8d18481e6240f81b3fd923cf126eacbae65a97fd08eefe` -> `36f147ee2ba150c79f1f860c429504e79b1c011b5f8bd8dac5992225d4b12c57` (4987 bytes, Class A, `committed`)
 - `docs/kb/issues.json`: `f044b777893f2a958da99070dc851d7728479fdf56901f5ca3c298a1810691c6` -> `b4612eab4d13f75ed264a5c46ab269bf3f13c86f33fa96a835c1b614b2615926` (17122 bytes, Class A, `committed`)
+
+### 2026-12-25 On-Device `installer.img` & Native APFS Volume Group (`installer_img_feasibility`, M0–M5)
+
+#### Architectural Retirements & Transitions
+- **Retired `NativeRamBlock` & 6 Data-Store Boot-Args (M1)**: `configs/k27-native-kexts.txt` removes `NativeRamBlock` (`30 -> 29` default bundles; reference source kept in `drivers/NativeRamBlock/`). `configs/k273-adt.toml` sets `packed_data_ramdisk = false` while keeping `persistent_data = true`. `configs/profiles/piano-120hz-v2.toml`, `tooling/adt/profile_args.py`, `tooling/bootimg/build-ram-images.py`, `tooling/linux/deploy-esp-multiboot.py`, and `tools/check-kc-gates.py` retire `data-persist`, `data-store-lba`, `data-volatile-mib`, `data-volatile-reserve-mib`, `data-store-concurrent`, and `data-store-write-back` in favor of native APFS Volume Group (`PianoSystem (S)` + `Data (D)`) published RW via `NativeUfs` (`NXSB`).
+- **Runtime Firmware Decoupling (M0)**: `PianoTouch`, `PianoKeyboard`, and `PianoA830` load firmware at runtime from `EFI/UniXNU/firmware/<Kext>/<file>` via `piano_fw_load_any()` and `PianoEspFind.h` (`macos_esp` -> `esp` -> `sunuefi_esp` -> GPT EFI System Partition GUID `{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}`); Touch calibration migrates to ADT `/chosen/piano-touch-calibration` (`PTCHCAL1`) preserving `TOUCH-002` and `kUnitCalibration` fallback.
+- **Deferred Target-Host / Real-Tablet Gates**: `piano-debian` execution of `tools/installer-build`, `tools/installer-pack`, `apfs-tools` loopback `apfsck`, and full built KC `check-kc-gates.py` 6/6 remain deferred until `piano-debian` is online; real-tablet `boot_a` / partition writes remain gated on explicit user authorization.
+
+#### External Locked Inputs (`pins/installer.lock.toml` & `pins/installer-ui.lock.toml`)
+- **Class A/External UI Build-Time Pins (`pins/installer-ui.lock.toml`, fetched into `out/installer-ui-cache/` only)**:
+  - `lvgl` `v9.2.2` (commit `7f07a129e8d77f4984fff8e623fd5be18ff42e74`, MIT): SHA-256 `129b4e00e06639fa79d7e8a6cab3c1ecce2445b1a246652ccd34f22e7b17ad6f`
+  - `cJSON` `v1.7.18` (commit `acc76239bee01d8e9c858ae2cab296704e52d916`, MIT): SHA-256 `3aa806844a03442c00769b83e99970be70fbef03735ff898f4811dd03b9f5ee5`
+  - `NotoSansCJKsc-Regular.otf` `Sans2.004` (commit `523d033d6cb47f4a80c58a35753646f5c3608a78`, OFL-1.1): SHA-256 `2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b`
+- **Class A/B Installer Initramfs External Pins (`pins/installer.lock.toml`, zero binaries in Git; Ubuntu `noble` arm64 `.deb`s, `ipsw` `v3.1.763`, `avbtool` `1.3.0`, and `xiaomipad-8pro-mainline` `v1.6.7` boot zip SHA-256 digests populated; remaining compiled/extracted binary hashes filled on Linux build host)**:
+  - `xiaomipad-8pro-mainline` Linux `7.4` (`ref = v1.6.7`, commit `804841bd64b24bd43413d79a8b53fa06c73eb6ca`, `piano-ubuntu-v1.6.7-boot.zip` SHA-256 `1e14b0afbe35e693fcd7921c4de5e1f63a5232c2b692fc7fbe182a1931a9d679`): `Image`, `boot/piano-boot.dtb`, `linux-headers-7.4-piano.tar.zst`, `piano-thp`, `socinfo.ko`
+  - `linux-apfs/linux-apfs-rw` (commit `9b5630a00531b96db73a3fee9dcae1011ed24ff6`, `apfs.ko`) & `linux-apfs/apfsprogs` (commit `b9c4cb404f88ffab6c4f260bbab29a8fb4784907`, `mkfs.apfs`, `apfsck`)
+  - Native `linux/arm64` ELF/Python tools: `blacktop/ipsw` (`v3.1.763`, SHA-256 `86565e70f600e0dd198ef7249896cf114259f2e6b8267f406356ec96fdd2124d`), `lzfse` (commit `e634ca58b4821f9f3d560cdc8df7f0277e17f700`), `avbtool.py` (`1.3.0`, SHA-256 `e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b`)
+  - Ubuntu `24.04` (`noble`, `arm64`) `.deb`s (all 15 SHA-256 digests pinned): `busybox-static`, `gdisk`, `e2fsprogs`, `dosfstools`, `util-linux`, `device-tree-compiler`, `wpasupplicant`, `zstd`, `tar`, `cpio`, `ca-certificates`, `python3.12-minimal`, `libpython3.12-minimal`, `libpython3.12-stdlib`, `python3-cryptography`
+
+#### Updated & Added Source Files (`oss_audit_source_changes`, Class A, `committed`)
+| Path | Old SHA-256 | New SHA-256 | Source | Class | Status |
+|---|---|---|---|---|---|
+| `.github/workflows/build-installer.yml` | `null` (new) | `feabfcccec902d0a4d3cfdfed3ab5119af5a067d7ba50464499a49061ae0a841` | `installer_img_feasibility` | A | committed |
+| `boot/installer/device` | `null` (new) | `d6e1bc0d6a7655f8a5025a7e7ea653c1841f4bc3a7ee1367ff73c8e30313db8a` | `installer_img_feasibility` | A | committed |
+| `boot/installer/extract-stock.py` | `null` (new) | `3b333575573a9fe9d7811f6b19c0e34c20c268f6ee8a5603d8db67c28f4fac72` | `installer_img_feasibility` | A | committed |
+| `boot/installer/init` | `null` (new) | `4429801748e22a072150699a2166aa9683e9c81a4647968799decc78eed459c5` | `installer_img_feasibility` | A | committed |
+| `boot/installer/piano-net` | `null` (new) | `8e1efeaac73675e4c6fab21ffc3b47f1fd78c3e8a00a9099a4a3735c7f595507` | `installer_img_feasibility` | A | committed |
+| `boot/installer/piano-self-image` | `null` (new) | `919a46a929a0cc4734e2569cf8326e5b4da8c9d184bacdf0eeb1d58d081c9ed1` | `installer_img_feasibility` | A | committed |
+| `boot/installer/server` | `null` (new) | `f11e3f9f19f88e5a2277772c9a54d608d61a4269d7acf38a2ddb861de9b51a69` | `installer_img_feasibility` | A | committed |
+| `boot/installer/ui/README.md` | `null` (new) | `040cf03383990b1074c0186686488fe649fd5417f66111f8e2a0e3a6dc988564` | `installer_img_feasibility` | A | committed |
+| `boot/installer/ui/build` | `null` (new) | `d1cd285cde593f617e9f1d2fb9ffb58ca3e5d21e017442e4ab80fbc86899bcf9` | `installer_img_feasibility` | A | committed |
+| `boot/installer/ui/lv_conf.h` | `null` (new) | `7c857db361e85d2b2912fb4da8015bb55610d4ff56672ffbbb3f7c8681bb31c4` | `installer_img_feasibility` | A | committed |
+| `boot/installer/ui/main.c` | `null` (new) | `1705fdabd32b320446ce172ad4e81a81727613e5316ed9c8a46f8a65621bd9b0` | `installer_img_feasibility` | A | committed |
+| `boot/installer/ui/ui.c` | `null` (new) | `7727fec8e75559f0bfb274b080c02272146ab15cc05028b68b40a45f1c33cf44` | `installer_img_feasibility` | A | committed |
+| `boot/installer/ui/ui.h` | `null` (new) | `b215b8e43105b80521695507c80a974cccffc0936dc7dab7ae5f492951472bc4` | `installer_img_feasibility` | A | committed |
+| `configs/k27-native-kexts.txt` | `5a17f5c71392d1502cd785a48fdb92636a2ccf7330915279a2c7ab154108d641` | `57c240feb6ff80f7cfa2ac94f376d4c67226990d6ba5bbba3a8266c5c4dfc1a0` | `installer_img_feasibility` | A | committed |
+| `configs/k273-adt.toml` | `ba52631d8cc4551cfbdbbcc477516056e7a76de8e98c113231cdf2de4939aea8` | `b57def0545f08b243a7d3c86574c518ac2f68c45d6563c7855c0a380c3804939` | `installer_img_feasibility` | A | committed |
+| `configs/profiles/piano-120hz-v2.toml` | `31c2021001df13894cdd57148b93c0aa9431c3fdf1867962d0111d7f819ba3ab` | `d2f0c8dffdb5f840439103989eb6bebeff04698f10cad3e41e081a6f08ab1db2` | `installer_img_feasibility` | A | committed |
+| `docs/kb/current-state.md` | `36f147ee2ba150c79f1f860c429504e79b1c011b5f8bd8dac5992225d4b12c57` | `6fca46dc9d6398a7a76aa3fb47917c5fe8bf179a60516aebecf579f25d3a42e6` | `installer_img_feasibility` | A | committed |
+| `docs/kb/runbooks/installer-img.md` | `null` (new) | `32d71134cbc351b0214e5d198982ac3f34af8d93d8907cf341f8e196b11c82d4` | `installer_img_feasibility` | A | committed |
+| `docs/plans/installer-img-feasibility-and-plan.md` | `null` (new) | `9bebdbae1a63774c8358a9474b79c013db6e640e564314c140861211d3ee464a` | `installer_img_feasibility` | A | committed |
+| `drivers/NativeUfs/NativeUfs.cpp` | `6d187192e325eda5d986969ca7b2685cae13fa3b272741f4430fef9e99f039d7` | `657b924b51e702fb03b7de6c569c98d93a84fa911214df29d317be5744e4dd0a` | `installer_img_feasibility` | A | committed |
+| `drivers/NativeUfs/RootLayout.h` | `5e5e8b304cd6dbc46c3b7e582cc9f7f668efe153272829fd8828538b4e9b1264` | `b541b1fd45d76cc68e6c20b0aebc45f1004105beed4dfd096e0cd8e289398fa2` | `installer_img_feasibility` | A | committed |
+| `drivers/NativeUfs/RootPublication.h` | `3c289b44f4d7c082b3f214eda2d4225f53860dd007f4a89402bdc910f268aeda` | `a25f124f09efffdab4c13ea2859ec65abe3b31db9db0ee88c80da350289019bd` | `installer_img_feasibility` | A | committed |
+| `drivers/NativeUfs/tests/run-tests.sh` | `5a92b956f3f6ae6c8f2a142b34f9edf7f7af5d2628e1e62475e8b47a0d684f8d` | `bdf689e88b4817789b78bf275e43ab0aa14f7683b5030e685785078474adffd5` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoA830/adreno830/Adreno830Start.cpp` | `bb088e98f943d27d8b3748620db44713490782261b90949616fbc9f55dc1a9d1` | `9b62337282af9218fac6c01d68596ac85f8b8203f0cecbd46ff92a2beb34e890` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoA830/adreno830/NativeAdrenoFirmware.cpp` | `0a2c553465d6fa093aaf0b58c32c9006b7b88fbcb56cd2d41c24f9b693856293` | `388abeb47924da0485f8f7f167416cdfc5b369b5e1feeb8ac6b250b3a5995476` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoA830/adreno830/NativeAdrenoFirmware.h` | `ca6d66abb8819c92640ccc021f0f4cae15a4ffcffcef7594dfd11a6913b3f9a1` | `3fe48e6db18eec8969ff91413b71b325524ca8168581b028b12d6ef58c89e883` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoA830/adreno830/NativeAdrenoFirmwareDefaults.cpp` | `651439f6eba9e5d5011195498a7a5faad7ae945226b5f92529e2166f72e17a86` | `7a8f6ab5885be028e96015ec49d1e8934e6c0b3221bb5840e4ffc7b3b8170a66` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoA830/board/PianoA830Board.cpp` | `418585b78742debebf9541635222692617fe7df0700df27170e9322aa418dfb1` | `b16d900aaacf35e0a87e009bf44c93d260777d8979f357bbf729a5dddcc16db4` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoA830/board/piano-gpu-firmware.json` | `9c615b8871b675c69bcd16ccb44b9b9c23f6fca436a7f6ac99b5aa69ef791362` | `1bdcae0fb196978518258bb9f787d11b05502a1fcaeed7288ee1f37ed5d94612` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoAudio/AudioBoard.cpp` | `af0cd771b11ace51b7da1dcc2a2c8afffdbd676718220fbdc53718b2f4cd4cbe` | `a732c993800043a3a12ec0d2958dea9d75d0398b6c37dbba0e9cf99bb32123fb` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoAudio/AudioPreset.h` | `ae8b09ee180a1db313e9adde3e2afea4224b155c8f419dde5fd2a66bd6870ec5` | `aca2c3a04b1cead6015bf75ed4698cf7d2e0576c99ed97aaada80bb89601cae3` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoKeyboard/PianoKeyboard.cpp` | `d8aad954fdb1c73f50111619e9d299221f880613fbf3e8af1e0d81ba9d2ff23e` | `f267548546d41bb008612a94f0af4bb8e09123b6810f2727f9db5dee234eaa00` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoKeyboard/tests/keyboard_host.cpp` | `41237f2a6394190a034cc69585ef1060dd2ced90ac1f59b7d71896c341949e58` | `d30f970e08eaabebd491c5df9a05ff2d26482ccb19a32f399f508d008bb00f9d` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoSensors/PianoSensors.cpp` | `be1f1e7c47d73bca620bed9f77f073a460984fed32afd72f0b705e5aa2dee9e6` | `a77e6dd31e1124f9d9f9939b45e6a5f7f8a83edb11f3c3d7c265110d43c9cffc` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoSensors/SensorsLoad.h` | `8e75402822846c38095cd2a6c216358f74757fe3270aa213b167ecf76b58be51` | `888d6edffa2d60503807de07df12321bbaec989dbb00e5047977c159de9f37d8` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoTouch/PianoTouch.cpp` | `8eb6e60673e5fcfeb4954a9891402b82b5b6830da009419b2130d1f42047c0b4` | `53ef2c70c531853813f10322615c6e88191ce4bb907087c9945c13d65e275e9c` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoTouch/TouchMatrix.h` | `ac9d683b8ffee0f3981fc1e9e38bfe5ce73de0af7b203cd09d08c45a20eff75f` | `8933d4850df4e8b4ebadfe672f284545eff6d519e6d32a626fa04d1f435d3eaf` | `installer_img_feasibility` | A | committed |
+| `drivers/PianoTouch/tests/touch_host.cpp` | `d69f3de0ea8f0baa186e7ed81733b175d4c97934d851123b9af972c81097aad0` | `069925bcdabc441930620dce3b6864fa86301bf391d122576497f491776735c9` | `installer_img_feasibility` | A | committed |
+| `drivers/common/PianoFirmware.cpp` | `c09add0f4869c07c596520ef6e984913e1d85b45f9be948d9f9dccd553b0e4be` | `be471e30a06dfbc46826807dd108588e984dbbe0c0e363426b6a3168e6c54d27` | `installer_img_feasibility` | A | committed |
+| `drivers/common/PianoFirmwareCore.c` | `ae8a09023d3bfe6eabef89a4bec4c99f53af6f162ac31cc8a7c9351cd9ac4ddb` | `5c1b6bb07ffb9effb1e6d956f22969cd8585bed6a13d043520472d66dfcfe4ea` | `installer_img_feasibility` | A | committed |
+| `drivers/common/PianoFirmwareCore.h` | `c56b8ea6b8246617d0f5ba722ac9e69739a7bfe326c8cdbdca2dfda272da6da9` | `ed65cb68090b94fdbbeb85e4efcf55a12d55bd3b633638d1f857b5d2c2de038f` | `installer_img_feasibility` | A | committed |
+| `drivers/common/tests/run-firmware-tests.py` | `ba6b4e86e178c45a59136ce36f680e386758bbd962793398edd402b705891256` | `3b7fdad556ba753ba078fab7200ce5842b86bd884f169939a140817fa84ff7cf` | `installer_img_feasibility` | A | committed |
+| `drivers/include/PianoEspFind.h` | `null` (new) | `b81a603c174a45ca113a3271a6771ad335fc14e92b328c2a016f58466fb5cdbf` | `installer_img_feasibility` | A | committed |
+| `drivers/include/PianoFirmware.h` | `3c9a12fad9bcb0cbb89301309beb445743ec55146b4c0678dd279a88924c7cd1` | `f6bdfd3d739472197cf07c2b88eeb5f4cdfd9fa6a7be47a13c7305e074682bb3` | `installer_img_feasibility` | A | committed |
+| `k27/patches/k273/README.md` | `cf69999c2df8e527da7553f0f074acd0a80e00a1b5f8c5d6d3e51f0d672f158d` | `e99eb4cf2aad4506c749a43780fb9689c1b55afeba784cc3fe8e211d9c496460` | `installer_img_feasibility` | A | committed |
+| `pins/installer-ui.lock.toml` | `null` (new) | `2dfb96eb93e6e5e310bd1750b14999d510cb587ba94e5e64bb0c7d246fef4b86` | `installer_img_feasibility` | A | committed |
+| `pins/installer.lock.toml` | `null` (new) | `b3f22c7f9f6ad140d771c076842f4c12a999d84ddfc16dab32351254badcbe25` | `installer_img_feasibility` | A | committed |
+| `tooling/adt/make-piano-adt.py` | `ecfd952b8ee9345a6936a0dc5a7b83b8f6f69445b65420458d8aaf0af34ede47` | `189f8d5bc218563d3ed0c68b57a91fa988081246fb42a02322ec79bf3463912e` | `installer_img_feasibility` | A | committed |
+| `tooling/adt/profile_args.py` | `da05bb241e3c6b278aa83683324fb8829848ef8b06a166665d222bba9f77338b` | `331b9411993076f31562e15183110f5769973d11dea282fdf113813e5df4d4a6` | `installer_img_feasibility` | A | committed |
+| `tooling/apfs-tools/README.md` | `null` (new) | `98119b123845f63476a6dccab4d48bbab14b1d632036b6969ca552867e737f27` | `installer_img_feasibility` | A | committed |
+| `tooling/apfs-tools/apfs-add-volumes.py` | `null` (new) | `35a84b310c2c4395f97d94c700872d4cb2c16d39fa36755ac4918be5a731de02` | `installer_img_feasibility` | A | committed |
+| `tooling/apfs-tools/build-apfsprogs.sh` | `null` (new) | `ea3fba537418a4349da56698e87c2c126c0d8b3b0e19062a28c9efac6122a068` | `installer_img_feasibility` | A | committed |
+| `tooling/apfs-tools/build-linux-apfs-rw.sh` | `null` (new) | `4e8bc5f191bf43bbe4cdc3c3fee44522572617c4193e60184e11adefc46c108b` | `installer_img_feasibility` | A | committed |
+| `tooling/apfs-tools/grow-data-store.py` | `null` (new) | `c50dc7fd9d187fc6d06db2467556bf992e4f04d62e47ba079575246e4d94b5ed` | `installer_img_feasibility` | A | committed |
+| `tooling/apfs-tools/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch` | `null` (new) | `c5c3cef3e9d46068b0a2b4875629d158967bf83790b0068ef3302f18222e15c4` | `installer_img_feasibility` | A | committed |
+| `tooling/apfs-tools/patches/linux-apfs-rw/0001-linux-7.4-abi-compat.patch` | `null` (new) | `c91ec00267f0ae20ce67d703fe96864f6bad2bcbcbef56f58a2a375d522575f7` | `installer_img_feasibility` | A | committed |
+| `tooling/apfs-tools/patches/linux-apfs-rw/0002-apfs-volume-group-flags-and-block-accounting.patch` | `null` (new) | `8a16d4c64f476ef3deb097bcce52c2f098e0d58d7240714befb431d2e8769414` | `installer_img_feasibility` | A | committed |
+| `tooling/bootimg/build-ram-images.py` | `43d3023b47acabcb17387dadb297e81c42b134967a84fce911f1cd92709c8f23` | `a6de45cbbe62a675bbddf1e4fa364eea4c244b558667f1725b9903f152765f6c` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/__init__.py` | `null` (new) | `ff8f0c90ccc2a4b979abb7a7ae594ffea9b5b36da5ef36c409d65db6492ba8dd` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/avbtool.py` | `null` (new) | `64ba8f190a6d382cca7d9e32fb894ef9c61e33769965c410f0c04c8c823cb532` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/boot_slot.py` | `null` (new) | `69a24af3664217bd51c960d93dec9a5412345050802a0b74746b101ad4cff224` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/identity.py` | `null` (new) | `588e391c91ba80f39622d5a445bc0a2e1033c8e25ea9ee9fe18f3b33b2bc3002` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/layout.py` | `null` (new) | `2ff53dbddd0fec2c5edf038fa8f5efa684f7f80cadc6d932e580a704ff62a05c` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/main.py` | `null` (new) | `c524df516e8f7eb0bd5f3f3ce5b11ce60c08e28ee30b4f4ceb7bfbbaf313dde3` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/patch_userland.py` | `null` (new) | `26ec0b52fc4905961e292cb71ddf42ca2b40a64286a1a7632265dfe9e651c45d` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/piano-setup` | `null` (new) | `7fd48b2db12121c4c4fbe61db9ca30340bbb8a20a009d318c17ba56fac2c118d` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/setup_server.py` | `null` (new) | `0880380aee70cae962ff7a2831a69ed30e9906d90a2afc7c3aaae97700d0ee01` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/stage_release.py` | `null` (new) | `465f6fed9f8f49b6ddd9bc07884788b80b09f1f81b68854cc193aa3980e38f26` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/tablet.py` | `null` (new) | `2b75048b1ecc49aa54747e21b479b084d1ad6821dd7a407d95edaafa0fbda5be` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/transport.py` | `null` (new) | `e2efed3c0f4862c06bc483ee7fa0cede268ec919ed667558495d518957880da8` | `installer_img_feasibility` | A | committed |
+| `tooling/k27/build-native-piano-a830.sh` | `b3806278248ed374fdb681234645c87a00fa188a7cec75185209c2412ab041fe` | `11a9aefcae6aa0efb3eed5b02bd84e6bf113f2f92d566f558b036a6e141052a9` | `installer_img_feasibility` | A | committed |
+| `tooling/k27/build-native-piano-keyboard.sh` | `0ed6424985a8bbbe6dbfeb6c7d95531039b880ca5db744151293b9f08b7dfad0` | `44c2837bf062fe29da243fbfe8d98bfcfa816c43e59db83f62143c2cd4b2be0b` | `installer_img_feasibility` | A | committed |
+| `tooling/k27/build-native-piano-touch.sh` | `187f67385271f0c251dd4a6ffdc8a807785f7978aac401e4b967f21ecba70cec` | `b7ffbdaf2fc93818f646c1e53b302d1c8cbb7e25ff8b4ebcac857b7a78c6115c` | `installer_img_feasibility` | A | committed |
+| `tooling/k27/kext/PianoA830.json` | `f64c87a33dc6f31acd12bfe321fb0d59ee8f8d294514f87f2ee9794a0da6fa59` | `87608114f472d160d82aa41ed4d147d84801e61dd7f3c4b23cc1c3534c12e00f` | `installer_img_feasibility` | A | committed |
+| `tooling/k27/kext/PianoKeyboard.json` | `d2eb51662b50f445db40708807100dbef0cbbe64a0072e24627e63e9d95bf476` | `53947e32f7c863d8f57768903d0bf9af23677db58779755635f89e7dc681bbfc` | `installer_img_feasibility` | A | committed |
+| `tooling/k27/kext/PianoTouch.json` | `d1e8abdffca0b8886ff84eac2d4adf5ac40318872a158379f77eaaf61f826b9a` | `5ab8f8d316b7b82ccb643160af24ec3ed6702d1a57cf3d5ac674ed3c990d7c38` | `installer_img_feasibility` | A | committed |
+| `tooling/k27/stage-piano-gpu-firmware.py` | `a3ee1a90dd559ef0d106bfba8d50b85afd62d18bf061806742dc4c584192f024` | `21fd9bd4e15420de3d624d64793141d12bd8b99405270d2c892988d41c518c80` | `installer_img_feasibility` | A | committed |
+| `tooling/linux/deploy-esp-multiboot.py` | `6c6ef40283a14196d06e7846a242531dfb6897444f7eb19acfff5faba819aac1` | `2c2f638556d45085ab57bc71329fdf827b0e16ea51162ee027db7364ef02c691` | `installer_img_feasibility` | A | committed |
+| `tooling/linux/gpt-layout.py` | `a4593060d30f39260b46933c513d4fdf5cdb8c0b39be5f582a22cd018878f782` | `ebcf460d1602412d6212aa5d1b22f8a0b348d844558ecd294d58493b58aa4214` | `installer_img_feasibility` | A | committed |
+| `tooling/persist/firmware.py` | `0b37a620e7b9d536ccb6c5f5290f4e13249ed409d014bb19ff050246bffe0f01` | `06d73723f62b59c23543eb66fe1be882658f9d729102c3145e4a991a64b8e869` | `installer_img_feasibility` | A | committed |
+| `tools/check-kc-gates.py` | `f556c1f9c87e2e6f2b10d2f6f1da344afd8edd3f554bea522202efa2c9ce83f7` | `7fb91dabcc515c08a638c7d5ca174cd7e711126adccd3efc057cf742947f3cb0` | `installer_img_feasibility` | A | committed |
+| `tools/installer-build` | `null` (new) | `ca9f3babdc07519c707fad5f693d32faa87beed407cd0119636ccd97a0a72bf6` | `installer_img_feasibility` | A | committed |
+| `tools/installer-pack` | `null` (new) | `c02724af81fa62d758d38dd8d6a1f51fd1f1f30f81febc484db7d4d95e71c642` | `installer_img_feasibility` | A | committed |
+| `tools/live-regression-probe.sh` | `5e8db3abe687efbed1cbbb7c12f63dbf4383c1b3c9fa4a649f332dd3f749ac87` | `05088f88ed3e816aa927c51ba7cdbf5edc6015f0fd679e59b7da05cd8fbfe25f` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_full_parity_userland_and_esp.py` | `d699f9c436a2b93c32bebfa7828df80edfc7f00a923d37643b80aff0e74b3c10` | `2785c1bff289d1d4f22be1e5345ea3aafab357dbacc89b693009b369f5a4a34d` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_identity_and_en0.py` | `a8c102a44b8ea834a64c158ade076e7e53f8d76fd192fc9e052e13ee8c6e65b3` | `31d080a52db905b7180056c6c7a2d7beb45d723aea8d857ca5e369809430a819` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_installer_boot_slot.py` | `null` (new) | `08628fe993f9f81c773637343cbe47f306b15b494967fa79c5a1815dd9f7f1b3` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_installer_extract.py` | `null` (new) | `c1703793b7a861a6d67262a95368cec25d9c8a78c25d47cdc281cb3ad935fe43` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_installer_layout.py` | `null` (new) | `d407e1c869bed78ff4268c538fe2f479cc959a5edd6c50a9481a7ece488c9781` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_installer_m0_firmware.py` | `null` (new) | `b122c4f5249c1e8a54ed4a1b31e23f85eb9c1659bfd8481b20eca4384d01423e` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_installer_m1_apfs.py` | `null` (new) | `e15832032818d5e47869f36c0d6adbcbd53329c3544efbea2d5e4e40b2e83058` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_installer_ui.py` | `null` (new) | `8426dd89049cbc84db5ffe2ced4d2564299df5235f494ac18064ce8e0e92979f` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_kc_gates.py` | `1c4ce38ed4854b30def038032de34aa9688664d61fd2f5b421007938078436dc` | `1ef1d9b11841d9c75186cb6653ac140a777927b8b29763cf6edd1c41221fa7ec` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_oss_ecosystem_defaults.py` | `b5f331a4fd36dee04fc560842e9176e9115eb27bf5d96f8f1f17284c8b4abd49` | `7842aba86482f22976322c00ba8c006a38911cd15b87a899dd24eb4739638f8c` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_profile_and_userland.py` | `d07777e88ba3b47d1d2b8d390176d7c7e71886f137b7d8ab707b007d4d0472a9` | `984dbc2052c26b2b6baaa2ae3f8dc0442c6f16d3d47f016a6de222bce3c56b0b` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_release_assets.py` | `null` (new) | `835b911bff22eed8c57deb60a9ae0d70026f1e278bb3fb2ebd8a93165be7ecfb` | `installer_img_feasibility` | A | committed |

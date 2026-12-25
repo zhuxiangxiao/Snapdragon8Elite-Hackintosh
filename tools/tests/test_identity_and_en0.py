@@ -62,11 +62,9 @@ class ProfileEn0Tests(unittest.TestCase):
         helper = load_module('profile_args_en0_test', ROOT / 'tooling/adt/profile_args.py')
         builder = load_module('ram_builder_en0_test', ROOT / 'tooling/bootimg/build-ram-images.py')
         boot = load_module('boot_args_en0_test', ROOT / 'tooling/adt/boot_args.py')
-        args = helper.load_profile(profile, {'PIANO_DATA_STORE_LBA': SYNTHETIC_LBA})
+        args = helper.load_profile(profile)
         self.assertIn('piano-wifi-en0=1', args)
-        base = builder.deny_exec(helper.merge_args(args, []), (), [])
-        base = [x for x in base if x.split('=', 1)[0] != 'data-persist'] + ['data-persist=2',
-                                                                            'droidvm-utc=20261220120000']
+        base = builder.deny_exec(helper.merge_args(args, []), (), []) + ['droidvm-utc=20261220120000']
         one, smp, tail = builder.boot_entry_args(boot, base)
         self.assertLessEqual(len(one.encode()), 1008)
         self.assertLessEqual(len(smp.encode()), 1008)

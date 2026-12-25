@@ -51,6 +51,7 @@
 #include <libkern/zlib.h>
 #include <machine/machine_routines.h>
 #include <PianoAdspContract.h>
+#include <PianoEspFind.h>
 #include <PianoPowerContract.h>
 extern "C" {
 #include "FatVolume.h"
@@ -500,6 +501,15 @@ int loadPackFromAddon()
   return SL_OK;
 }
 
+static bool findEspGptFallback(uint32_t *lun, uint64_t *first, uint64_t *blocks)
+{
+  Partition *gptPart = IOMallocType(Partition);
+  if (!gptPart) return false;
+  const int found = piano_find_esp_gpt(native_ufs_part_read, gptPart->block, lun, first, blocks);
+  IOFreeType(gptPart, Partition);
+  return found != 0;
+}
+
 void loadPack()
 {
   const int carried = loadPackFromAddon();
@@ -513,6 +523,10 @@ void loadPack()
   uint64_t first = 0, blocks = 0;
   const char *partName = nullptr;
   for (unsigned waited = 0; ; ++waited) {
+    if (native_ufs_part_find(SL_PARTITION_MACOS, &lun, &first, &blocks)) {
+      partName = SL_PARTITION_MACOS;
+      break;
+    }
     if (native_ufs_part_find(SL_PARTITION, &lun, &first, &blocks)) {
       partName = SL_PARTITION;
       break;
@@ -521,9 +535,13 @@ void loadPack()
       partName = SL_PARTITION_ALT;
       break;
     }
+    if (findEspGptFallback(&lun, &first, &blocks)) {
+      partName = "gpt-efi";
+      break;
+    }
     if (waited >= 20) {
       strlcpy(gPackText,
-              "no ESP partition (NativeUfs did not publish \"" SL_PARTITION "\" or \"" SL_PARTITION_ALT "\" within 20 s)",
+              "no ESP partition (NativeUfs did not publish \"" SL_PARTITION_MACOS "\", \"" SL_PARTITION "\" or \"" SL_PARTITION_ALT "\" within 20 s)",
               sizeof gPackText);
       __atomic_store_n(&gPackState, SL_NOT_FOUND, __ATOMIC_RELEASE);
       wake(&gRpcEvents, kEvPack);

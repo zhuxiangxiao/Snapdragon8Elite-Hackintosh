@@ -30,10 +30,12 @@ import argparse
 import contextlib
 import hashlib
 import os
+import re
 import struct
 import subprocess
 import sys
 import uuid
+import zlib
 from pathlib import Path
 
 try:
@@ -55,6 +57,111 @@ DRAM_13G = 0x340000000
 DRAM_21G = '0x540000000'
 DRAM_21G_INT = 0x540000000
 DRAM_22G = '0x580000000'
+MIB_2 = 0x200000
+HIGH_RAM_BASE = 0x8c0000000
+TOUCH_CAL_SIZE = 452
+TOUCH_CAL_MAGIC = b'PTCHCAL1'
+
+SKU_MEMORY_WINDOWS = {
+    8: (HIGH_RAM_BASE, 0x140000000, 0x13fe00000),
+    12: (HIGH_RAM_BASE, 0x240000000, 0x23fe00000),
+    16: (HIGH_RAM_BASE, 0x340000000, 0x33fe00000),
+    24: (HIGH_RAM_BASE, 0x540000000, 0x53fe00000),
+}
+
+
+def ram_window_for_gb(ram_gb, memory_adoption=False):
+    """Return `(base, span, owned_memory_size)` for an SM8750 Pad 8 Pro SKU RAM tier."""
+    gb = int(ram_gb)
+    if gb not in SKU_MEMORY_WINDOWS:
+        raise ValueError(f'unsupported --ram-gb {ram_gb!r}; expected one of {sorted(SKU_MEMORY_WINDOWS)}')
+    if gb == 24 and memory_adoption:
+        return (0x880000000, 0x580000000, 0x57fe00000)
+    return SKU_MEMORY_WINDOWS[gb]
+
+
+def parse_iomem_high_ram(path):
+    """Parse `/proc/iomem` System RAM spans >= 0x8c0000000 and return `(base, span, owned_memory_size)`."""
+    text = Path(path).read_text(encoding='utf-8', errors='replace')
+    spans = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = re.match(r'^([0-9a-fA-F]+)-([0-9a-fA-F]+)\s*:\s*System RAM\s*$', line)
+        if not m:
+            continue
+        start = int(m.group(1), 16)
+        end = int(m.group(2), 16)
+        if end < HIGH_RAM_BASE:
+            continue
+        start = max(start, HIGH_RAM_BASE)
+        if end <= start:
+            continue
+        spans.append((start, end))
+    if not spans:
+        raise ValueError(f'{path}: no System RAM region found >= {hex(HIGH_RAM_BASE)}')
+    spans.sort()
+    merged = [spans[0]]
+    for start, end in spans[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + 1:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    base, end = merged[0]
+    span = ((end + 1 - base) // MIB_2) * MIB_2
+    if span < 0x10000000:
+        raise ValueError(f'{path}: high System RAM span {hex(span)} is smaller than 256 MiB')
+    owned = span - MIB_2
+    return (base, span, owned)
+
+
+def memory_reg_command(dtb, base, size):
+    """fdtput setting `/memory@8c0000000` reg to `(base, size)` as four 32-bit hex cells."""
+    return [
+        'fdtput', '-t', 'x', str(dtb), '/memory@8c0000000', 'reg',
+        f'{base >> 32:x}', f'{base & 0xffffffff:x}',
+        f'{size >> 32:x}', f'{size & 0xffffffff:x}',
+    ]
+
+
+def ram_tier_boot_args(ram_gb):
+    """Return boot-arg scaling tokens for `ram_gb` (delegating to tooling/adt/profile_args.py)."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import profile_args
+    return profile_args.ram_tier_boot_args(ram_gb)
+
+
+def validate_touch_cal_bin(data):
+    """Validate the 452-byte `PTCHCAL1` binary calibration structure emitted by extract-stock.py."""
+    if len(data) != TOUCH_CAL_SIZE:
+        raise ValueError(f'touch calibration binary must be {TOUCH_CAL_SIZE} bytes, got {len(data)}')
+    magic, version = struct.unpack_from('<8sI', data, 0)
+    if magic != TOUCH_CAL_MAGIC:
+        raise ValueError(f'touch calibration magic mismatch: {magic!r} != {TOUCH_CAL_MAGIC!r}')
+    if version != 1:
+        raise ValueError(f'unsupported touch calibration version: {version}')
+    expected_crc = zlib.crc32(data[:448]) & 0xffffffff
+    (actual_crc,) = struct.unpack_from('<I', data, 448)
+    if actual_crc != expected_crc:
+        raise ValueError(f'touch calibration CRC32 mismatch: {actual_crc:#x} != {expected_crc:#x}')
+    return data
+
+
+def inject_touch_calibration(tree, cal_bytes):
+    """Inject validated 452-byte PTCHCAL1 payload into `/chosen/piano-touch-calibration`."""
+    cal_bytes = validate_touch_cal_bin(cal_bytes)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import boot_args
+    root = boot_args.load(tree)
+    chosen = boot_args.chosen(root)
+    for prop in chosen[0]:
+        if prop[0] == 'piano-touch-calibration':
+            prop[1], prop[2] = len(cal_bytes), cal_bytes
+            return boot_args.serialize(root)
+    chosen[0].append(['piano-touch-calibration', len(cal_bytes), cal_bytes, None])
+    return boot_args.serialize(root)
 
 
 def dram_size_for(owned_memory_size):
@@ -405,6 +512,12 @@ def main():
     # XNU's RAM window (/chosen darwinboot-memory-size) instead of configs/k27-adt.toml's owned_memory_size: 0x200000000 for an image
     # or ESP booted by an FD whose DarwinBoot lacks firmware/patches/darwinboot/0001 (it refuses more than 8 GiB).
     p.add_argument('--ram-window', type=lambda v: int(v, 0), help='bytes, 2 MiB steps, 256 MiB to 21 GiB')
+    p.add_argument('--ram-gb', type=int, choices=(8, 12, 16, 24),
+                   help='device physical RAM SKU in GiB (scales /memory@8c0000000 and owned_memory_size)')
+    p.add_argument('--iomem-file', type=Path,
+                   help='parse Linux /proc/iomem System RAM >= 0x8c0000000 to size /memory@8c0000000')
+    p.add_argument('--touch-cal-bin', type=Path,
+                   help='452-byte PTCHCAL1 binary file to inject into /chosen/piano-touch-calibration')
     p.add_argument('--extra-ram', action='store_true',
                    help='add the 384-byte /chosen/piano-extra-ram placeholder for DarwinBoot GPU and region0 pools')
     p.add_argument('--memory-adoption', action='store_true',
@@ -446,6 +559,17 @@ def main():
         config['adt']['chosen']['string']['owner-systemos-uuid'] = a.systemos_uuid.upper()
     if a.vmm_present is not None:
         config['adt']['defaults']['u32']['vmm-present'] = a.vmm_present
+    explicit_mem_region = None
+    if a.iomem_file is not None:
+        base, span, iomem_owned = parse_iomem_high_ram(a.iomem_file)
+        explicit_mem_region = (base, span)
+        if a.ram_window is None:
+            config['payload']['adt']['owned_memory_size'] = hex(iomem_owned)
+    elif a.ram_gb is not None:
+        base, span, sku_owned = ram_window_for_gb(a.ram_gb, a.memory_adoption)
+        explicit_mem_region = (base, span)
+        if a.ram_window is None:
+            config['payload']['adt']['owned_memory_size'] = hex(sku_owned)
     if a.ram_window is not None:
         if a.memory_adoption:
             if not 0x10000000 <= a.ram_window <= 0x57fe00000 or a.ram_window % 0x200000:
@@ -472,7 +596,11 @@ def main():
     # dts/piano.dts + configs/board.toml carry the 13 GiB range. Grow the temporary dtb's /memory node and the config's
     # dram_size so the request passes; 9/13 GiB (and the 13 GiB default) keep the range untouched.
     owned = config.get('payload', {}).get('adt', {}).get('owned_memory_size')
-    if owned:
+    if explicit_mem_region is not None:
+        base, span = explicit_mem_region
+        subprocess.run(memory_reg_command(dtb, base, span), check=True)
+        config['payload']['dram_size'] = hex(span)
+    elif owned:
         grown = dram_size_for(int(owned, 0) if isinstance(owned, str) else int(owned))
         if grown:
             if grown == DRAM_22G:
@@ -507,6 +635,11 @@ def main():
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from adt_extra_ram import add_memory_adoption_placeholders
         tree = add_memory_adoption_placeholders(tree)
+    if a.touch_cal_bin is not None:
+        try:
+            tree = inject_touch_calibration(tree, a.touch_cal_bin.read_bytes())
+        except ValueError as exc:
+            raise SystemExit(f'--touch-cal-bin {a.touch_cal_bin}: {exc}') from exc
     a.output.parent.mkdir(parents=True, exist_ok=True)
     a.output.write_bytes(tree)
     injected = ([what for what, on in (('root serial-number', serial is not None),
@@ -520,6 +653,7 @@ def main():
           f'{", with /arm-io/piano-bt (a private Bluetooth address)" if address else ""}'
           f'{", with /chosen piano-extra-ram" if a.extra_ram else ""}'
           f'{", with the /chosen darwinboot adoption placeholders" if a.memory_adoption else ""}'
+          f'{", with /chosen/piano-touch-calibration" if a.touch_cal_bin else ""}'
           f'{", with per-unit identity (" + ", ".join(injected) + ")" if injected else ""}')
 
 

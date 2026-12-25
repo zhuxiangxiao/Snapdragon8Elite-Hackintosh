@@ -1,0 +1,201 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Read-only device inspection, power/RAM/slot telemetry, and sdam@7100 helper.
+
+set -eu
+
+SYS_ROOT=${PIANO_SYS_ROOT:-/sys}
+PROC_ROOT=${PIANO_PROC_ROOT:-/proc}
+DEV_ROOT=${PIANO_DEV_ROOT:-/dev}
+SDAM_OFF=73
+
+usage() {
+    cat <<'EOF'
+Usage:
+  device info [--json]
+  device ro <block_dev>
+  device partlabel <name>
+  device battery
+  device ram
+  device preflight
+  device sdam-path
+  device sdam-show
+EOF
+}
+
+sdam_nvmem_path() {
+    if [ -n "${PIANO_BOOTFLAG_NVMEM:-}" ]; then
+        printf '%s\n' "$PIANO_BOOTFLAG_NVMEM"
+        return 0
+    fi
+    for d in "$SYS_ROOT"/bus/nvmem/devices/*; do
+        [ -e "$d" ] || continue
+        target=$(readlink -f "$d/of_node" 2>/dev/null || true)
+        case "$target" in
+            *sdam@7100)
+                printf '%s/nvmem\n' "$d"
+                return 0 ;;
+        esac
+    done
+    return 1
+}
+
+sdam_read_byte() {
+    f=$(sdam_nvmem_path) || return 1
+    [ -f "$f" ] || return 1
+    val=$({ dd if="$f" bs=1 skip="$SDAM_OFF" count=1 2>/dev/null || printf 'XX'; } | od -An -tu1 | tr -d ' \n')
+    case "$val" in
+        [0-9]*) [ "$val" -le 255 ] && printf '%s\n' "$val" && return 0 ;;
+    esac
+    return 1
+}
+
+read_battery() {
+    cap=-1
+    ac=0
+    for ps in "$SYS_ROOT"/class/power_supply/*; do
+        [ -d "$ps" ] || continue
+        if [ -f "$ps/capacity" ] && [ "$cap" -lt 0 ]; then
+            c=$(cat "$ps/capacity" 2>/dev/null | tr -dc '0-9')
+            [ -n "$c" ] && cap=$c
+        fi
+        if [ -f "$ps/online" ]; then
+            on=$(cat "$ps/online" 2>/dev/null | tr -dc '0-9')
+            [ "$on" = "1" ] && ac=1
+        fi
+        if [ -f "$ps/status" ]; then
+            st=$(cat "$ps/status" 2>/dev/null || true)
+            case "$st" in
+                Charging|Full) ac=1 ;;
+            esac
+        fi
+    done
+    printf '%s %s\n' "$cap" "$ac"
+}
+
+read_ram_bytes() {
+    if [ -f "$PROC_ROOT/meminfo" ]; then
+        kb=$(awk '/^MemTotal:/ {print $2; exit}' "$PROC_ROOT/meminfo" 2>/dev/null || echo 0)
+        echo $((kb * 1024))
+    else
+        echo 0
+    fi
+}
+
+read_cmdline_kv() {
+    key=$1
+    if [ -f "$PROC_ROOT/cmdline" ]; then
+        tr ' ' '\n' <"$PROC_ROOT/cmdline" | awk -F= -v k="$key" '$1 == k {print $2; exit}'
+    fi
+}
+
+cmd_info() {
+    json_mode=0
+    [ "${1:-}" = "--json" ] && json_mode=1
+    bat=$(read_battery)
+    cap=${bat%% *}
+    ac=${bat##* }
+    ram_bytes=$(read_ram_bytes)
+    ram_gb=$(((ram_bytes + (1024 * 1024 * 1024 - 1)) / (1024 * 1024 * 1024)))
+    if [ "$ram_gb" -le 8 ]; then ram_sku=8
+    elif [ "$ram_gb" -le 12 ]; then ram_sku=12
+    elif [ "$ram_gb" -le 16 ]; then ram_sku=16
+    else ram_sku=24
+    fi
+    slot=$(read_cmdline_kv "androidboot.slot_suffix" || true)
+    [ -z "$slot" ] && slot=$(read_cmdline_kv "androidboot.slot" || true)
+    slot=${slot#_}
+    unlocked=$(read_cmdline_kv "androidboot.verifiedbootstate" || true)
+    flash_lock=$(read_cmdline_kv "androidboot.flash.locked" || true)
+    if [ "$unlocked" = "orange" ] || [ "$flash_lock" = "0" ]; then
+        unlocked_state="yes"
+    else
+        unlocked_state="unknown"
+    fi
+    sda_ro=-1
+    [ -f "$SYS_ROOT/block/sda/ro" ] && sda_ro=$(cat "$SYS_ROOT/block/sda/ro" 2>/dev/null | tr -dc '0-9')
+    sdam_val=-1
+    sdam_val=$(sdam_read_byte 2>/dev/null || echo -1)
+
+    if [ "$json_mode" -eq 1 ]; then
+        printf '{"ram_bytes": %s, "ram_sku_gb": %s, "battery_pct": %s, "ac_online": %s, "current_slot": "%s", "unlocked": "%s", "sda_ro": %s, "sdam_bootflag": %s}\n' \
+            "$ram_bytes" "$ram_sku" "$cap" "$ac" "$slot" "$unlocked_state" "${sda_ro:- -1}" "$sdam_val"
+    else
+        printf 'ram=%sB (~%sGB SKU) battery=%s%% ac=%s slot=%s unlocked=%s sda_ro=%s sdam_flag=%s\n' \
+            "$ram_bytes" "$ram_sku" "$cap" "$ac" "${slot:-unknown}" "$unlocked_state" "$sda_ro" "$sdam_val"
+    fi
+}
+
+cmd_ro() {
+    dev=${1:-}
+    [ -n "$dev" ] || { echo "device ro: missing block device" >&2; return 2; }
+    blockdev --setro "$dev"
+    bname=${dev##*/}
+    if [ -f "$SYS_ROOT/block/$bname/ro" ]; then
+        ro=$(cat "$SYS_ROOT/block/$bname/ro" | tr -dc '0-9')
+        [ "$ro" = "1" ] || { echo "device ro: $dev did not report ro=1" >&2; return 1; }
+    fi
+}
+
+cmd_partlabel() {
+    name=${1:-}
+    [ -n "$name" ] || { echo "device partlabel: missing partition name" >&2; return 2; }
+    if [ -e "$DEV_ROOT/disk/by-partlabel/$name" ]; then
+        readlink -f "$DEV_ROOT/disk/by-partlabel/$name" 2>/dev/null || echo "$DEV_ROOT/disk/by-partlabel/$name"
+        return 0
+    fi
+    for uev in "$SYS_ROOT"/class/block/sd*/uevent; do
+        [ -f "$uev" ] || continue
+        pname=$(awk -F= '$1 == "PARTNAME" { print $2; exit }' "$uev" 2>/dev/null || true)
+        if [ "$pname" = "$name" ]; then
+            bdir=${uev%/uevent}
+            printf '%s/%s\n' "$DEV_ROOT" "${bdir##*/}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+cmd_preflight() {
+    bat=$(read_battery)
+    cap=${bat%% *}
+    ac=${bat##* }
+    slot=$(read_cmdline_kv "androidboot.slot_suffix" || true)
+    [ -z "$slot" ] && slot=$(read_cmdline_kv "androidboot.slot" || true)
+    slot=${slot#_}
+    ok=1
+    reasons=""
+    if [ -n "$slot" ] && [ "$slot" != "a" ]; then
+        ok=0
+        reasons="${reasons}slot=$slot (expected a); "
+    fi
+    if [ "$cap" -ge 0 ] && [ "$cap" -lt 30 ] && [ "$ac" -ne 1 ]; then
+        ok=0
+        reasons="${reasons}battery=${cap}% (<30% without AC); "
+    fi
+    if [ "$ok" -eq 1 ]; then
+        printf '{"ok": true, "slot": "%s", "battery_pct": %s, "ac_online": %s}\n' "${slot:-a}" "$cap" "$ac"
+        return 0
+    fi
+    printf '{"ok": false, "reason": "%s", "slot": "%s", "battery_pct": %s, "ac_online": %s}\n' "$reasons" "$slot" "$cap" "$ac"
+    return 1
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] || { usage >&2; exit 2; }
+shift
+case "$cmd" in
+    info) cmd_info "$@" ;;
+    ro) cmd_ro "$@" ;;
+    partlabel) cmd_partlabel "$@" ;;
+    battery) read_battery ;;
+    ram) read_ram_bytes ;;
+    preflight) cmd_preflight ;;
+    sdam-path) sdam_nvmem_path ;;
+    sdam-show)
+        val=$(sdam_read_byte) || { echo "device: cannot read sdam@7100" >&2; exit 1; }
+        printf '0x%02x (%s)\n' "$val" "$val"
+        ;;
+    -h|--help|help) usage ;;
+    *) echo "device: unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+esac

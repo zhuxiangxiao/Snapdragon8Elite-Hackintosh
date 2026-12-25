@@ -472,15 +472,18 @@ class DeployEspTests(unittest.TestCase):
             path.write_bytes(f'{role}-payload'.encode())
             self.payloads[role] = path
 
-    def base_args(self):
-        return ['--profile', self.profile,
+    def base_args(self, *, with_seed=False):
+        args = ['--profile', self.profile,
                 '--kc', self.payloads['kc'], '--adt', self.payloads['adt'],
-                '--trust', self.payloads['trust'], '--seed', self.payloads['seed']]
+                '--trust', self.payloads['trust']]
+        if with_seed:
+            args += ['--seed', self.payloads['seed']]
+        return args
 
     def test_dry_run_prints_the_plan(self):
-        r = run_deploy([*self.base_args(), '--root-part', 'linux_data', '--data-store-lba', '999', '--dry-run'])
+        r = run_deploy([*self.base_args(), '--root-part', 'linux_data', '--dry-run'])
         self.assertEqual(r.returncode, 0, r.stderr)
-        for token in ('native-ufs-root-part=linux_data', 'data-persist=2 data-store-lba=999',
+        for token in ('native-ufs-root-part=linux_data',
                       'id = "macos"', 'id = "android"', 'title = "HyperOS"', 'action = "android"',
                       'id = "fastboot"', 'title = "Reboot to Bootloader"', 'action = "fastboot"',
                       'timeout = 5', 'default = "macos"', 'connect_all = true',
@@ -488,6 +491,9 @@ class DeployEspTests(unittest.TestCase):
                       'splash_hold_ms = 0', 'autoload = false'):
             self.assertIn(token, r.stdout)
         self.assertNotIn('native-ufs-root-part=old', r.stdout)
+        self.assertNotIn('data-persist=', r.stdout)
+        self.assertNotIn('data-store-lba=', r.stdout)
+        self.assertNotIn('scratch-data.img', r.stdout)
         for banned in ('piano-multiboot', 'SKI-NIGHT'):
             self.assertNotIn(banned, r.stdout)
 
@@ -517,29 +523,92 @@ class DeployEspTests(unittest.TestCase):
         fw = self.firmware_dir()
         logo = self.base / 'logo.bmp'
         logo.write_bytes(b'BM-fixture')
-        r = run_deploy([*self.base_args(), '--esp-mount', esp, '--firmware-dir', fw,
-                        '--logo-bmp', logo, '--data-store-lba', '123456'])
+        r = run_deploy([*self.base_args(), '--esp-mount', esp, '--firmware-dir', fw, '--logo-bmp', logo])
         self.assertEqual(r.returncode, 0, r.stderr)
         for rel, data in sentinels.items():
             self.assertEqual((esp / rel).read_bytes(), data, f'{rel} was touched')
         for role, name in (('kc', 'kernel.macho'), ('adt', 'kernel.macho.adt'),
-                           ('trust', 'kernel.macho.trustcache'), ('seed', 'scratch-data.img')):
+                           ('trust', 'kernel.macho.trustcache')):
             dest = esp / 'EFI/UniXNU' / name
             self.assertTrue(dest.is_file(), name)
             self.assertEqual(dest.read_bytes(), self.payloads[role].read_bytes())
-        self.assertEqual((esp / 'EFI/UniXNU/Payloads/PianoAudio/fs19xx.fsm').read_bytes(), b'amp-firmware')
-        self.assertEqual((esp / 'EFI/UniXNU/Payloads/PianoVideo/video.bin').read_bytes(), b'video-firmware')
+        self.assertFalse((esp / 'EFI/UniXNU/scratch-data.img').exists())
+        self.assertEqual((esp / 'EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm').read_bytes(), b'amp-firmware')
+        self.assertEqual((esp / 'EFI/UniXNU/firmware/PianoVideo/video.bin').read_bytes(), b'video-firmware')
         self.assertEqual((esp / 'EFI/UniXNU/logo.bmp').read_bytes(), b'BM-fixture')
         toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
         for token in ('id = "macos"', 'id = "android"', 'id = "linux"', 'id = "fastboot"',
                       'path = "Linux-yz/vmlinuz"', 'dtb = "Linux-yz/vmlinuz.dtb"', 'root = "linux_data"',
-                      'logo_bmp = "logo.bmp"', 'data-persist=2 data-store-lba=123456',
-                      'native-ufs-root-part=macos'):
+                      'logo_bmp = "logo.bmp"', 'native-ufs-root-part=macos'):
             self.assertIn(token, toml)
+        self.assertNotIn('scratch-data.img', toml)
+        self.assertNotIn('data-persist=', toml)
+        self.assertNotIn('data-store-lba=', toml)
         self.assertNotIn('piano-multiboot', toml)
         backups = sorted((esp / 'EFI/UniXNU').glob('unixnu.toml.bak-*'))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), b'old toml\n')
+
+    def test_explicit_legacy_seed_and_lba_supported(self):
+        esp, _ = self.esp_fixture()
+        r = run_deploy([*self.base_args(with_seed=True), '--esp-mount', esp, '--data-store-lba', '123456'])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((esp / 'EFI/UniXNU/scratch-data.img').is_file())
+        toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        self.assertIn('initrd = "scratch-data.img"', toml)
+        self.assertIn('data-persist=2 data-store-lba=123456', toml)
+
+    def test_installer_autodetect_and_standalone_registration(self):
+        esp, _ = self.esp_fixture()
+        inst = esp / 'EFI/piano-installer'
+        inst.mkdir(parents=True)
+        (inst / 'Image').write_bytes(b'inst-kernel')
+        (inst / 'initramfs.img').write_bytes(b'inst-initrd')
+        (inst / 'piano.dtb').write_bytes(b'inst-dtb')
+        (inst / 'cmdline').write_text('console=tty0\n')
+
+        r = run_deploy([*self.base_args(), '--esp-mount', esp])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        for token in ('id = "installer"', 'title = "Piano Installer"', 'path = "../piano-installer/Image"',
+                      'initrd = "../piano-installer/initramfs.img"', 'dtb = "../piano-installer/piano.dtb"',
+                      'args = "console=tty0"'):
+            self.assertIn(token, toml)
+
+        (inst / 'cmdline').write_text('console=ttyMSM0\n')
+        r_dry = run_deploy(['--esp-mount', esp, '--installer-dir', inst, '--dry-run'])
+        self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertIn('console=ttyMSM0', r_dry.stdout)
+        self.assertEqual(toml, (esp / 'EFI/UniXNU/unixnu.toml').read_text())
+
+        r_up = run_deploy(['--esp-mount', esp, '--installer-dir', inst])
+        self.assertEqual(r_up.returncode, 0, r_up.stderr)
+        updated = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
+        self.assertEqual(updated.count('id = "installer"'), 1)
+        self.assertIn('args = "console=ttyMSM0"', updated)
+        self.assertIn('id = "macos"', updated)
+
+    def test_ram_dir_without_seed_sha256_uses_optional_seed(self):
+        ram_dir = self.base / 'ram_no_seed'
+        ram_dir.mkdir()
+        (ram_dir / 'build-A-bundled.json').write_text(json.dumps({
+            'images': {
+                'boot-piano-macos-ram-A-bundled.img': {
+                    'kc_sha256': hashlib.sha256(self.payloads['kc'].read_bytes()).hexdigest(),
+                    'adt_sha256': hashlib.sha256(self.payloads['adt'].read_bytes()).hexdigest(),
+                    'trust_sha256': hashlib.sha256(self.payloads['trust'].read_bytes()).hexdigest(),
+                    'seed_sha256': None,
+                },
+            },
+        }))
+        with mock.patch.object(deploy, 'RAM_CANDIDATES', {
+            'kc': (str(self.payloads['kc']),),
+            'adt': (str(self.payloads['adt']),),
+            'trust': (str(self.payloads['trust']),),
+            'seed': (str(self.payloads['seed']),),
+        }), mock.patch.object(deploy, 'D', Path('/')):
+            found = deploy.ram_dir_sources(ram_dir)
+        self.assertEqual(set(found.keys()), {'kc', 'adt', 'trust'})
 
     def test_keep_prev_rolls_back_the_previous_payload(self):
         esp, _ = self.esp_fixture()
@@ -554,6 +623,7 @@ class DeployEspTests(unittest.TestCase):
         toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
         self.assertIn('id = "macos-prev"', toml)
         self.assertIn('path = "Payloads/previous/kernel.macho"', toml)
+        self.assertNotIn('Payloads/previous/scratch-data.img', toml)
         third = run_deploy([*self.base_args(), '--esp-mount', esp])
         self.assertEqual(third.returncode, 0, third.stderr)
         third_toml = (esp / 'EFI/UniXNU/unixnu.toml').read_text()
@@ -1510,10 +1580,13 @@ class MultibootInstallerAndWizardTests(unittest.TestCase):
             path.write_bytes(f'{role}-payload'.encode())
             self.payloads[role] = path
 
-    def base_args(self):
-        return ['--profile', self.profile,
+    def base_args(self, *, with_seed=False):
+        args = ['--profile', self.profile,
                 '--kc', self.payloads['kc'], '--adt', self.payloads['adt'],
-                '--trust', self.payloads['trust'], '--seed', self.payloads['seed']]
+                '--trust', self.payloads['trust']]
+        if with_seed:
+            args += ['--seed', self.payloads['seed']]
+        return args
 
     def make_gpt_file(self, name, parts, total_gib, lba_bytes=4096):
         total_blocks = (total_gib * (1 << 30)) // lba_bytes
@@ -1592,7 +1665,7 @@ class MultibootInstallerAndWizardTests(unittest.TestCase):
             hit = deploy.find_ci_path(root, ('EFI', 'Microsoft', 'Boot', 'bootmgfw.efi'), require_file=True)
         self.assertIs(hit, target)
 
-    def test_gpt_file_auto_detects_sunuefi_root_and_lba(self):
+    def test_gpt_file_auto_detects_sunuefi_root_without_lba_by_default(self):
         esp = self.base / 'esp_sun'
         (esp / 'Linux').mkdir(parents=True)
         (esp / 'Linux/vmlinuz').write_bytes(b'kernel')
@@ -1603,14 +1676,19 @@ class MultibootInstallerAndWizardTests(unittest.TestCase):
             (2, 'sunuefi_root', 262244, 262244 + 8388607, LINUX_FS_GUID),
             (3, 'macos', 8650852, 8650852 + mac_blocks - 1, LINUX_FS_GUID),
         ], total_gib=512)
-        parsed = gpt_layout.read_gpt(gpt_path)
-        expected_lba = gpt_layout.plan_macos_layout(parsed)['data_store_lba']
         r = run_deploy([*self.base_args(), '--esp-mount', esp, '--gpt-file', gpt_path, '--dry-run'])
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn('native-ufs-root-part=macos', r.stdout)
-        self.assertIn(f'data-persist=2 data-store-lba={expected_lba}', r.stdout)
         self.assertIn('root = "sunuefi_root"', r.stdout)
-        self.assertIn(f'auto:gpt ({gpt_path})', r.stdout)
+        self.assertNotIn('data-persist=', r.stdout)
+        self.assertNotIn('data-store-lba=', r.stdout)
+
+        parsed = gpt_layout.read_gpt(gpt_path)
+        expected_lba = gpt_layout.plan_macos_layout(parsed)['data_store_lba']
+        r_seed = run_deploy([*self.base_args(with_seed=True), '--esp-mount', esp, '--gpt-file', gpt_path, '--dry-run'])
+        self.assertEqual(r_seed.returncode, 0, r_seed.stderr)
+        self.assertIn(f'data-persist=2 data-store-lba={expected_lba}', r_seed.stdout)
+        self.assertIn(f'auto:gpt ({gpt_path})', r_seed.stdout)
 
     def test_gpt_file_auto_detects_linux_rootfs_and_explicit_overrides(self):
         esp = self.base / 'esp_ubu'

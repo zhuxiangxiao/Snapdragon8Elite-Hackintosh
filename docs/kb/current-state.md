@@ -7,7 +7,7 @@ This file is the living overview. It always describes the current
 ## Project
 
 macOS (27.3 / 26C5035r userland on a 27.3 kext base) running natively on
-the Xiaomi Pad 8 Pro (SM8750, 24 GB / 1 TB, dual-DSI panel) via the
+the Xiaomi Pad 8 Pro (SM8750, 8/12/16/24 GB SKUs, dual-DSI panel) via the
 UniXNU bootloader, published as the open monorepo
 `mccding/Snapdragon8Elite-Hackintosh`. Upstream projects are attribution
 references only; everything compiled is first-party.
@@ -16,26 +16,55 @@ references only; everything compiled is first-party.
 
 | Area | Path |
 |---|---|
-| Kernel extensions | `k27/` |
-| Drivers (camera, DPU, GPU sysctls, SMC, USB, Bluetooth, touch, sensors) | `drivers/` |
+| Kernel extensions & patches | `k27/` |
+| Drivers (camera, DPU, GPU sysctls, SMC, USB, Bluetooth, touch, sensors, UFS) | `drivers/` |
 | Metal user-space driver | `metal-v2/` |
-| Userland tools and agents | `tooling/native/`, `tooling/userland/` |
+| On-device installer initramfs & LVGL touch UI | `boot/installer/`, `boot/installer/ui/` |
+| External dependency lockfiles | `pins/` (`installer.lock.toml`, `installer-ui.lock.toml`) |
+| Userland tools, APFS tools & installer backend | `tooling/native/`, `tooling/userland/`, `tooling/apfs-tools/`, `tooling/installer/` |
 | Build and staging | `tooling/k27/`, `tooling/bootimg/`, `tooling/native/*/build-*.sh` |
 | Boot profiles | `configs/profiles/` (active: `piano-120hz-v2.toml`) |
-| Gates and checks | `tools/` (`check-kc-gates.py`, `check-oss-parity.py`, `repro-check.py`, `check-oss-buildability.py`, `check-kb-sync.py`) |
+| Gates, packagers and checks | `tools/` (`installer-build`, `installer-pack`, `check-kc-gates.py`, `check-oss-parity.py`, `repro-check.py`, `check-oss-buildability.py`, `check-kb-sync.py`) |
 
 ## Active build contract
 
-- All compilation happens on the Debian Linux build host through the
-  cross chain (`SDK`/`CC`/`LD`/`SIGNER` overrides,
-  `-target arm64e-apple-macos14.0`); the editing station never compiles.
-- Boot images: RAM-only temporary boot, never slot flash; 120 Hz
-  single-mode profile (`piano-dpu-modes=120`, `piano-dpu-hwcursor=0`);
-  `data-persist=2`; `piano-smc=2`;
-  `k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd`.
-- Every image passes `python3 tools/check-kc-gates.py` 6/6 before boot;
-  every push passes the zero-leak scan, `repro-check.py --public`, and
-  `check-oss-parity.py`.
+- All compilation, KC linking, Mach-O 4K signing, and image packaging happen
+  on the Debian Linux build host or CI container through the cross chain
+  (`SDK`/`CC`/`LD`/`SIGNER` overrides, `-target arm64e-apple-macos14.0`,
+  `sign_macho_4k.py`); the editing station never compiles.
+- Boot profile (`configs/profiles/piano-120hz-v2.toml`): 120 Hz single-mode
+  (`piano-dpu-modes=120`, `piano-dpu-hwcursor=0`, `piano-smc=2`,
+  `k27-deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/watchdogd`),
+  with `/memory@8c0000000` ADT adoption (`--ram-gb {8,12,16,24}`,
+  `--iomem-file`, `--memory-adoption`) and SKU-scaled GPU/VM caps.
+- **Native APFS Volume Group (M1)**: `NativeUfs` directly publishes the
+  `macos` APFS container (`NXSB` at offset `0x20`, raw or inner-GPT)
+  read-write (`PianoSystem` role `S` + `Data` role `D`, `vfs.generic.apfs.rosp=2`).
+  `NativeRamBlock` is retired from `configs/k27-native-kexts.txt` (`30 -> 29`
+  default bundles; reference sources kept in `drivers/NativeRamBlock/`), and
+  the 6 Data-store boot-args (`data-persist`, `data-store-lba`,
+  `data-volatile-mib`, `data-volatile-reserve-mib`, `data-store-concurrent`,
+  `data-store-write-back`) are retired from profiles and `unixnu.toml`.
+- **Runtime Firmware Decoupling (M0)**: `PianoTouch` (`novatek_nt36532_piano_fw_{boe,csot}.bin`
+  + ADT `/chosen/piano-touch-calibration` `PTCHCAL1`, preserving `TOUCH-002`
+  and `kUnitCalibration` fallback), `PianoKeyboard` (`MCU_Upgrade.bin` with
+  non-blocking read-only fallback), and `PianoA830`
+  (`gen80000_{gmu.bin,sqe.fw,aqe.fw,zap.mbn}`) load firmware at runtime from
+  `EFI/UniXNU/firmware/<Kext>/<file>` via `piano_fw_load_any()` and
+  `PianoEspFind.h` (`macos_esp` -> `esp` -> `sunuefi_esp` -> GPT EFI System
+  Partition GUID `{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}`).
+- **Boot & slot boundary**: Developer test boots remain RAM-only via
+  `fastboot boot` (never `fastboot flash`). End-user on-device installation
+  boots `installer.img` via `fastboot boot` (or `EFI/piano-installer/` via
+  `boot/installer/piano-self-image`), protects `windows` (#37), Android, and
+  Linux partitions, backs up stock GPTs + `boot_a`/`init_boot_a`/`vendor_boot_a`,
+  and writes combined `boot_a` self-signed with RSA-4096 AVB (`<= 95 MiB`
+  `UNSIGNED_LIMIT`, GPT slot A flag `0x7F`, `restore-android` recovery).
+- Every KC/ESP passes `python3 tools/check-kc-gates.py` 6/6 (`--oss-mode` /
+  `--esp-dir` supported) before boot; every push passes
+  `privacy-scan.py --diff <base>`, `repro-check.py --public`,
+  `check-oss-parity.py`, `check-oss-buildability.py --ref HEAD`, and
+  `check-kb-sync.py`.
 
 ## In progress
 
@@ -56,6 +85,40 @@ references only; everything compiled is first-party.
   IOHIDEventService` + `CoreBrightness`), and `CAM-003` (zero-click OOB
   offline-baked camera `sysext-seed` + `PianoCameraCapture` static
   TrustCache).
+- **On-device zero-PC `installer.img` & APFS Volume Group (`installer_img_feasibility`)**:
+  - **M0 (Runtime firmware decoupling)**: Decoupled `PianoTouch`,
+    `PianoKeyboard`, and `PianoA830` to `EFI/UniXNU/firmware/`, added
+    multi-version SHA-256 whitelist loader `piano_fw_load_any()`,
+    `PianoEspFind.h`, `tooling/persist/firmware.py` multi-pin support, and
+    Gate 3 `--oss-mode` + standalone `--esp-dir` verification in
+    `tools/check-kc-gates.py`.
+  - **M1 (Native APFS Volume Group)**: `NativeUfs` RW `NXSB` publication +
+    async write engine & `doUnmap`, `NativeRamBlock` + 6 boot-arg retirement
+    (`29` bundles), `--ram-gb` / `--iomem-file` / `--memory-adoption` ADT
+    shrink, Linux 7.4 `tooling/apfs-tools/` (`apfsprogs` + `apfs.ko` +
+    `apfs-add-volumes.py` + `grow-data-store.py`).
+  - **M2 (`installer.img`)**: `pins/installer.lock.toml`,
+    `tools/installer-build` (`<= 96 MiB` Android v2 image + binary probe),
+    and `boot/installer/` (`init` with RO `/dev/sda` lock, Gunyah watchdog
+    kicker, UCSI-gated CDC-ACM `/dev/ttyGS0`, RO `extract-stock.py`,
+    `piano-net`, `piano-self-image`).
+  - **M3 (Dual-mode GPT & `boot_a` slot)**: `tooling/installer/` (`layout.py`
+    Mode A presets / Mode B `windows`-safe RO lock, `boot_slot.py` +
+    `avbtool.py 1.3.0` RSA-4096 `boot_a` + `0x7F` + `restore-android`,
+    `identity.py`, `transport.py`, `tablet.py`, `piano-setup`).
+  - **M4 (OSS Release packager & two-stage staging)**: `tools/installer-pack`
+    (precompiled 4K-signed userland, `UEFI_BOOT` v4, `selector.bin`, KC
+    scripts) and two-stage `macos` disk staging (`stage_release.py`,
+    `patch_userland.py`).
+  - **M5 (Bilingual LVGL touch UI)**: `pins/installer-ui.lock.toml` and
+    `boot/installer/ui/` (`drm` & `--host` headless regression suite,
+    Volume+/- + Power + keyboard/mouse + ACM fallback). See
+    `runbooks/installer-img.md`.
+  - *Build-host & tablet gate status*: Local host tests and static OSS gates
+    pass; target-host execution on `piano-debian` (`installer-build`,
+    `installer-pack`, `apfs-tools` loopback, and real KC 6/6 gates) is
+    deferred until `piano-debian` is online, and real-tablet `boot_a` /
+    partition writes remain gated on explicit user authorization.
 - Pure glibc-Linux is the sole host build and install path (`BUILD-003` /
   `BUILD-005`): all 16 legacy macOS-only host scripts have been removed
   and replaced by `install-host-deps.sh`, `extract-macos-sdk.py`,
@@ -86,7 +149,7 @@ for repeatable procedures are in `runbooks/`.
 ## Verification stack (all pure Python, no compilation)
 
 1. `python3 -m unittest discover -s tools/tests -q` — tool and gate unit tests.
-2. `python3 tools/check-kc-gates.py [--ram-img … --baseline-img …]` — image gates.
+2. `python3 tools/check-kc-gates.py [--ram-img … --baseline-img … | --esp-dir …]` — image/ESP gates.
 3. `python3 tools/check-oss-parity.py` — repo hygiene and source existence.
 4. `python3 tools/repro-check.py --public` — public-source hash pins.
 5. `python3 scripts/ci/privacy-scan.py --diff <base>` +

@@ -1259,14 +1259,21 @@ IOReturn validateBoard(const Adreno830Board *board,Adreno830Failure *failure)
         return refuse(failure,A830S0StepKnobs,A830ReasonArgument,Adreno830KnobDcvsMin,knobs.dcvs_min_mhz,knobs.dcvs_max_mhz);
     if(!knobs.actlr)return refuse(failure,A830S0StepKnobs,A830ReasonArgument,Adreno830KnobActlr,knobs.actlr,1);
     if(knobs.ttarget<50)return refuse(failure,A830S0StepKnobs,A830ReasonArgument,Adreno830KnobTtarget,knobs.ttarget,50);
-    /* Each embedded image must be the pinned one: a missing image (the weak zero-length default) or a different build of
-     * the firmware stops here, before any of it reaches the GMU or the CP. */
+    /* Each image (loaded from ESP at runtime or embedded) must be pinned and non-placeholder: a missing image (weak
+     * zero-length default), all-zero/empty SHA-256 placeholder, or wrong digest stops here before GMU/CP/TZ. */
+    static const uint8_t zeroHash[32]={};
+    static const uint8_t emptyHash[32]={
+        0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,
+        0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55};
     for(unsigned i=0;i<sizeof Adreno830BoardFirmware/sizeof Adreno830BoardFirmware[0];++i) {
         const Adreno830Firmware &image=board->*Adreno830BoardFirmware[i];
         NativeAdrenoFirmwareRules rules={image.length,{}};
         memcpy(rules.sha256,image.sha256,sizeof rules.sha256);
         NativeAdrenoFirmwareView view;
-        const IOReturn result=NativeAdrenoFirmware::validate(image.bytes,image.length,&rules,&view);
+        const bool placeholder=!memcmp(rules.sha256,zeroHash,sizeof zeroHash) ||
+                                !memcmp(rules.sha256,emptyHash,sizeof emptyHash);
+        const IOReturn result=placeholder?kIOReturnBadArgument:
+            NativeAdrenoFirmware::validate(image.bytes,image.length,&rules,&view);
         if(result!=kIOReturnSuccess) {
             adreno830_status.aux[0]|=A830S0FirmwareChecked;
             return refuse(failure,uint16_t(A830S0StepFirmware+i),A830ReasonFirmware,i,image.length,

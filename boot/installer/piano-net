@@ -1,0 +1,239 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Minimal Wi-Fi + DHCP + HTTP proxy + HTTP Date clock-sync helper for installer.img.
+# Uses wpa_supplicant + udhcpc (HTTP_PROXY/HTTPS_PROXY only, no SOCKS).
+
+set -eu
+
+RUN_DIR=${PIANO_NET_RUN_DIR:-/run/piano/net}
+IFACE=${PIANO_NET_IFACE:-wlan0}
+PROXY_ENV_FILE="$RUN_DIR/proxy.env"
+WPA_CONF="$RUN_DIR/wpa_supplicant.conf"
+WPA_PID="$RUN_DIR/wpa_supplicant.pid"
+UDHCPC_PID="$RUN_DIR/udhcpc.pid"
+TIME_SYNC_URL=${PIANO_TIME_SYNC_URL:-https://swscan.apple.com/}
+
+usage() {
+    cat <<'EOF'
+Usage:
+  piano-net scan [--iface wlan0]
+  piano-net connect --ssid <SSID> [--psk <PSK>] [--proxy <URL>] [--iface wlan0] [--no-time-sync]
+  piano-net sync-time [--url <URL>] [--proxy <URL>] [--dry-run]
+  piano-net status [--iface wlan0]
+  piano-net disconnect [--iface wlan0]
+EOF
+}
+
+validate_proxy() {
+    proxy_url=$1
+    [ -n "$proxy_url" ] || return 0
+    case "$proxy_url" in
+        http://*|https://*) return 0 ;;
+        socks*|SOCKS*)
+            echo "piano-net: SOCKS proxies are unsupported; use http:// or https://" >&2
+            return 1 ;;
+        *)
+            echo "piano-net: invalid proxy URL (expected http:// or https://): $proxy_url" >&2
+            return 1 ;;
+    esac
+}
+
+stop_daemons() {
+    for pidf in "$UDHCPC_PID" "$WPA_PID"; do
+        if [ -f "$pidf" ]; then
+            pid=$(cat "$pidf" 2>/dev/null || true)
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null || true
+            fi
+            rm -f "$pidf"
+        fi
+    done
+}
+
+cmd_scan() {
+    iface=$IFACE
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --iface) iface=$2; shift 2 ;;
+            *) echo "piano-net scan: unknown arg $1" >&2; return 2 ;;
+        esac
+    done
+    ip link set "$iface" up 2>/dev/null || ifconfig "$iface" up 2>/dev/null || true
+    if command -v wpa_cli >/dev/null 2>&1 && [ -S "/var/run/wpa_supplicant/$iface" ]; then
+        wpa_cli -i "$iface" scan >/dev/null 2>&1 || true
+        sleep 2
+        wpa_cli -i "$iface" scan_results
+    elif command -v iw >/dev/null 2>&1; then
+        iw dev "$iface" scan | awk '/SSID:/ {sub(/^.*SSID: /, ""); print}'
+    else
+        echo "piano-net: neither wpa_cli nor iw available for scan" >&2
+        return 1
+    fi
+}
+
+cmd_sync_time() {
+    url=$TIME_SYNC_URL
+    proxy=${HTTPS_PROXY:-${HTTP_PROXY:-}}
+    dry_run=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --url) url=$2; shift 2 ;;
+            --proxy) proxy=$2; shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
+            *) echo "piano-net sync-time: unknown arg $1" >&2; return 2 ;;
+        esac
+    done
+    validate_proxy "$proxy"
+    if [ -z "$proxy" ] && [ -f "$PROXY_ENV_FILE" ]; then
+        # shellcheck disable=SC1090
+        . "$PROXY_ENV_FILE"
+        proxy=${HTTPS_PROXY:-${HTTP_PROXY:-}}
+    fi
+    if [ "$dry_run" -eq 1 ]; then
+        printf '{"dry_run": true, "url": "%s", "proxy": "%s"}\n' "$url" "$proxy"
+        return 0
+    fi
+
+    iso_utc=$(python3 - "$url" "$proxy" <<'PY'
+import email.utils, os, sys, urllib.request
+url = sys.argv[1]
+proxy = sys.argv[2]
+handlers = []
+if proxy:
+    handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+opener = urllib.request.build_opener(*handlers)
+req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "piano-installer/1.0"})
+try:
+    with opener.open(req, timeout=10) as resp:
+        date_hdr = resp.headers.get("Date")
+except Exception:
+    # Fall back to HTTP if TLS failed due to skewed epoch clock
+    fallback_url = url.replace("https://", "http://", 1)
+    req2 = urllib.request.Request(fallback_url, method="HEAD", headers={"User-Agent": "piano-installer/1.0"})
+    with opener.open(req2, timeout=10) as resp:
+        date_hdr = resp.headers.get("Date")
+if not date_hdr:
+    raise SystemExit(1)
+dt = email.utils.parsedate_to_datetime(date_hdr)
+print(dt.strftime("%Y-%m-%d %H:%M:%S"))
+PY
+    )
+    if [ -z "$iso_utc" ]; then
+        echo "piano-net: failed to retrieve HTTP Date from $url" >&2
+        return 1
+    fi
+    date -u -s "$iso_utc" >/dev/null
+    echo "piano-net: synchronized UTC clock to $iso_utc"
+}
+
+cmd_connect() {
+    iface=$IFACE
+    ssid=""
+    psk=""
+    proxy=""
+    sync_time=1
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --iface) iface=$2; shift 2 ;;
+            --ssid) ssid=$2; shift 2 ;;
+            --psk) psk=$2; shift 2 ;;
+            --proxy) proxy=$2; shift 2 ;;
+            --no-time-sync) sync_time=0; shift ;;
+            *) echo "piano-net connect: unknown arg $1" >&2; return 2 ;;
+        esac
+    done
+    [ -n "$ssid" ] || { echo "piano-net connect: --ssid is required" >&2; return 2; }
+    validate_proxy "$proxy"
+
+    mkdir -p "$RUN_DIR"
+    chmod 0700 "$RUN_DIR"
+    stop_daemons
+
+    if [ -n "$proxy" ]; then
+        cat >"$PROXY_ENV_FILE" <<EOF
+export HTTP_PROXY="$proxy"
+export HTTPS_PROXY="$proxy"
+export http_proxy="$proxy"
+export https_proxy="$proxy"
+EOF
+    else
+        rm -f "$PROXY_ENV_FILE"
+    fi
+
+    python3 - "$ssid" "$psk" "$WPA_CONF" <<'PY'
+import os, sys
+ssid, psk, out = sys.argv[1], sys.argv[2], sys.argv[3]
+def q(s: str) -> str:
+    return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+lines = [
+    "ctrl_interface=/var/run/wpa_supplicant",
+    "update_config=0",
+    "network={",
+    f"    ssid={q(ssid)}",
+]
+if psk:
+    lines.append(f"    psk={q(psk)}")
+else:
+    lines.append("    key_mgmt=NONE")
+lines.append("}")
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+
+    ip link set "$iface" up 2>/dev/null || ifconfig "$iface" up 2>/dev/null || true
+    wpa_supplicant -B -i "$iface" -c "$WPA_CONF" -P "$WPA_PID"
+    udhcpc -i "$iface" -p "$UDHCPC_PID" -n -q -t 10
+
+    if [ "$sync_time" -eq 1 ]; then
+        cmd_sync_time --proxy "$proxy" || echo "piano-net: WARN time sync skipped" >&2
+    fi
+}
+
+cmd_status() {
+    iface=$IFACE
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --iface) iface=$2; shift 2 ;;
+            *) echo "piano-net status: unknown arg $1" >&2; return 2 ;;
+        esac
+    done
+    ip_addr=""
+    if command -v ip >/dev/null 2>&1; then
+        ip_addr=$(ip -4 addr show dev "$iface" 2>/dev/null | awk '/inet / {print $2; exit}')
+    fi
+    proxy=""
+    if [ -f "$PROXY_ENV_FILE" ]; then
+        # shellcheck disable=SC1090
+        . "$PROXY_ENV_FILE"
+        proxy=${HTTPS_PROXY:-${HTTP_PROXY:-}}
+    fi
+    printf '{"iface": "%s", "ip": "%s", "proxy": "%s", "utc": "%s"}\n' \
+        "$iface" "$ip_addr" "$proxy" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+}
+
+cmd_disconnect() {
+    iface=$IFACE
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --iface) iface=$2; shift 2 ;;
+            *) echo "piano-net disconnect: unknown arg $1" >&2; return 2 ;;
+        esac
+    done
+    stop_daemons
+    rm -f "$WPA_CONF" "$PROXY_ENV_FILE"
+    ip addr flush dev "$iface" 2>/dev/null || true
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] || { usage >&2; exit 2; }
+shift
+case "$cmd" in
+    scan) cmd_scan "$@" ;;
+    connect) cmd_connect "$@" ;;
+    sync-time) cmd_sync_time "$@" ;;
+    status) cmd_status "$@" ;;
+    disconnect) cmd_disconnect "$@" ;;
+    -h|--help|help) usage ;;
+    *) echo "piano-net: unknown command: $cmd" >&2; usage >&2; exit 2 ;;
+esac

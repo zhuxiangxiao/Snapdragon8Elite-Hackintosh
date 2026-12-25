@@ -12,7 +12,62 @@ except ModuleNotFoundError:
         from pip._vendor import tomli as tomllib
 
 MANAGED = {"piano-boot-args", "sheng-smp"}
-FORBIDDEN = re.compile(r"^(?:piano-reset-after|droidvm-disable-jobs|data-store-lba)(?:=|$)")
+RETIRED_RAMBLOCK_ARGS = (
+    "data-persist",
+    "data-store-lba",
+    "data-volatile-mib",
+    "data-volatile-reserve-mib",
+    "data-store-concurrent",
+    "data-store-write-back",
+)
+FORBIDDEN = re.compile(
+    r"^(?:piano-reset-after|droidvm-disable-jobs|"
+    + "|".join(re.escape(x) for x in RETIRED_RAMBLOCK_ARGS)
+    + r")(?:=|$)"
+)
+
+# Per-SKU RAM tier policy: caps GPU per-process budget and VM compressor pool on
+# lower-memory SKUs while leaving 16 GiB+ headroom generous.
+RAM_TIER_POLICIES = {
+    8: {
+        "piano-ram-gb": 8,
+        "piano-gpu-mem-proc-cap-mib": 2048,
+        "vm_compression_limit": 786432,
+    },
+    12: {
+        "piano-ram-gb": 12,
+        "piano-gpu-mem-proc-cap-mib": 3072,
+        "vm_compression_limit": 1048576,
+    },
+    16: {
+        "piano-ram-gb": 16,
+        "piano-gpu-mem-proc-cap-mib": 4096,
+        "vm_compression_limit": 1572864,
+    },
+    24: {
+        "piano-ram-gb": 24,
+        "piano-gpu-mem-proc-cap-mib": 5632,
+        "vm_compression_limit": 1572864,
+    },
+}
+
+
+def ram_tier_boot_args(ram_gb):
+    """Return boot-arg tokens scaling GPU and VM compressor budgets for `ram_gb`."""
+    try:
+        gb = int(ram_gb)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"unsupported RAM tier {ram_gb!r}; expected one of {sorted(RAM_TIER_POLICIES)}") from exc
+    if gb not in RAM_TIER_POLICIES:
+        raise ValueError(f"unsupported RAM tier {gb}; expected one of {sorted(RAM_TIER_POLICIES)}")
+    policy = RAM_TIER_POLICIES[gb]
+    return [f"{k}={v}" for k, v in policy.items()]
+
+
+def apply_ram_tier(args, ram_gb):
+    """Merge RAM-tier boot-arg scaling overrides into `args`."""
+    return merge_args(args, ram_tier_boot_args(ram_gb))
+
 
 def load_profile(path, environ=None):
     environ = environ or {}
@@ -23,28 +78,10 @@ def load_profile(path, environ=None):
     if data.get("refresh_hz") != 120 or "piano-dpu-modes=120" not in args:
         raise ValueError(f"{path}: only a 120 Hz profile is accepted")
     if any(FORBIDDEN.match(x) for x in args):
-        raise ValueError(f"{path}: contains a forbidden or machine-specific argument")
-    if sum(x.startswith("data-persist=") for x in args) > 1:
-        raise ValueError(f"{path}: data-persist may appear once")
-    if not any(x.startswith("data-persist=") for x in args):
-        args.append("data-persist=2")
-    if any(x.startswith("data-store-lba=") for x in args):
-        raise ValueError(f"{path}: data-store-lba must come from the build environment")
-    # The LBA is the persistent Data store's window: required only when the image actually
-    # opens one -- a macos root (the profile's own, not overridden by PIANO_EXTRA_ARGS) with a
-    # persistent data-persist. PIANO_DATA_PERSIST=0 is a volatile RAM test that opens no store,
-    # so it neither demands the LBA nor gets a data-store-lba= token (docs/data-store.md).
-    has_macos_root = any(x.startswith("native-ufs-root-part=macos") for x in args)
-    for token in (environ.get("PIANO_EXTRA_ARGS") or "").split():
-        if token.startswith("native-ufs-root-part="):
-            has_macos_root = token.split("=", 1)[1] == "macos"
-    volatile = (environ.get("PIANO_DATA_PERSIST") or "").strip() == "0"
-    if has_macos_root and not volatile:
-        lba = environ.get("PIANO_DATA_STORE_LBA", "").strip()
-        if not lba.isdigit() or int(lba) <= 0:
-            raise ValueError("PIANO_DATA_STORE_LBA must supply this device and seed’s Data store window start LBA "
-                             "(the macos partition end minus the reserve blocks and the store blocks)")
-        args.append(f"data-store-lba={lba}")
+        raise ValueError(f"{path}: contains a forbidden, retired NativeRamBlock, or machine-specific argument")
+    ram_gb = (environ.get("PIANO_RAM_GB") or "").strip()
+    if ram_gb:
+        args = apply_ram_tier(args, ram_gb)
     country = environ.get("PIANO_WIFI_COUNTRY", "").strip()
     if country:
         if not re.fullmatch(r"[A-Z]{2}", country):

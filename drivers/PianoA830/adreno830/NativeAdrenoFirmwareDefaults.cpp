@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
-/* Empty weak defaults for the four embedded gen80000 images (ARCHITECTURE 2.2, 3.1). The kernel is linked statically, where
- * an undefined weak reference is an error, so an image without the board's firmware archive still needs a definition. The
- * device repository's strong definitions (build-pagani-gpu.py appends them to libAdreno830.a) replace these. A zero length
- * is refused by NativeAdrenoFirmware::validate in S0, so nothing reaches the GMU, the CP or TrustZone without real firmware:
+/* Empty weak defaults for the four gen80000 images (ARCHITECTURE 2.2, 3.1). In runtime ESP-loading mode (OSS build), the board
+ * loads the images from EFI/UniXNU/firmware/PianoA830/ via PianoFirmware into Adreno830Board before adreno830_start(). When
+ * embedded firmware is linked, strong definitions override these weak symbols. If neither runtime ESP firmware nor embedded
+ * images are present, length remains 0 and NativeAdrenoFirmware::validate in S0 refuses before anything reaches GMU/CP/TZ:
  *   native_adreno_firmware_image      gen80000_gmu.bin
  *   native_adreno_sqe_firmware_image  gen80000_sqe.fw
  *   native_adreno_aqe_firmware_image  gen80000_aqe.fw

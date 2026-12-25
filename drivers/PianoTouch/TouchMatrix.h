@@ -52,6 +52,39 @@ struct Calibration {
 };
 constexpr int32_t kUnits = 10, kCoordinateReduce = 25, kVendorBoe = 26, kVendorCsot = 4;
 
+// ADT /chosen/piano-touch-calibration binary blob (452 bytes, little-endian, IEEE CRC-32 over the first 448 bytes).
+// Allows per-unit panel calibration to be injected by the bootloader/installer without recompiling PianoTouch.
+struct __attribute__((packed)) PianoTouchAdtCal {
+  char magic[8];                       // "PTCHCAL1"
+  uint32_t version;                    // 1
+  uint32_t flags;                      // 0
+  int32_t rowMap[40];
+  int32_t columnMap[60];
+  int32_t rowMaximum;
+  int32_t columnMaximum;
+  int32_t edgeBase;
+  int32_t edgeSize;
+  int32_t edgeGain;
+  int32_t projectVendorId;
+  int32_t invertY;
+  int32_t invertYOverride;             // -1 default, 0 force false, 1 force true
+  uint32_t crc32;                      // IEEE 802.3 CRC-32 over bytes 0..447
+};
+static_assert(sizeof(PianoTouchAdtCal) == 452, "PianoTouchAdtCal must be 452 bytes");
+
+inline uint32_t adtCalCrc32(const void *data, size_t len)
+{
+  const uint8_t *p = static_cast<const uint8_t *>(data);
+  uint32_t crc = 0xffffffffu;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= p[i];
+    for (int b = 0; b < 8; ++b) {
+      crc = (crc & 1u) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
+    }
+  }
+  return crc ^ 0xffffffffu;
+}
+
 // piano-thp's Calibration::validate: maxima in 1..32767, strictly increasing maps inside them, edge sanity.
 inline bool calibrationValid(const Calibration &c)
 {
@@ -66,6 +99,38 @@ inline bool calibrationValid(const Calibration &c)
   };
   return axis(c.rowMap, 40, c.rowMaximum) && axis(c.columnMap, 60, c.columnMaximum) && c.edgeBase > 0 && c.edgeSize > 0 &&
          c.edgeGain >= 0 && int64_t(c.edgeSize) * 2 < (c.rowMaximum < c.columnMaximum ? c.rowMaximum : c.columnMaximum);
+}
+
+// Parse & verify a 452-byte /chosen/piano-touch-calibration (PTCHCAL1) ADT blob.
+// Does not mutate `out` or `invertYOverride` on failure.
+inline bool parseTouchAdtCal(const void *data, size_t len, Calibration &out, int32_t &invertYOverride)
+{
+  if (!data || len != sizeof(PianoTouchAdtCal)) return false;
+  PianoTouchAdtCal blob;
+  for (size_t i = 0; i < sizeof(PianoTouchAdtCal); ++i)
+    reinterpret_cast<uint8_t *>(&blob)[i] = static_cast<const uint8_t *>(data)[i];
+  static const char kMagic[8] = {'P', 'T', 'C', 'H', 'C', 'A', 'L', '1'};
+  for (size_t i = 0; i < 8; ++i)
+    if (blob.magic[i] != kMagic[i]) return false;
+  if (blob.version != 1u) return false;
+  if ((blob.flags & 1u) == 0u) return false;
+  if (blob.invertYOverride < -1 || blob.invertYOverride > 1) return false;
+  if (adtCalCrc32(&blob, sizeof(PianoTouchAdtCal) - sizeof(blob.crc32)) != blob.crc32) return false;
+  Calibration cand = {};
+  cand.present = true;
+  for (int i = 0; i < 40; ++i) cand.rowMap[i] = blob.rowMap[i];
+  for (int i = 0; i < 60; ++i) cand.columnMap[i] = blob.columnMap[i];
+  cand.rowMaximum = blob.rowMaximum;
+  cand.columnMaximum = blob.columnMaximum;
+  cand.edgeBase = blob.edgeBase;
+  cand.edgeSize = blob.edgeSize;
+  cand.edgeGain = blob.edgeGain;
+  cand.projectVendorId = blob.projectVendorId;
+  cand.invertY = blob.invertY;
+  if (!calibrationValid(cand)) return false;
+  out = cand;
+  invertYOverride = blob.invertYOverride;
+  return true;
 }
 
 // piano-thp's mapEdgeAxis: within edge_size of either end the position is stretched toward that end.

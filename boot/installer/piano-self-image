@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Verify and persist the piano installer image onto the ESP for UniXNU menu self-boot.
+
+Splits an Android v2 installer.img (or explicit Image / initramfs / dtb / cmdline)
+into <esp-mount>/EFI/piano-installer/{Image,initramfs.img,piano.dtb,cmdline,
+installer.initrd_sha256}, verifies SHA-256 read-back on every file, and invokes
+tooling/linux/deploy-esp-multiboot.py (or updates EFI/UniXNU/unixnu.toml) to
+register the `installer` menu entry.
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BOOT_MAGIC = b"ANDROID!"
+BOOT_V2_HDR_MIN = 1660
+INSTALLER_REL = Path("EFI/piano-installer")
+UNIXNU_REL = Path("EFI/UniXNU")
+
+
+def _resolve_repo_root() -> Path:
+    env_root = os.environ.get("PIANO_REPO_ROOT")
+    if env_root:
+        return Path(env_root)
+    cand = Path(__file__).resolve().parents[2]
+    if (cand / "tooling").is_dir():
+        return cand
+    if Path("/tooling").is_dir():
+        return Path("/")
+    return cand
+
+
+REPO = _resolve_repo_root()
+DEFAULT_DEPLOY_SCRIPT = REPO / "tooling/linux/deploy-esp-multiboot.py"
+
+
+def align_up(value: int, page_size: int) -> int:
+    return (value + page_size - 1) & ~(page_size - 1)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def split_android_v2_boot_img(img_path: Path, expected_sha256: str | None = None) -> dict:
+    """Parse and split a standard Android boot_img_hdr_v2 image."""
+    raw = img_path.read_bytes()
+    actual_sha = sha256_bytes(raw)
+    if expected_sha256 and actual_sha != expected_sha256.lower():
+        raise ValueError(
+            f"{img_path}: SHA-256 mismatch ({actual_sha} != {expected_sha256.lower()})"
+        )
+    if len(raw) < BOOT_V2_HDR_MIN or raw[:8] != BOOT_MAGIC:
+        raise ValueError(f"{img_path}: missing ANDROID! boot image magic")
+
+    kernel_size, _kaddr, ramdisk_size, _raddr, second_size, _saddr, _taddr, page_size, hdr_ver, _osv = (
+        struct.unpack_from("<10I", raw, 8)
+    )
+    if hdr_ver != 2:
+        raise ValueError(f"{img_path}: expected Android boot header version 2, got {hdr_ver}")
+    if page_size < 2048 or (page_size & (page_size - 1)):
+        raise ValueError(f"{img_path}: invalid page_size {page_size}")
+
+    cmdline_bytes = raw[64:64 + 512].split(b"\x00", 1)[0]
+    extra_cmdline_bytes = raw[608:608 + 1024].split(b"\x00", 1)[0]
+    rec_dtbo_size = struct.unpack_from("<I", raw, 1632)[0]
+    dtb_size = struct.unpack_from("<I", raw, 1648)[0]
+
+    cmdline = (cmdline_bytes + (b" " + extra_cmdline_bytes if extra_cmdline_bytes else b"")).decode(
+        "utf-8", errors="replace"
+    ).strip()
+
+    k_off = page_size
+    r_off = k_off + align_up(kernel_size, page_size)
+    s_off = r_off + align_up(ramdisk_size, page_size)
+    dtbo_off = s_off + align_up(second_size, page_size)
+    dtb_off = dtbo_off + align_up(rec_dtbo_size, page_size)
+    end_off = dtb_off + dtb_size
+    if end_off > len(raw):
+        raise ValueError(f"{img_path}: truncated boot image (need {end_off} bytes, got {len(raw)})")
+
+    kernel = raw[k_off:k_off + kernel_size]
+    if kernel[:2] == b"\x1f\x8b":
+        kernel = gzip.decompress(kernel)
+    initramfs = raw[r_off:r_off + ramdisk_size]
+    dtb = raw[dtb_off:dtb_off + dtb_size]
+    if not kernel or not initramfs or not dtb:
+        raise ValueError(f"{img_path}: kernel, ramdisk, or dtb section is empty")
+
+    return {
+        "source_sha256": actual_sha,
+        "kernel": kernel,
+        "initramfs": initramfs,
+        "dtb": dtb,
+        "cmdline": cmdline,
+    }
+
+
+def atomic_write_verified(dest: Path, data: bytes, mode: int = 0o644) -> str:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+        os.replace(tmp_name, dest)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+    want = sha256_bytes(data)
+    got = sha256_file(dest)
+    if got != want:
+        raise RuntimeError(f"{dest}: SHA-256 read-back mismatch ({got} != {want})")
+    return got
+
+
+def upsert_installer_entry(toml_path: Path, entry: dict) -> str:
+    """Idempotently insert/update [[entry]] id='installer' in unixnu.toml."""
+    block = "[[entry]]\n" + "".join(f"{k} = {json.dumps(str(v))}\n" for k, v in entry.items())
+    if not toml_path.is_file():
+        head = (
+            "# UniXNU Multi-OS menu\n"
+            "version = 1\n"
+            "[boot]\ntimeout = 5\ndefault = \"installer\"\nconnect_all = true\n"
+            "[kits]\nautoload = false\n"
+        )
+        return head + block
+
+    text = toml_path.read_text()
+    # Replace existing [[entry]] with id = "installer" if present
+    parts = re.split(r"(?=^\[\[entry\]\]\s*$)", text, flags=re.M)
+    out_parts = []
+    replaced = False
+    for part in parts:
+        if part.lstrip().startswith("[[entry]]") and re.search(r'^\s*id\s*=\s*"installer"\s*$', part, re.M):
+            if not replaced:
+                out_parts.append(block)
+                replaced = True
+        else:
+            out_parts.append(part)
+    if not replaced:
+        sep = "" if (not text or text.endswith("\n")) else "\n"
+        out_parts.append(sep + block)
+    return "".join(out_parts)
+
+
+def register_with_deploy_script(
+    deploy_script: Path, esp_mount: Path, inst_dir: Path, entry: dict, dry_run: bool
+) -> str:
+    """Call deploy-esp-multiboot.py when it supports installer registration, else update unixnu.toml."""
+    if deploy_script.is_file():
+        help_res = subprocess.run(
+            [sys.executable, str(deploy_script), "--help"],
+            capture_output=True, text=True,
+        )
+        if "--installer" in (help_res.stdout or ""):
+            cmd = [
+                sys.executable, str(deploy_script),
+                "--esp-mount", str(esp_mount),
+                "--installer-dir", str(inst_dir),
+            ]
+            if dry_run:
+                cmd.append("--dry-run")
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"deploy-esp-multiboot.py failed: {res.stderr or res.stdout}")
+            return "deploy-esp-multiboot.py"
+
+    toml_path = esp_mount / UNIXNU_REL / "unixnu.toml"
+    new_text = upsert_installer_entry(toml_path, entry)
+    if not dry_run:
+        atomic_write_verified(toml_path, new_text.encode("utf-8"), 0o644)
+    return "unixnu.toml"
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    src_grp = ap.add_mutually_exclusive_group(required=True)
+    src_grp.add_argument("--installer-img", type=Path, help="Android v2 installer.img to split")
+    src_grp.add_argument("--kernel", type=Path, help="Linux Image file (requires --initramfs and --dtb)")
+    ap.add_argument("--initramfs", type=Path, help="compressed initramfs image (with --kernel)")
+    ap.add_argument("--dtb", type=Path, help="piano.dtb file (with --kernel)")
+    ap.add_argument("--cmdline", default="", help="kernel cmdline string (with --kernel)")
+    ap.add_argument("--sha256", help="expected SHA-256 hex of --installer-img")
+    ap.add_argument("--esp-mount", type=Path, required=True, help="mounted FAT32 ESP directory")
+    ap.add_argument("--deploy-script", type=Path, default=DEFAULT_DEPLOY_SCRIPT)
+    ap.add_argument("--no-menu", action="store_true", help="skip updating UniXNU menu entry")
+    ap.add_argument("--dry-run", action="store_true", help="verify inputs and print plan without writing")
+    args = ap.parse_args(argv)
+
+    if args.installer_img:
+        if not args.installer_img.is_file():
+            raise SystemExit(f"--installer-img {args.installer_img}: not a file")
+        parts = split_android_v2_boot_img(args.installer_img, expected_sha256=args.sha256)
+    else:
+        if not args.initramfs or not args.dtb:
+            ap.error("--kernel requires --initramfs and --dtb")
+        for f in (args.kernel, args.initramfs, args.dtb):
+            if not f.is_file():
+                raise SystemExit(f"{f}: not a file")
+        parts = {
+            "source_sha256": None,
+            "kernel": args.kernel.read_bytes(),
+            "initramfs": args.initramfs.read_bytes(),
+            "dtb": args.dtb.read_bytes(),
+            "cmdline": args.cmdline.strip(),
+        }
+
+    initrd_sha = sha256_bytes(parts["initramfs"])
+    esp = args.esp_mount.resolve()
+    inst_dir = esp / INSTALLER_REL
+    if not args.dry_run:
+        if not esp.is_dir():
+            raise SystemExit(f"--esp-mount {esp}: not a directory")
+        (esp / "EFI").mkdir(parents=True, exist_ok=True)
+        inst_dir.mkdir(parents=True, exist_ok=True)
+
+    outputs = {
+        "Image": parts["kernel"],
+        "initramfs.img": parts["initramfs"],
+        "piano.dtb": parts["dtb"],
+        "cmdline": (parts["cmdline"] + "\n").encode("utf-8"),
+        "installer.initrd_sha256": f"{initrd_sha}  initramfs.img\n".encode("utf-8"),
+    }
+
+    written = {}
+    if not args.dry_run:
+        for fname, payload in outputs.items():
+            mode = 0o755 if fname == "Image" else 0o644
+            written[fname] = atomic_write_verified(inst_dir / fname, payload, mode)
+    else:
+        for fname, payload in outputs.items():
+            written[fname] = sha256_bytes(payload)
+
+    entry = {
+        "id": "installer",
+        "title": "Piano Installer",
+        "type": "linux",
+        "path": "../piano-installer/Image",
+        "initrd": "../piano-installer/initramfs.img",
+        "dtb": "../piano-installer/piano.dtb",
+    }
+    if parts["cmdline"]:
+        entry["args"] = parts["cmdline"]
+
+    menu_status = "skipped"
+    if not args.no_menu:
+        menu_status = register_with_deploy_script(args.deploy_script, esp, inst_dir, entry, args.dry_run)
+
+    report = {
+        "dry_run": args.dry_run,
+        "esp_mount": str(esp),
+        "installer_dir": str(inst_dir),
+        "source_sha256": parts["source_sha256"],
+        "initrd_sha256": initrd_sha,
+        "files": {k: {"bytes": len(v), "sha256": written[k]} for k, v in outputs.items()},
+        "menu": menu_status,
+    }
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"piano-self-image: error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None

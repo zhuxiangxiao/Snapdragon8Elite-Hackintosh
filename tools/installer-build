@@ -1,0 +1,749 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Build and verify Xiaomi Pad 8 Pro (piano) Android v2 installer.img.
+
+Assembles a minimal Linux 7.4 + Ubuntu 24.04 (noble) arm64 initramfs boot image
+(`boot_img_hdr_v2`, page_size=4096, header_version=2, gzip Image + compressed
+initramfs + piano.dtb) while enforcing:
+  1. Hard size gate <= 100663296 bytes (96 MiB) with per-component breakdown
+  2. Binary probe gate verifying all required executables/modules and
+     rejecting desktop bloat (gcc/llvm/.debug) or proprietary firmware/private keys
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        from pip._vendor import tomli as tomllib
+
+REPO = Path(__file__).resolve().parents[1]
+DEFAULT_LOCK = REPO / "pins/installer.lock.toml"
+MAX_INSTALLER_IMG_BYTES = 100_663_296  # 96 MiB exact
+PAGE_SIZE = 4096
+BOOT_MAGIC = b"ANDROID!"
+BOOT_V2_HEADER_SIZE = 1660
+BASE_ADDR = 0
+KERNEL_OFFSET = 0x00008000
+RAMDISK_OFFSET = 0x01000000
+TAGS_OFFSET = 0x00000100
+DTB_OFFSET = 0x01F00000
+
+REQUIRED_ROOTFS_ENTRIES = (
+    "/init",
+    "sgdisk",
+    "mkfs.fat",
+    "mkfs.apfs",
+    "apfsck",
+    "zstd",
+    "wpa_supplicant",
+    "piano-thp",
+    "piano-installer-ui",
+    "piano-setup",
+    "piano-net",
+    "piano-self-image",
+    "ipsw",
+    "lzfse",
+    "dtc",
+    "fdtput",
+    "apfs.ko",
+    "tooling/linux/gpt-layout.py",
+    "tooling/switch/pack-selector.py",
+    "tools/check-kc-gates.py",
+)
+
+PROHIBITED_BLOAT_PATTERNS = (
+    "gcc",
+    "*-gcc",
+    "*-gcc-*",
+    "g++",
+    "*-g++",
+    "clang",
+    "clang++",
+    "clang-*",
+    "llvm-*",
+    "libLLVM*",
+    "*.debug",
+    "*.a",
+)
+
+PROHIBITED_BLOAT_PATH_FRAGMENTS = (
+    "/usr/lib/debug/",
+    "/lib/debug/",
+    "/tkinter/",
+    "/idlelib/",
+    "/unittest/",
+    "/turtledemo/",
+    "/ensurepip/",
+)
+
+PROHIBITED_FIRMWARE_OR_KEY_PATTERNS = (
+    "novatek_nt36532*.bin",
+    "MCU_Upgrade.bin",
+    "gen80000_*",
+    "vpu35_4v.mbn",
+    "fs19xx.fsm",
+    "bdwlan*",
+    "amss*",
+    "fastrpc_shell*",
+    "*.mbn",
+    "*.fw",
+    "*.fsm",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "thp-calibration.json",
+    "touch_cal.bin",
+)
+
+PRIVATE_KEY_HEADER_RE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
+REQUIRED_UBUNTU_PACKAGES = (
+    "busybox-static",
+    "gdisk",
+    "e2fsprogs",
+    "dosfstools",
+    "util-linux",
+    "device-tree-compiler",
+    "wpasupplicant",
+    "zstd",
+    "tar",
+    "cpio",
+    "ca-certificates",
+    "python3.12-minimal",
+    "python3-cryptography",
+)
+
+
+def align_up(value: int, alignment: int = PAGE_SIZE) -> int:
+    return (value + alignment - 1) & ~(alignment - 1)
+
+
+def load_and_validate_lock(lock_path: Path = DEFAULT_LOCK) -> dict:
+    """Load and validate pins/installer.lock.toml structure and required entries."""
+    if not lock_path.is_file():
+        raise ValueError(f"lockfile not found: {lock_path}")
+    data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+
+    meta = data.get("meta")
+    if not isinstance(meta, dict):
+        raise ValueError("lockfile missing [meta]")
+    if meta.get("max_image_bytes") != MAX_INSTALLER_IMG_BYTES:
+        raise ValueError(f"lockfile max_image_bytes must be {MAX_INSTALLER_IMG_BYTES}")
+    if meta.get("arch") != "arm64" or meta.get("suite") != "noble":
+        raise ValueError("lockfile meta must target arm64 / Ubuntu noble")
+
+    kernel = data.get("kernel", {})
+    mainline = kernel.get("mainline", {})
+    if str(mainline.get("linux_version")) != "7.4":
+        raise ValueError("lockfile [kernel.mainline] must lock Linux 7.4")
+    for k in ("image_sha256", "dtb_sha256", "headers_sha256"):
+        if k not in mainline:
+            raise ValueError(f"lockfile [kernel.mainline] missing {k}")
+    if "piano_thp" not in kernel or "sha256" not in kernel["piano_thp"]:
+        raise ValueError("lockfile missing [kernel.piano_thp].sha256")
+    mods = kernel.get("modules", {})
+    for m in ("apfs", "socinfo"):
+        if m not in mods or "sha256" not in mods[m]:
+            raise ValueError(f"lockfile missing [kernel.modules.{m}].sha256")
+
+    tools = data.get("tools", {})
+    for t in ("ipsw", "lzfse", "avbtool"):
+        if t not in tools or "sha256" not in tools[t]:
+            raise ValueError(f"lockfile missing [tools.{t}].sha256")
+    if tools["avbtool"].get("version") != "1.3.0":
+        raise ValueError("lockfile [tools.avbtool] version must be 1.3.0")
+
+    pkgs = data.get("ubuntu", {}).get("packages", {})
+    missing_pkgs = [p for p in REQUIRED_UBUNTU_PACKAGES if p not in pkgs]
+    if missing_pkgs:
+        raise ValueError(f"lockfile missing Ubuntu noble packages: {', '.join(missing_pkgs)}")
+    for pname, pinfo in pkgs.items():
+        if "sha256" not in pinfo:
+            raise ValueError(f"lockfile package {pname} missing sha256 field")
+
+    return data
+
+
+def _search_index(rootfs_dir: Path) -> tuple[dict[str, list[Path]], list[Path]]:
+    by_name: dict[str, list[Path]] = {}
+    all_files: list[Path] = []
+    for path in sorted(rootfs_dir.rglob("*")):
+        if path.is_symlink() or path.is_file():
+            all_files.append(path)
+            by_name.setdefault(path.name, []).append(path)
+    return by_name, all_files
+
+
+def _verify_repo_entrypoint(rootfs_resolved: Path, entry: Path, *, require_setup_server: bool = False) -> bool:
+    """Verify an entrypoint symlink/file resolves inside rootfs_dir with parents[2] == rootfs_dir."""
+    if entry.is_symlink():
+        raw_target = os.readlink(entry)
+        if os.path.isabs(raw_target):
+            return False
+    try:
+        resolved = entry.resolve()
+    except OSError:
+        return False
+    if not resolved.is_file() or not resolved.is_relative_to(rootfs_resolved):
+        return False
+    if len(resolved.parents) < 3 or resolved.parents[2] != rootfs_resolved:
+        return False
+    if require_setup_server and not (rootfs_resolved / "tooling/installer/setup_server.py").is_file():
+        return False
+    return True
+
+
+def probe_rootfs(rootfs_dir: Path) -> dict:
+    """Scan staged rootfs for required executables/modules and reject bloat or blobs."""
+    rootfs_dir = Path(rootfs_dir)
+    if not rootfs_dir.is_dir():
+        raise ValueError(f"rootfs_dir is not a directory: {rootfs_dir}")
+    rootfs_resolved = rootfs_dir.resolve()
+
+    by_name, all_files = _search_index(rootfs_dir)
+    found: dict[str, str] = {}
+    missing: list[str] = []
+
+    for req in REQUIRED_ROOTFS_ENTRIES:
+        if req == "/init":
+            p = rootfs_dir / "init"
+            if p.is_file() or p.is_symlink():
+                found[req] = "/init"
+            else:
+                missing.append(req)
+            continue
+
+        if "/" in req:
+            rel_req = req.lstrip("/")
+            p = rootfs_dir / rel_req
+            if p.is_file() or (p.is_symlink() and p.resolve().is_file() and p.resolve().is_relative_to(rootfs_resolved)):
+                found[req] = "/" + rel_req
+            else:
+                missing.append(req)
+            continue
+
+        matches = by_name.get(req, [])
+        if req == "apfs.ko":
+            mod_matches = [m for m in matches if "lib/modules" in m.relative_to(rootfs_dir).as_posix()]
+            chosen = mod_matches[0] if mod_matches else (matches[0] if matches else None)
+        elif req in ("piano-setup", "piano-self-image"):
+            usr_bin = rootfs_dir / "usr/local/bin" / req
+            chosen = usr_bin if usr_bin in matches else (matches[0] if matches else None)
+            if chosen is not None and not _verify_repo_entrypoint(
+                rootfs_resolved,
+                chosen,
+                require_setup_server=(req == "piano-setup"),
+            ):
+                missing.append(f"{req} (broken REPO_ROOT resolution)")
+                continue
+        else:
+            chosen = matches[0] if matches else None
+
+        if chosen is not None:
+            found[req] = "/" + chosen.relative_to(rootfs_dir).as_posix()
+        else:
+            missing.append(req)
+
+    prohibited_bloat: list[str] = []
+    prohibited_blobs: list[str] = []
+
+    for path in all_files:
+        rel = "/" + path.relative_to(rootfs_dir).as_posix()
+        name = path.name
+        if any(frag in rel for frag in PROHIBITED_BLOAT_PATH_FRAGMENTS):
+            prohibited_bloat.append(rel)
+            continue
+        if any(fnmatch.fnmatch(name, pat) for pat in PROHIBITED_BLOAT_PATTERNS):
+            prohibited_bloat.append(rel)
+            continue
+        if any(fnmatch.fnmatch(name, pat) for pat in PROHIBITED_FIRMWARE_OR_KEY_PATTERNS):
+            prohibited_blobs.append(rel)
+            continue
+        if path.is_file() and not path.is_symlink():
+            try:
+                with path.open("rb") as fh:
+                    head = fh.read(256)
+                if PRIVATE_KEY_HEADER_RE.search(head):
+                    prohibited_blobs.append(f"{rel} (private key material)")
+            except OSError:
+                pass
+
+    ok = not missing and not prohibited_bloat and not prohibited_blobs
+    return {
+        "ok": ok,
+        "rootfs_dir": str(rootfs_dir),
+        "found": found,
+        "missing": missing,
+        "prohibited_bloat": sorted(set(prohibited_bloat)),
+        "prohibited_blobs": sorted(set(prohibited_blobs)),
+    }
+
+
+def compute_rootfs_breakdown(rootfs_dir: Path, top_n: int = 12) -> dict:
+    """Compute top-level directory and largest file sizes in a staged rootfs."""
+    rootfs_dir = Path(rootfs_dir)
+    by_top: dict[str, int] = {}
+    files: list[tuple[int, str]] = []
+    total = 0
+    for path in rootfs_dir.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            sz = path.stat().st_size
+            total += sz
+            rel = path.relative_to(rootfs_dir).as_posix()
+            top = rel.split("/", 1)[0]
+            by_top[top] = by_top.get(top, 0) + sz
+            files.append((sz, "/" + rel))
+    files.sort(reverse=True)
+    return {
+        "uncompressed_bytes": total,
+        "top_dirs": dict(sorted(by_top.items(), key=lambda kv: kv[1], reverse=True)),
+        "largest_files": [{"path": p, "bytes": s} for s, p in files[:top_n]],
+    }
+
+
+def check_size_gate(
+    total_bytes: int,
+    components: dict[str, int] | None = None,
+    rootfs_dir: Path | None = None,
+    limit: int = MAX_INSTALLER_IMG_BYTES,
+) -> tuple[bool, dict]:
+    """Enforce hard <= 96 MiB (100,663,296 bytes) size gate with per-component breakdown."""
+    comp = dict(components or {})
+    ok = total_bytes <= limit
+    report = {
+        "ok": ok,
+        "total_bytes": total_bytes,
+        "limit_bytes": limit,
+        "excess_bytes": max(0, total_bytes - limit),
+        "headroom_bytes": max(0, limit - total_bytes),
+        "components": comp,
+    }
+    if not ok and rootfs_dir is not None and Path(rootfs_dir).is_dir():
+        report["rootfs_breakdown"] = compute_rootfs_breakdown(Path(rootfs_dir))
+    return ok, report
+
+
+def format_size_failure(report: dict) -> str:
+    lines = [
+        f"SIZE GATE FAILED: installer.img is {report['total_bytes']} bytes "
+        f"(limit {report['limit_bytes']} bytes / 96 MiB, excess {report['excess_bytes']} bytes)",
+        "Per-component breakdown:",
+    ]
+    for name, sz in sorted(report.get("components", {}).items(), key=lambda kv: kv[1], reverse=True):
+        lines.append(f"  - {name}: {sz} bytes ({sz / (1024 * 1024):.2f} MiB)")
+    rb = report.get("rootfs_breakdown")
+    if rb:
+        lines.append(f"Uncompressed rootfs total: {rb['uncompressed_bytes']} bytes")
+        for d, sz in list(rb["top_dirs"].items())[:8]:
+            lines.append(f"  dir /{d}: {sz} bytes")
+        for item in rb["largest_files"][:8]:
+            lines.append(f"  file {item['path']}: {item['bytes']} bytes")
+    return "\n".join(lines)
+
+
+def build_cpio_newc(rootfs_dir: Path) -> bytes:
+    """Create deterministic SVR4 newc cpio archive from rootfs_dir."""
+    rootfs_dir = Path(rootfs_dir)
+    buf = io.BytesIO()
+    ino = 1
+
+    def emit_entry(name: str, mode: int, data: bytes = b"", nlink: int = 1):
+        nonlocal ino
+        name_b = name.encode("utf-8") + b"\x00"
+        hdr = (
+            f"070701"
+            f"{ino:08X}{mode:08X}{0:08X}{0:08X}"
+            f"{nlink:08X}{0:08X}{len(data):08X}"
+            f"{0:08X}{0:08X}{0:08X}{0:08X}"
+            f"{len(name_b):08X}{0:08X}"
+        ).encode("ascii")
+        ino += 1
+        buf.write(hdr)
+        buf.write(name_b)
+        pad1 = (-buf.tell()) % 4
+        if pad1:
+            buf.write(b"\x00" * pad1)
+        if data:
+            buf.write(data)
+            pad2 = (-buf.tell()) % 4
+            if pad2:
+                buf.write(b"\x00" * pad2)
+
+    entries = sorted(rootfs_dir.rglob("*"), key=lambda p: p.relative_to(rootfs_dir).as_posix())
+    for p in entries:
+        rel = p.relative_to(rootfs_dir).as_posix()
+        st = p.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(p).encode("utf-8")
+            emit_entry(rel, stat.S_IFLNK | 0o777, target)
+        elif stat.S_ISDIR(st.st_mode):
+            emit_entry(rel, stat.S_IFDIR | (stat.S_IMODE(st.st_mode) or 0o755), nlink=2)
+        elif stat.S_ISREG(st.st_mode):
+            emit_entry(rel, stat.S_IFREG | (stat.S_IMODE(st.st_mode) or 0o644), p.read_bytes())
+
+    emit_entry("TRAILER!!!", 0, b"", nlink=1)
+    rem = (-buf.tell()) % 512
+    if rem:
+        buf.write(b"\x00" * rem)
+    return buf.getvalue()
+
+
+def compress_initramfs(cpio_bytes: bytes) -> tuple[bytes, str]:
+    """Compress initramfs cpio with zstd (preferred) or gzip."""
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        res = subprocess.run([zstd_bin, "-19", "-T0", "-c"], input=cpio_bytes, capture_output=True)
+        if res.returncode == 0 and res.stdout:
+            return res.stdout, "zstd"
+    return gzip.compress(cpio_bytes, compresslevel=9, mtime=0), "gzip"
+
+
+def compress_kernel_gzip(kernel_bytes: bytes) -> bytes:
+    """Return gzip-compressed Linux Image (pass through if already gzip)."""
+    if kernel_bytes[:2] == b"\x1f\x8b":
+        return kernel_bytes
+    return gzip.compress(kernel_bytes, compresslevel=9, mtime=0)
+
+
+def build_boot_img_v2(
+    kernel_gz: bytes,
+    initramfs_compressed: bytes,
+    dtb_bytes: bytes,
+    out_path: Path,
+    cmdline: str = "console=tty0 earlycon root=/dev/ram0 rw",
+    board: str = "piano-installer",
+    rootfs_dir: Path | None = None,
+) -> dict:
+    """Pack standard Android boot_img_hdr_v2 (page_size=4096, header_version=2) and check 96 MiB gate."""
+    if not kernel_gz or not initramfs_compressed or not dtb_bytes:
+        raise ValueError("kernel_gz, initramfs_compressed, and dtb_bytes must all be non-empty")
+
+    cmdline_b = cmdline.encode("utf-8")
+    main_cmd = cmdline_b[:511]
+    extra_cmd = cmdline_b[511:511 + 1023]
+
+    sha = hashlib.sha1()
+    for part in (kernel_gz, initramfs_compressed, b""):
+        sha.update(part)
+        sha.update(struct.pack("<I", len(part)))
+    sha.update(struct.pack("<I", 0))  # recovery_dtbo absent
+    sha.update(dtb_bytes)
+    sha.update(struct.pack("<I", len(dtb_bytes)))
+    img_id = sha.digest().ljust(32, b"\x00")
+
+    hdr = bytearray()
+    hdr += BOOT_MAGIC
+    hdr += struct.pack("<I", len(kernel_gz))
+    hdr += struct.pack("<I", BASE_ADDR + KERNEL_OFFSET)
+    hdr += struct.pack("<I", len(initramfs_compressed))
+    hdr += struct.pack("<I", BASE_ADDR + RAMDISK_OFFSET)
+    hdr += struct.pack("<I", 0)
+    hdr += struct.pack("<I", 0)
+    hdr += struct.pack("<I", BASE_ADDR + TAGS_OFFSET)
+    hdr += struct.pack("<I", PAGE_SIZE)
+    hdr += struct.pack("<I", 2)  # header_version = 2
+    hdr += struct.pack("<I", 0)  # os_version
+    hdr += board.encode("ascii", errors="replace")[:15].ljust(16, b"\x00")
+    hdr += main_cmd.ljust(512, b"\x00")
+    hdr += img_id
+    hdr += extra_cmd.ljust(1024, b"\x00")
+    hdr += struct.pack("<I", 0)  # recovery_dtbo_size
+    hdr += struct.pack("<Q", 0)  # recovery_dtbo_offset
+    hdr += struct.pack("<I", BOOT_V2_HEADER_SIZE)
+    hdr += struct.pack("<I", len(dtb_bytes))
+    hdr += struct.pack("<Q", BASE_ADDR + DTB_OFFSET)
+    assert len(hdr) == BOOT_V2_HEADER_SIZE
+
+    def pad_page(data: bytes) -> bytes:
+        pad = (-len(data)) % PAGE_SIZE
+        return data + (b"\x00" * pad)
+
+    hdr_padded = pad_page(bytes(hdr))
+    k_padded = pad_page(kernel_gz)
+    r_padded = pad_page(initramfs_compressed)
+    d_padded = pad_page(dtb_bytes)
+
+    total_bytes = len(hdr_padded) + len(k_padded) + len(r_padded) + len(d_padded)
+    components = {
+        "header_padded": len(hdr_padded),
+        "kernel_gz_raw": len(kernel_gz),
+        "kernel_gz_padded": len(k_padded),
+        "initramfs_raw": len(initramfs_compressed),
+        "initramfs_padded": len(r_padded),
+        "dtb_raw": len(dtb_bytes),
+        "dtb_padded": len(d_padded),
+    }
+
+    ok, size_report = check_size_gate(total_bytes, components=components, rootfs_dir=rootfs_dir)
+    if not ok:
+        raise ValueError(format_size_failure(size_report))
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=f".{out_path.name}.")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(hdr_padded)
+            f.write(k_padded)
+            f.write(r_padded)
+            f.write(d_padded)
+            f.flush()
+        os.replace(tmp_name, out_path)
+    finally:
+        Path(tmp_name).unlink(missing_ok=True)
+
+    return {
+        "out": str(out_path),
+        "sha256": hashlib.sha256(out_path.read_bytes()).hexdigest(),
+        **size_report,
+    }
+
+
+def _stage_symlink(target_rel: str, link_path: Path) -> None:
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    if link_path.is_symlink() or link_path.exists():
+        link_path.unlink()
+    os.symlink(target_rel, link_path)
+
+
+def _copy_repo_file(rel_path: str, rootfs_dir: Path, mode: int) -> None:
+    src = REPO / rel_path
+    if not src.is_file():
+        return
+    dst = rootfs_dir / rel_path
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    os.chmod(dst, mode)
+
+
+def stage_repo_runtime(rootfs_dir: Path, ui_bin: Path | None = None) -> None:
+    """Copy repo-owned boot/installer runtime scripts, tooling, and configs into rootfs_dir."""
+    rootfs_dir = Path(rootfs_dir)
+    for d in ("boot/installer", "usr/bin", "usr/local/bin", "run/piano", "mnt/esp", "tmp", "proc", "sys", "dev"):
+        (rootfs_dir / d).mkdir(parents=True, exist_ok=True)
+
+    runtime_files = {
+        "init": (REPO / "boot/installer/init", rootfs_dir / "init", 0o755),
+        "extract-stock.py": (REPO / "boot/installer/extract-stock.py", rootfs_dir / "boot/installer/extract-stock.py", 0o755),
+        "device": (REPO / "boot/installer/device", rootfs_dir / "boot/installer/device", 0o755),
+        "server": (REPO / "boot/installer/server", rootfs_dir / "boot/installer/server", 0o755),
+        "piano-net": (REPO / "boot/installer/piano-net", rootfs_dir / "boot/installer/piano-net", 0o755),
+        "piano-self-image": (REPO / "boot/installer/piano-self-image", rootfs_dir / "boot/installer/piano-self-image", 0o755),
+    }
+    for _label, (src, dst, mode) in runtime_files.items():
+        if src.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            os.chmod(dst, mode)
+
+    if (rootfs_dir / "boot/installer/piano-net").is_file():
+        _stage_symlink("../../../boot/installer/piano-net", rootfs_dir / "usr/local/bin/piano-net")
+    if (rootfs_dir / "boot/installer/piano-self-image").is_file():
+        _stage_symlink("../../../boot/installer/piano-self-image", rootfs_dir / "usr/local/bin/piano-self-image")
+
+    for rel_path, mode in (
+        ("tooling/linux/gpt-layout.py", 0o755),
+        ("tooling/linux/deploy-esp-multiboot.py", 0o755),
+        ("tooling/switch/pack-selector.py", 0o755),
+        ("tooling/adt/make-piano-adt.py", 0o755),
+        ("tooling/adt/boot_args.py", 0o755),
+        ("tooling/adt/profile_args.py", 0o644),
+        ("tooling/adt/set-identity.py", 0o755),
+        ("tooling/adt/nvv3.py", 0o755),
+        ("tooling/adt/adt_extra_ram.py", 0o755),
+        ("tooling/k27/sign_macho_4k.py", 0o755),
+        ("tooling/k27/trust_helpers.py", 0o755),
+        ("tooling/k27/coalesce-weak.py", 0o755),
+        ("tooling/k27/normalize-bluetooth-codeless.py", 0o755),
+        ("tooling/k273/decrypt-aea.py", 0o755),
+        ("tooling/k273/decompress-kernelcache.py", 0o755),
+        ("tooling/k273/make-trust.py", 0o755),
+        ("tooling/k273/ipsw-members.py", 0o755),
+        ("tooling/k273/compact-kc-linkedit.py", 0o755),
+        ("tooling/kc/align-kc-cpusubtype.py", 0o755),
+        ("tooling/repro/fetch-ipsw.py", 0o755),
+        ("tooling/repro/pins.json", 0o644),
+        ("tooling/cdsp-npu/extract_dsp_ext4.py", 0o755),
+        ("tooling/camera/extension/bake-sysext.py", 0o755),
+        ("tooling/camera/extension/patch_sysextd_macos27.py", 0o755),
+        ("tooling/native/piano-bluetooth/patcher/native_macos27.py", 0o644),
+        ("tooling/native/piano-bluetooth/com.unixnu.piano-dynamic-island.plist", 0o644),
+        ("tooling/native/dynamic-island/dynamic_island.py", 0o644),
+        ("tooling/native/dynamic-island/pins-26c5035r.json", 0o644),
+        ("tools/check-kc-gates.py", 0o755),
+        ("tools/gen-identity.py", 0o755),
+        ("dts/piano.dts", 0o644),
+    ):
+        _copy_repo_file(rel_path, rootfs_dir, mode)
+
+    apfs_tools_dir = REPO / "tooling/apfs-tools"
+    if apfs_tools_dir.is_dir():
+        for py_file in sorted(apfs_tools_dir.glob("*.py")):
+            _copy_repo_file(py_file.relative_to(REPO).as_posix(), rootfs_dir, 0o755)
+
+    installer_pkg = REPO / "tooling/installer"
+    if installer_pkg.is_dir():
+        dst_pkg = rootfs_dir / "tooling/installer"
+        shutil.copytree(
+            installer_pkg,
+            dst_pkg,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        for py_dst in dst_pkg.glob("*.py"):
+            os.chmod(py_dst, 0o755 if py_dst.name == "main.py" else 0o644)
+        setup_src = dst_pkg / "piano-setup"
+        if setup_src.is_file():
+            os.chmod(setup_src, 0o755)
+            _stage_symlink("../../../tooling/installer/piano-setup", rootfs_dir / "usr/local/bin/piano-setup")
+
+    configs_dir = REPO / "configs"
+    if configs_dir.is_dir():
+        shutil.copytree(
+            configs_dir,
+            rootfs_dir / "configs",
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+
+    chosen_ui = ui_bin or (REPO / "boot/installer/ui/piano-installer-ui")
+    if chosen_ui and Path(chosen_ui).is_file():
+        dst_ui = rootfs_dir / "usr/bin/piano-installer-ui"
+        shutil.copy2(chosen_ui, dst_ui)
+        os.chmod(dst_ui, 0o755)
+
+
+def strip_python_bloat(rootfs_dir: Path, drop_dirs: list[str]) -> None:
+    for root, dirs, files in os.walk(rootfs_dir, topdown=True):
+        p_root = Path(root)
+        for d in list(dirs):
+            if d in drop_dirs:
+                shutil.rmtree(p_root / d, ignore_errors=True)
+                dirs.remove(d)
+        for fn in files:
+            if fn.endswith(".pyc"):
+                (p_root / fn).unlink(missing_ok=True)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--out", type=Path, help="output installer.img path")
+    ap.add_argument("--cache-dir", type=Path, default=REPO / "out/installer-cache", help="build cache directory")
+    ap.add_argument("--ui-bin", type=Path, help="path to compiled arm64 piano-installer-ui binary")
+    ap.add_argument("--kernel", type=Path, help="Linux 7.4 Image path")
+    ap.add_argument("--dtb", type=Path, help="piano.dtb path")
+    ap.add_argument("--initramfs", type=Path, help="optional prebuilt compressed initramfs cpio")
+    ap.add_argument("--rootfs-dir", type=Path, help="staged rootfs directory to probe and pack")
+    ap.add_argument("--cmdline", default="console=tty0 earlycon root=/dev/ram0 rw")
+    ap.add_argument("--lock", type=Path, default=DEFAULT_LOCK, help="path to pins/installer.lock.toml")
+    ap.add_argument("--allow-unpinned", action="store_true", help="allow empty sha256 fields in lockfile during dev")
+    ap.add_argument("--dry-run", action="store_true", help="validate lockfile & inputs without writing installer.img")
+    ap.add_argument("--check-only", action="store_true", help="validate lockfile and optional --rootfs-dir probe/size gates")
+    args = ap.parse_args(argv)
+
+    lock = load_and_validate_lock(args.lock)
+    unpinned = []
+    for sec in ("mainline", "piano_thp"):
+        kinfo = lock["kernel"].get(sec, {})
+        for k, v in kinfo.items():
+            if k.endswith("sha256") and not v:
+                unpinned.append(f"kernel.{sec}.{k}")
+    for tname, tinfo in lock.get("tools", {}).items():
+        if not tinfo.get("sha256"):
+            unpinned.append(f"tools.{tname}.sha256")
+    for pname, pinfo in lock.get("ubuntu", {}).get("packages", {}).items():
+        if not pinfo.get("sha256"):
+            unpinned.append(f"ubuntu.packages.{pname}.sha256")
+
+    probe_res = None
+    if args.rootfs_dir:
+        probe_res = probe_rootfs(args.rootfs_dir)
+        if not probe_res["ok"]:
+            print(json.dumps({"lock_valid": True, "probe": probe_res}, indent=2), file=sys.stderr)
+            return 1
+
+    if args.check_only or args.dry_run:
+        summary = {
+            "mode": "check-only" if args.check_only else "dry-run",
+            "lock": str(args.lock),
+            "lock_valid": True,
+            "max_image_bytes": MAX_INSTALLER_IMG_BYTES,
+            "unpinned_sha256_count": len(unpinned),
+            "cache_dir": str(args.cache_dir),
+            "out": str(args.out) if args.out else None,
+            "probe": probe_res,
+        }
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    if unpinned and not args.allow_unpinned:
+        raise SystemExit(
+            f"lockfile has {len(unpinned)} unpinned sha256 field(s) (first: {unpinned[0]}); "
+            "populate SHA-256 digests on piano-debian or pass --allow-unpinned for dev builds"
+        )
+
+    if not args.out:
+        ap.error("--out is required unless --dry-run or --check-only is set")
+    if not args.kernel or not args.dtb:
+        ap.error("--kernel and --dtb are required to build installer.img")
+    if not args.kernel.is_file() or not args.dtb.is_file():
+        raise SystemExit("missing --kernel or --dtb file")
+
+    kernel_gz = compress_kernel_gzip(args.kernel.read_bytes())
+    dtb_bytes = args.dtb.read_bytes()
+
+    if args.initramfs:
+        if not args.initramfs.is_file():
+            raise SystemExit(f"missing --initramfs: {args.initramfs}")
+        initramfs_comp = args.initramfs.read_bytes()
+        comp_kind = "prebuilt"
+    else:
+        if not args.rootfs_dir:
+            ap.error("--rootfs-dir or --initramfs is required to build installer.img")
+        stage_repo_runtime(args.rootfs_dir, ui_bin=args.ui_bin)
+        strip_python_bloat(args.rootfs_dir, lock["ubuntu"]["strip"]["python_drop_dirs"])
+        probe_res = probe_rootfs(args.rootfs_dir)
+        if not probe_res["ok"]:
+            print(json.dumps(probe_res, indent=2), file=sys.stderr)
+            raise SystemExit("binary probe gate failed")
+        cpio_bytes = build_cpio_newc(args.rootfs_dir)
+        initramfs_comp, comp_kind = compress_initramfs(cpio_bytes)
+
+    result = build_boot_img_v2(
+        kernel_gz=kernel_gz,
+        initramfs_compressed=initramfs_comp,
+        dtb_bytes=dtb_bytes,
+        out_path=args.out,
+        cmdline=args.cmdline,
+        rootfs_dir=args.rootfs_dir,
+    )
+    result["initramfs_compression"] = comp_kind
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ValueError, OSError) as exc:
+        print(f"installer-build: error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None

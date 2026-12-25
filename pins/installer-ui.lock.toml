@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: MIT
+# External OSS build-time dependencies for boot/installer/ui/ (piano-installer-ui).
+# Fetched ONLY at build time into gitignored out/installer-ui-cache/; never committed to Git.
+
+[package.lvgl]
+name = "lvgl"
+version = "v9.2.2"
+url = "https://github.com/lvgl/lvgl/archive/refs/tags/v9.2.2.tar.gz"
+tag = "v9.2.2"
+commit = "7f07a129e8d77f4984fff8e623fd5be18ff42e74"
+sha256 = "129b4e00e06639fa79d7e8a6cab3c1ecce2445b1a246652ccd34f22e7b17ad6f"
+archive_subdir = "lvgl-9.2.2"
+filename = "lvgl-v9.2.2.tar.gz"
+license = "MIT"
+
+[package.cjson]
+name = "cJSON"
+version = "v1.7.18"
+url = "https://github.com/DaveGamble/cJSON/archive/refs/tags/v1.7.18.tar.gz"
+tag = "v1.7.18"
+commit = "acc76239bee01d8e9c858ae2cab296704e52d916"
+sha256 = "3aa806844a03442c00769b83e99970be70fbef03735ff898f4811dd03b9f5ee5"
+archive_subdir = "cJSON-1.7.18"
+filename = "cJSON-v1.7.18.tar.gz"
+license = "MIT"
+
+[asset.noto_cjk_sc]
+name = "NotoSansCJKsc-Regular.otf"
+version = "Sans2.004"
+url = "https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf"
+tag = "Sans2.004"
+commit = "523d033d6cb47f4a80c58a35753646f5c3608a78"
+sha256 = "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b"
+filename = "NotoSansCJKsc-Regular.otf"
+license = "OFL-1.1"

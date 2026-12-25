@@ -82,7 +82,14 @@ const char *piano_fw_source(int source);
  * boot's addon, then the ESP, waiting up to wait_s seconds for NativeUfs to publish it (0: no wait). Thread context only: it reads
  * UFS and may sleep. A failure of one source is noted in out->trail and the next one tried; the result is the last failure. */
 int piano_fw_load(const PianoFirmwarePin *pin, const uint8_t *embedded, uint64_t embedded_size, uint32_t wait_s, PianoFirmware *out);
-/* Frees what piano_fw_load allocated (nothing for embedded bytes) and clears *fw. */
+/* Load & verify firmware whose file bytes match ANY pin in pins[0..count-1].
+ * All entries in pins[0..count-1] must share the same path, have valid magic,
+ * non-zero size <= PIANO_FW_MAX_BYTES, and non-placeholder sha256.
+ * Returns PIANO_FW_OK (0) or PIANO_FW_* error code. */
+int piano_fw_load_any(const PianoFirmwarePin *pins, uint32_t count,
+                      const uint8_t *embedded, uint64_t embedded_size,
+                      uint32_t wait_s, PianoFirmware *out);
+/* Frees what piano_fw_load / piano_fw_load_any allocated (nothing for embedded bytes) and clears *fw. */
 void piano_fw_release(PianoFirmware *fw);
 
 #ifdef __cplusplus

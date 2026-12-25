@@ -10,8 +10,8 @@
 # Mac17,11's SoC (the profile's [ipsw] chip_id 24656 = 0x6050) instead of the VM's 0x8011.
 "chip_id" = "6050"
 "unique_chip_id" = "required"
-"packed_data_ramdisk" = true
-# No /arm-io/data-store natively: configs/k27-adt.toml's note.
+"packed_data_ramdisk" = false
+# No /arm-io/data-store natively: configs/k27-adt.toml's note (keep persistent_data = true so usermanagerd/loginwindow do not see /chosen/ephemeral-storage).
 "persistent_data" = true
 # configs/k27-adt.toml's note: 13 GiB less 2 MiB; --ram-window supports 9, 13 or 21 GiB less 2 MiB, needs an FD with firmware/patches/darwinboot/0001.
 "owned_memory_size" = "0x33fe00000"

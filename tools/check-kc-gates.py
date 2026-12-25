@@ -58,6 +58,18 @@ EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 # A real GPU microcode payload is never this small (gen80000_sqe.fw is ~112 KiB):
 # anything under this is a placeholder, not firmware.
 SQE_PAYLOAD_MIN = 4096
+ZERO_SHA256 = "0" * 64
+PIANO_FW_MAGIC = b"PianoFw1"
+PIANO_FW_PIN_STRUCT = struct.Struct("<8s88sII32s")
+PIANO_FW_PATH_BYTES = 88
+PIANO_FW_MAX_BYTES = 16 << 20
+PIANO_FW_PATH_RE = re.compile(r"(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+")
+OSS_REQUIRED_PINS = (
+    "PianoA830/gen80000_sqe.fw",
+    "PianoTouch/novatek_nt36532_piano_fw_boe.bin",
+    "PianoKeyboard/MCU_Upgrade.bin",
+)
+RETIRED_VG_BOOT_ARGS = ("data-persist=", "data-store-lba=")
 # The firmware image symbols (asm labels; the report may carry either form).
 COALESCE_SYMBOLS = ("_native_adreno_sqe_firmware_image",
                     "_native_adreno_sqe_firmware_image_size")
@@ -70,12 +82,12 @@ N_STAB, N_EXT, N_TYPE, N_SECT, N_WEAK_DEF = 0xe0, 0x01, 0x0e, 0x0e, 0x0080
 
 MIN_KEEPING_DEFAULT = 74
 MIN_TRUST_ENTRIES = 10000
-MIN_BUNDLES_DEFAULT = 30
+MIN_BUNDLES_DEFAULT = 29
 # Legacy KC profile (only with --allow-no-usbhost explicitly): no USB-Host A2 bundles.
-MIN_BUNDLES_LEGACY = 29
+MIN_BUNDLES_LEGACY = 28
 MIN_KEEPING_LEGACY = 60
 MANDATORY_BUNDLES_BASE = {
-    "ARMPlatformStandIn", "PianoA830", "NativeUfs", "NativeRamBlock",
+    "ARMPlatformStandIn", "PianoA830", "NativeUfs",
     "PianoDpu", "PianoPower", "PianoWifi", "PianoSensors",
     "PianoAudio", "PianoTouch", "PianoBluetooth", "PianoCamera",
     "PianoVideo", "SoftwareAES",
@@ -371,7 +383,67 @@ def _import_nvv3():
     return nvv3
 
 
-def gate6a_adt_boot_properties(adt):
+def _parse_unixnu_toml_entries(text):
+    """Parse [[entry]] tables from unixnu.toml using stdlib tomllib (or regex fallback)."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        try:
+            from pip._vendor import tomli as tomllib
+        except ModuleNotFoundError:
+            tomllib = None
+    if tomllib is not None:
+        data = tomllib.loads(text)
+        entries = data.get("entry") or []
+        if not isinstance(entries, list):
+            raise ValueError("unixnu.toml 'entry' must be an array of tables")
+        return entries
+    entries = []
+    for block in re.split(r"^\[\[entry\]\]\s*$", text, flags=re.M)[1:]:
+        entry = {}
+        for raw_line in block.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("["):
+                break
+            m = re.match(r'^([A-Za-z0-9_.-]+)\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$', line)
+            if m:
+                entry[m.group(1)] = json.loads('"' + m.group(2) + '"')
+        entries.append(entry)
+    return entries
+
+
+def _check_unixnu_toml_vg(unixnu_toml):
+    """Verify unixnu.toml entry args contain no retired data-persist= / data-store-lba= tokens."""
+    text = (unixnu_toml.decode("utf-8", "replace")
+            if isinstance(unixnu_toml, (bytes, bytearray)) else str(unixnu_toml))
+    try:
+        entries = _parse_unixnu_toml_entries(text)
+    except Exception as exc:
+        return [f"unixnu.toml parse error: {exc}"]
+    problems = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        args_str = entry.get("args")
+        if not isinstance(args_str, str):
+            continue
+        ident = entry.get("id") or f"entry[{idx}]"
+        bad = [
+            tok for tok in args_str.split()
+            if tok.startswith(RETIRED_VG_BOOT_ARGS) or tok in ("data-persist", "data-store-lba")
+        ]
+        if bad:
+            redacted = [tok.split("=", 1)[0] + "=..." if "=" in tok else tok for tok in bad]
+            problems.append(
+                f"unixnu.toml [{ident}] args contains retired NativeRamBlock boot-arg(s): "
+                + ", ".join(redacted)
+            )
+    return problems
+
+
+def gate6a_adt_boot_properties(adt, unixnu_toml=None):
     """The 27.3 line's required boot properties, hard-checked (Gate 6A)."""
     try:
         props = adt_properties(adt)
@@ -428,11 +500,14 @@ def gate6a_adt_boot_properties(adt):
                 problems.append(f"/chosen:nvram-proxy-data CRC/parse: {exc}")
         if props.get(("/chosen", "nvram-raw")) != struct.pack("<I", 0):
             problems.append("/chosen:nvram-raw missing or not <u32 0> (IONVRAMV3Handler panics without it)")
+    if unixnu_toml is not None:
+        problems.extend(_check_unixnu_toml_vg(unixnu_toml))
     if problems:
         return False, "; ".join(problems)
     return True, ("27.3 required properties present (32B serial-number, 16B unique-device-id, "
                   "text-fixups, no-effaceable-storage, root-matching, piano-boot-args-ram"
                   + (", NVV3 bank CRC-verified with nvram-raw = 0" if nvram is not None else "")
+                  + (", unixnu.toml clean" if unixnu_toml is not None else "")
                   + ")")
 
 
@@ -490,6 +565,41 @@ def gate6b_baseline_diff(new_adt, new_files, base_adt, base_files, allow):
                   "no other ADT drift, no fat32 file-list drift")
 
 
+def resolve_esp_root(esp_dir):
+    """Normalize <dir> vs <dir>/EFI/UniXNU to the UniXNU ESP root directory."""
+    p = Path(esp_dir)
+    if (p / "EFI" / "UniXNU").is_dir():
+        return p / "EFI" / "UniXNU"
+    return p
+
+
+def locate_esp_file(esp_root, filename):
+    """Locate <root>/Payloads/<filename> or <root>/<filename>."""
+    root = Path(esp_root)
+    for cand in (root / "Payloads" / filename, root / filename):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def esp_adt_and_files(esp_root):
+    """(kernel.macho.adt bytes, relative file set) from a UniXNU ESP root."""
+    root = resolve_esp_root(esp_root)
+    adt_path = locate_esp_file(root, "kernel.macho.adt")
+    if adt_path is None:
+        raise FileNotFoundError(f"missing kernel.macho.adt under {root}")
+    base = root.parent.parent if (root.name == "UniXNU" and root.parent.name == "EFI") else root
+    files = {p.relative_to(base).as_posix() for p in root.rglob("*") if p.is_file()}
+    return adt_path.read_bytes(), files
+
+
+def _adt_and_files(target):
+    p = Path(target)
+    if p.is_dir():
+        return esp_adt_and_files(p)
+    return image_adt_and_files(p)
+
+
 def image_adt_and_files(image_path):
     """(kernel.macho.adt bytes, FAT32 file path set) from a RAM boot image."""
     data = Path(image_path).read_bytes()
@@ -500,18 +610,45 @@ def image_adt_and_files(image_path):
 
 def gate6a_from_image(image_path):
     try:
-        adt, _files = image_adt_and_files(image_path)
+        data = Path(image_path).read_bytes()
+        _kernel, ramdisk = parse_android_boot(data)
+        fat = Fat32(ramdisk)
+        adt = fat.extract("EFI/UniXNU/Payloads/kernel.macho.adt")
+        try:
+            toml_bytes = fat.extract("EFI/UniXNU/unixnu.toml")
+        except FileNotFoundError:
+            toml_bytes = None
     except Exception as exc:
         return False, f"image extraction: {exc}"
-    return gate6a_adt_boot_properties(adt)
+    return gate6a_adt_boot_properties(adt, unixnu_toml=toml_bytes)
+
+
+def gate6a_from_esp(esp_root):
+    root = resolve_esp_root(esp_root)
+    adt_path = locate_esp_file(root, "kernel.macho.adt")
+    if adt_path is None:
+        return False, f"missing kernel.macho.adt under {root}"
+    toml_path = root / "unixnu.toml"
+    if not toml_path.is_file():
+        return False, f"missing unixnu.toml under {root}"
+    return gate6a_adt_boot_properties(adt_path.read_bytes(), unixnu_toml=toml_path.read_bytes())
 
 
 def gate6b_from_images(new_path, base_path, allow):
     try:
         new_adt, new_files = image_adt_and_files(new_path)
-        base_adt, base_files = image_adt_and_files(base_path)
+        base_adt, base_files = _adt_and_files(base_path)
     except Exception as exc:
         return False, f"image extraction: {exc}"
+    return gate6b_baseline_diff(new_adt, new_files, base_adt, base_files, allow)
+
+
+def gate6b_from_esp(esp_root, base_path, allow):
+    try:
+        new_adt, new_files = esp_adt_and_files(esp_root)
+        base_adt, base_files = _adt_and_files(base_path)
+    except Exception as exc:
+        return False, f"baseline extraction: {exc}"
     return gate6b_baseline_diff(new_adt, new_files, base_adt, base_files, allow)
 
 
@@ -603,6 +740,150 @@ def gate3_firmware_payload(kc, sqe_bytes):
         return False, ("kc payload is not followed by its little-endian size "
                        "constant (stage-piano-gpu-firmware emits .p2align 3 + .quad)")
     return True, f"kc contains the {n}-byte payload and its size constant"
+
+
+def _fw_path_ok(path):
+    return (bool(PIANO_FW_PATH_RE.fullmatch(path))
+            and all(part.strip(".") for part in path.split("/"))
+            and len(path) < PIANO_FW_PATH_BYTES)
+
+
+def parse_piano_fw_pins(kc):
+    """Scan KC for PianoFw1 pin structs (drivers/include/PianoFirmware.h).
+
+    Returns (valid_pins, invalid_pins) where valid_pins is a sorted list of
+    unique (path, size, sha256) dicts and invalid_pins describes any malformed
+    or placeholder PianoFw1 struct.
+    """
+    valid = {}
+    invalid = []
+    at = kc.find(PIANO_FW_MAGIC)
+    while at >= 0:
+        if at + PIANO_FW_PIN_STRUCT.size <= len(kc):
+            magic, raw_path, size, flags, digest = PIANO_FW_PIN_STRUCT.unpack_from(kc, at)
+            if magic == PIANO_FW_MAGIC and b"\0" in raw_path:
+                text_bytes, rest = raw_path.split(b"\0", 1)
+                if not rest.strip(b"\0"):
+                    try:
+                        path = text_bytes.decode("ascii")
+                    except UnicodeDecodeError:
+                        path = None
+                    if path and _fw_path_ok(path):
+                        digest_hex = digest.hex()
+                        if not (0 < size <= PIANO_FW_MAX_BYTES):
+                            invalid.append(f"{path}: invalid size {size}")
+                        elif flags & ~1:
+                            invalid.append(f"{path}: invalid flags 0x{flags:x}")
+                        elif digest_hex in (ZERO_SHA256, EMPTY_SHA256):
+                            invalid.append(f"{path}: placeholder sha256 ({digest_hex[:12]}...)")
+                        else:
+                            key = (path, size, digest_hex)
+                            if key in valid:
+                                valid[key]["private"] |= bool(flags & 1)
+                            else:
+                                valid[key] = {
+                                    "path": path,
+                                    "size": size,
+                                    "flags": flags,
+                                    "private": bool(flags & 1),
+                                    "sha256": digest_hex,
+                                }
+        at = kc.find(PIANO_FW_MAGIC, at + 1)
+    pins = sorted(valid.values(), key=lambda p: (p["path"], p["size"], p["sha256"]))
+    return pins, invalid
+
+
+def _kc_has_embedded_payload(kc, pins, disk_blobs=()):
+    """Return descriptions of any embedded proprietary firmware payloads found in KC."""
+    hits = []
+    by_size = {}
+    for pin in pins:
+        by_size.setdefault(pin["size"], {})[pin["sha256"]] = pin["path"]
+    for size, sha_to_path in by_size.items():
+        size_le = struct.pack("<Q", size)
+        pos = kc.find(size_le)
+        while pos >= 0:
+            matched = False
+            for pad in range(16):
+                end = pos - pad
+                start = end - size
+                if start < 0:
+                    break
+                digest = hashlib.sha256(kc[start:end]).hexdigest()
+                if digest in sha_to_path:
+                    hits.append(f"{sha_to_path[digest]} ({size}B before size constant)")
+                    matched = True
+                    break
+            if matched:
+                break
+            pos = kc.find(size_le, pos + 1)
+    for label, blob in disk_blobs:
+        if len(blob) >= 64 and blob != bytes(len(blob)) and blob in kc:
+            if not any(h.startswith(f"{label} ") for h in hits):
+                hits.append(f"{label} ({len(blob)}B raw payload in KC)")
+    return hits
+
+
+def gate3_oss_runtime_pins(kc, esp_root=None, firmware_dir=None, forbid_sha256=None):
+    """Gate 3 OSS Runtime Pin Mode: validate PianoFw1 pins, reject embedded firmware
+    payloads in KC, and verify matching firmware files on disk when --esp-dir is given."""
+    pins, invalid = parse_piano_fw_pins(kc)
+    if invalid:
+        return False, "invalid PianoFw1 pin(s): " + "; ".join(invalid)
+    by_path = {}
+    for pin in pins:
+        by_path.setdefault(pin["path"], []).append(pin)
+    missing_req = [req for req in OSS_REQUIRED_PINS if req not in by_path]
+    if missing_req:
+        return False, ("missing required PianoFw1 pin(s): " + ", ".join(missing_req)
+                       + f" (found {len(pins)} pin(s))")
+    if forbid_sha256:
+        forbid_l = forbid_sha256.lower()
+        if any(p["sha256"] == forbid_l for p in pins) or bytes.fromhex(forbid_l) in kc:
+            return False, f"forbidden stale SHA-256 {forbid_l[:16]}... present in KC"
+
+    disk_blobs = []
+    esp_checked = 0
+    if esp_root is not None:
+        fw_root = resolve_esp_root(esp_root) / "firmware"
+        if not fw_root.is_dir():
+            return False, f"missing firmware directory {fw_root}"
+        problems = []
+        for rel_path, group in sorted(by_path.items()):
+            disk_file = fw_root / rel_path
+            if not disk_file.is_file():
+                problems.append(f"{rel_path}: missing ({disk_file})")
+                continue
+            data = disk_file.read_bytes()
+            disk_blobs.append((rel_path, data))
+            size_matches = [p for p in group if len(data) == p["size"]]
+            if not size_matches:
+                expected = ", ".join(str(s) for s in sorted({p["size"] for p in group}))
+                problems.append(f"{rel_path}: {len(data)}B != pinned [{expected}]")
+                continue
+            digest = hashlib.sha256(data).hexdigest()
+            if not any(digest == p["sha256"] for p in size_matches):
+                problems.append(f"{rel_path}: SHA-256 mismatch against PianoFw1 pin")
+                continue
+            esp_checked += 1
+        if problems:
+            return False, "ESP firmware verification failed: " + "; ".join(problems)
+
+    if firmware_dir is not None:
+        fw_dir = Path(firmware_dir)
+        if fw_dir.is_dir():
+            for path in sorted(fw_dir.rglob("*")):
+                if path.is_file():
+                    rel = path.relative_to(fw_dir).as_posix()
+                    disk_blobs.append((rel, path.read_bytes()))
+
+    embedded_hits = _kc_has_embedded_payload(kc, pins, disk_blobs)
+    if embedded_hits:
+        return False, "embedded proprietary firmware payload in KC: " + "; ".join(embedded_hits)
+
+    esp_note = f", {esp_checked} ESP file(s) verified under firmware/" if esp_root is not None else ""
+    return True, (f"OSS runtime pins valid ({len(pins)} PianoFw1 pin(s), "
+                  f"required 3/3 present, no embedded payload in KC{esp_note})")
 
 
 def macho_weak_definitions(blob, names):
@@ -802,11 +1083,15 @@ def parse_trustcache(data):
 
 
 def gate5_trustcache(trustcache, expect_cdhash):
+    cdhash = expect_cdhash.strip() if isinstance(expect_cdhash, str) else ""
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", cdhash):
+        return False, (f"invalid CDHash {expect_cdhash!r}: expected exactly 40 hex "
+                       f"characters (20-byte SHA-256 CDHash prefix)")
     entries, data = parse_trustcache(trustcache)
-    present = bytes.fromhex(expect_cdhash) in data
+    present = bytes.fromhex(cdhash) in data
     ok = present and entries >= MIN_TRUST_ENTRIES
     return ok, f"entries~{entries} (need >= {MIN_TRUST_ENTRIES}), " \
-               f"CDHash {expect_cdhash} present={present}"
+               f"CDHash {cdhash} present={present}"
 
 
 def check_git_clean(repo_dir):
@@ -849,16 +1134,23 @@ def main(argv=None) -> int:
     ap.add_argument("--allow-no-usbhost", action="store_true",
                     help="legacy KC without the USB-Host A2 bundles (PianoXhciHost/"
                          "PianoUsbHostStackA2): mandatory = MANDATORY_BUNDLES_BASE, "
-                         ">= 29 bundles, keeping >= 60")
+                         ">= 28 bundles, keeping >= 60")
+    ap.add_argument("--esp-dir",
+                    help="path to ESP EFI/UniXNU directory (or ESP mount root containing "
+                         "EFI/UniXNU): discovers kernel.macho, kernel.macho.adt, "
+                         "kernel.macho.trustcache, unixnu.toml, and firmware/")
+    ap.add_argument("--oss-mode", action="store_true",
+                    help="Gate 3 OSS runtime pin mode: require valid PianoFw1 pins in KC "
+                         "and verify no embedded proprietary firmware payload in KC")
     ap.add_argument("--check-git-clean", metavar="REPO_DIR")
     ap.add_argument("--json", action="store_true", help="also print JSON report")
     ap.add_argument("--ram-img", help="path to a built RAM boot .img: runs Gate 6 "
                                       "(ADT boot safety; with --baseline-img the golden-baseline diff) "
                                       "on its FAT32 payload's kernel.macho.adt")
     ap.add_argument("--adt-only", action="store_true",
-                    help="run only Gate 6 (requires --ram-img)")
-    ap.add_argument("--baseline-img", help="previous booted RAM boot .img: Gate 6B diffs its "
-                                           "FAT32 file list and ADT properties against --ram-img's")
+                    help="run only Gate 6 (requires --ram-img or --esp-dir)")
+    ap.add_argument("--baseline-img", help="previous booted RAM boot .img or ESP dir: Gate 6B diffs its "
+                                           "file list and ADT properties against the target")
     ap.add_argument("--allow-adt-diff",
                     help='comma-separated Gate 6B allowlist (e.g. "/:serial-number,'
                          '/chosen:nvram-proxy-data"); replaces the built-in default list')
@@ -879,14 +1171,29 @@ def main(argv=None) -> int:
             print(json.dumps({"pass": overall, "results": results}, indent=2))
         return 0 if overall else 1
 
-    if args.adt_only:
-        if not args.ram_img:
-            print("FAIL  --adt-only needs --ram-img")
+    esp_root = None
+    if args.esp_dir:
+        if not Path(args.esp_dir).is_dir():
+            print(f"FAIL  --esp-dir: {args.esp_dir} is not a directory")
             return 1
-        run("Gate 6A 27.3 required boot properties", *gate6a_from_image(args.ram_img))
-        if args.baseline_img:
-            run("Gate 6B golden-baseline diff",
-                *gate6b_from_images(args.ram_img, args.baseline_img, allow))
+        esp_root = resolve_esp_root(args.esp_dir)
+
+    if args.adt_only:
+        if args.ram_img:
+            run("Gate 6A 27.3 required boot properties", *gate6a_from_image(args.ram_img))
+            if args.baseline_img:
+                run("Gate 6B golden-baseline diff",
+                    *gate6b_from_images(args.ram_img, args.baseline_img, allow))
+        elif esp_root is not None:
+            run("Gate 6A 27.3 required boot properties", *gate6a_from_esp(esp_root))
+            if args.baseline_img:
+                run("Gate 6B golden-baseline diff",
+                    *gate6b_from_esp(esp_root, args.baseline_img, allow))
+            else:
+                print("SKIP  Gate 6B golden-baseline diff: N/A (no --baseline-img provided)")
+        else:
+            print("FAIL  --adt-only needs --ram-img or --esp-dir")
+            return 1
         return finish()
 
     kc = None
@@ -900,42 +1207,65 @@ def main(argv=None) -> int:
         except Exception as exc:
             print(f"FAIL  image extraction: {exc}")
             return 1
+    elif esp_root is not None:
+        kc_path = locate_esp_file(esp_root, "kernel.macho")
+        if kc_path is not None:
+            kc = kc_path.read_bytes()
+        trust_path = locate_esp_file(esp_root, "kernel.macho.trustcache")
+        if trust_path is not None:
+            trustcache = trust_path.read_bytes()
     if args.kc:
         kc = Path(args.kc).read_bytes()
     if args.trustcache:
         trustcache = Path(args.trustcache).read_bytes()
     if kc is None:
-        print("FAIL  no KC: pass --kc, --image or --ram-img")
+        if esp_root is not None:
+            print(f"FAIL  --esp-dir: missing Payloads/kernel.macho or kernel.macho under {esp_root}")
+        else:
+            print("FAIL  no KC: pass --kc, --image, --ram-img or --esp-dir")
         return 1
+
+    oss_gate3 = bool(
+        args.oss_mode or (esp_root is not None and not args.firmware_dir and not args.expect_sqe_sha256)
+    )
 
     expect_sqe = args.expect_sqe_sha256
     sqe_bytes = None
-    if args.firmware_dir:
-        # A missing, 0-byte or tiny gen80000_sqe.fw must fail here, clearly:
-        # hashing it would pin a placeholder and Gate 3 would "pass" on a
-        # build with no real GPU firmware (see EMPTY_SHA256 / SQE_PAYLOAD_MIN).
-        sqe = Path(args.firmware_dir) / "gen80000_sqe.fw"
-        if not sqe.is_file():
-            print(f"FAIL  --firmware-dir: no {sqe}")
+    if not oss_gate3:
+        if args.firmware_dir:
+            # A missing, 0-byte or tiny gen80000_sqe.fw must fail here, clearly:
+            # hashing it would pin a placeholder and Gate 3 would "pass" on a
+            # build with no real GPU firmware (see EMPTY_SHA256 / SQE_PAYLOAD_MIN).
+            sqe = Path(args.firmware_dir) / "gen80000_sqe.fw"
+            if not sqe.is_file():
+                print(f"FAIL  --firmware-dir: no {sqe}")
+                return 1
+            sqe_bytes = sqe.read_bytes()
+            if len(sqe_bytes) == 0:
+                print(f"FAIL  --firmware-dir: {sqe} is 0 bytes: a placeholder, "
+                      f"not the GPU firmware")
+                return 1
+            if len(sqe_bytes) < SQE_PAYLOAD_MIN:
+                print(f"FAIL  --firmware-dir: {sqe} is {len(sqe_bytes)} bytes "
+                      f"(< {SQE_PAYLOAD_MIN}): a placeholder, not the GPU firmware")
+                return 1
+            expect_sqe = hashlib.sha256(sqe_bytes).hexdigest()
+        if expect_sqe and expect_sqe.lower() == EMPTY_SHA256:
+            print("FAIL  --expect-sqe-sha256: the SHA-256 of 0 bytes is not a pin")
             return 1
-        sqe_bytes = sqe.read_bytes()
-        if len(sqe_bytes) == 0:
-            print(f"FAIL  --firmware-dir: {sqe} is 0 bytes: a placeholder, "
-                  f"not the GPU firmware")
-            return 1
-        if len(sqe_bytes) < SQE_PAYLOAD_MIN:
-            print(f"FAIL  --firmware-dir: {sqe} is {len(sqe_bytes)} bytes "
-                  f"(< {SQE_PAYLOAD_MIN}): a placeholder, not the GPU firmware")
-            return 1
-        expect_sqe = hashlib.sha256(sqe_bytes).hexdigest()
-    if expect_sqe and expect_sqe.lower() == EMPTY_SHA256:
-        print("FAIL  --expect-sqe-sha256: the SHA-256 of 0 bytes is not a pin")
-        return 1
 
     run("Gate 1 AppleKeyStore", *gate1_applekeystore(kc))
     run("Gate 2 V2 zero-translation switch", *gate2_v2_switch(kc))
 
-    if expect_sqe:
+    if oss_gate3:
+        run("Gate 3 firmware pin parity (OSS runtime)",
+            *gate3_oss_runtime_pins(
+                kc,
+                esp_root=esp_root,
+                firmware_dir=args.firmware_dir,
+                forbid_sha256=args.forbid_sqe_sha256,
+            ))
+    elif expect_sqe:
         blobs = [("kc", kc)]
         if args.board_obj:
             blobs.insert(0, ("board-obj", Path(args.board_obj).read_bytes()))
@@ -962,7 +1292,7 @@ def main(argv=None) -> int:
         run("Gate 3 firmware pin parity", ok_pin, detail)
     else:
         run("Gate 3 firmware pin parity", False,
-            "no --expect-sqe-sha256 or --firmware-dir given")
+            "no --expect-sqe-sha256, --firmware-dir, or --oss-mode given")
 
     kc_log_text = None
     if args.kc_log:
@@ -981,7 +1311,7 @@ def main(argv=None) -> int:
             run("Gate 5 trustcache CDHash parity", False, f"parse error: {exc}")
     else:
         run("Gate 5 trustcache CDHash parity", False,
-            "no trustcache (pass --trustcache or --image) or no "
+            "no trustcache (pass --trustcache, --image, --ram-img, or --esp-dir) or no "
             "--expect-bundle-cdhash given")
 
     if args.ram_img:
@@ -989,6 +1319,13 @@ def main(argv=None) -> int:
         if args.baseline_img:
             run("Gate 6B golden-baseline diff",
                 *gate6b_from_images(args.ram_img, args.baseline_img, allow))
+    elif esp_root is not None:
+        run("Gate 6A 27.3 required boot properties", *gate6a_from_esp(esp_root))
+        if args.baseline_img:
+            run("Gate 6B golden-baseline diff",
+                *gate6b_from_esp(esp_root, args.baseline_img, allow))
+        else:
+            print("SKIP  Gate 6B golden-baseline diff: N/A (no --baseline-img provided)")
 
     if args.check_git_clean:
         run("Git cleanliness", *check_git_clean(args.check_git_clean))

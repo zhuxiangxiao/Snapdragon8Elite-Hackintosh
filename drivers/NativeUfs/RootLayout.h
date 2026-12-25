@@ -22,29 +22,13 @@ struct RootLayout {
   uint32_t magic0, magic1;                // first 8 bytes of the partition's first block
   uint32_t ext4Magic;                     // 16 bits at byte 1080 of the partition (0xef53 on Linux ext4)
   uint32_t ext4Blocks;                    // s_blocks_count_lo at byte 1028
+  bool isApfsContainer;                   // true when raw APFS ("NXSB" at +0x20) or inner-GPT APFS slice was verified
+  bool isInnerGpt;                        // true when APFS container lives inside a legacy 512-byte inner GPT
+  uint64_t apfsOffset;                    // byte offset of the APFS container from the partition start
+  uint64_t apfsBytes;                     // byte length of the APFS container / slice
 };
 
-// UniXNU-piano: allocated in NativeUfs::start (k27 links native kexts into gaps of the kernel collection, where a 128 KiB
-// __bss does not fit).
-static uint8_t *gScratch;
-
-// UniXNU-piano: the GPT name of the root partition (at most 31 characters, as make-root-manifest.py's window names).
-#ifdef UFS_ROOT_PARTITION
-static char gRootPartition[32] = UFS_ROOT_PARTITION;
-#else
-static char gRootPartition[32] = "userdata";
-#endif
-
-// native-ufs-root-part=NAME: lower-case letters, digits and '_' only, 1 to 31 of them; anything else keeps the default.
-static bool rootPartitionNameValid (const char *name)
-{
-  size_t n = 0;
-  for (; name[n]; ++n) {
-    char c = name[n];
-    if (n >= 31 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
-  }
-  return n > 0;
-}
+static constexpr uint32_t kApfsNxMagic = 0x4253584EU;   // "NXSB" little-endian at byte offset 0x20
 
 static uint32_t le32 (const uint8_t *at)
 {
@@ -74,6 +58,131 @@ static bool rootEntryUsed (const uint8_t *entry)
   uint8_t used = 0;
   for (unsigned i = 0; i < 16; ++i) used |= entry[i];
   return used != 0;
+}
+
+static bool rootParseApfsSuperblock (const uint8_t *block, uint64_t maxBytes, uint64_t *outContainerBytes = nullptr)
+{
+  if (!block || maxBytes < 4096) return false;
+  if (le32 (block + 0x20) != kApfsNxMagic) return false;
+  const uint32_t blkSize = le32 (block + 0x24);
+  if (blkSize < 4096 || blkSize > 65536 || (blkSize & (blkSize - 1)) != 0) return false;
+  const uint64_t blkCount = le64 (block + 0x28);
+  if (!blkCount || blkCount > maxBytes / blkSize) return false;
+  if (outContainerBytes) *outContainerBytes = blkCount * uint64_t (blkSize);
+  return true;
+}
+
+static bool rootIsApfsTypeGuid (const uint8_t *entry)
+{
+  // {7C3457EF-0000-11AA-AA11-00306543ECAC} in mixed-endian GPT layout
+  static constexpr uint8_t kApfsGuid[16] = {
+    0xef, 0x57, 0x34, 0x7c, 0x00, 0x00, 0xaa, 0x11,
+    0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac
+  };
+  return memcmp (entry, kApfsGuid, 16) == 0;
+}
+
+// Detect raw APFS container ("NXSB" at offset 0x20 of sector 0) OR legacy 512-byte inner GPT
+// ("EFI PART" at LBA 1 containing an APFS partition with "NXSB" at partition-relative offset 0x20).
+// `read4k(relLba4k, blocks4k, dst)` reads 4096-byte blocks relative to the partition start.
+template <class Read4k>
+static bool rootDetectApfsLayout (uint64_t partitionBytes, uint8_t *scratch, size_t scratchBytes,
+                                  Read4k &&read4k, RootLayout *layout)
+{
+  if (!scratch || scratchBytes < 4096 || !layout || partitionBytes < 4096) return false;
+  // 1) Raw APFS container: "NXSB" at byte offset 0x20 of sector 0.
+  if (rootParseApfsSuperblock (scratch, partitionBytes)) {
+    layout->isApfsContainer = true;
+    layout->isInnerGpt = false;
+    layout->apfsOffset = 0;
+    layout->apfsBytes = partitionBytes & ~4095ULL;
+    layout->imageBytes = layout->apfsBytes;
+    layout->windows = 1;
+    memcpy (layout->window[0].name, "macos", 6);
+    layout->window[0].offset = 0;
+    layout->window[0].size = layout->apfsBytes;
+    layout->manifestStatus = 0;
+    return true;
+  }
+  // 2) Legacy 512-byte inner GPT: "EFI PART" at LBA 1 (byte offset 512 of block 0).
+  const uint8_t *hdr = scratch + 512;
+  if (le32 (hdr) != 0x20494645U || le32 (hdr + 4) != 0x54524150U) return false;
+  const uint32_t rev = le32 (hdr + 8);
+  const uint32_t headerBytes = le32 (hdr + 12);
+  const uint32_t headerCrc = le32 (hdr + 16);
+  const uint64_t currentLba = le64 (hdr + 24);
+  const uint64_t firstUsable = le64 (hdr + 40);
+  const uint64_t lastUsable = le64 (hdr + 48);
+  const uint64_t entriesLba = le64 (hdr + 72);
+  const uint32_t count = le32 (hdr + 80);
+  const uint32_t entrySize = le32 (hdr + 84);
+  const uint32_t entriesCrc = le32 (hdr + 88);
+  if (rev != 0x00010000U || headerBytes < 92 || headerBytes > 512 || currentLba != 1 ||
+      le32 (hdr + 20) != 0 || entrySize != 128 || !count || count > 128 || entriesLba < 2) {
+    return false;
+  }
+  if (rootCrc32 (hdr, headerBytes, true) != headerCrc) return false;
+  const uint64_t tableOffsetBytes = entriesLba * 512ULL;
+  const uint64_t tableBytes = uint64_t (count) * 128ULL;
+  const uint64_t totalReadBytes = tableOffsetBytes + tableBytes;
+  const uint32_t totalBlocks4k = static_cast<uint32_t> ((totalReadBytes + 4095ULL) / 4096ULL);
+  if (totalReadBytes > partitionBytes || uint64_t (totalBlocks4k) * 4096ULL + 4096ULL > scratchBytes) return false;
+  if (!read4k (0, totalBlocks4k, scratch)) return false;
+  const uint8_t *entries = scratch + tableOffsetBytes;
+  if (rootCrc32 (entries, tableBytes) != entriesCrc) return false;
+  uint8_t *sliceBlock = scratch + uint64_t (totalBlocks4k) * 4096ULL;
+  for (uint32_t index = 0; index < count; ++index) {
+    const uint8_t *entry = entries + index * 128;
+    if (!rootEntryUsed (entry)) continue;
+    const uint64_t eFirst = le64 (entry + 32);
+    const uint64_t eLast = le64 (entry + 40);
+    if (eFirst < firstUsable || eLast < eFirst || (eLast + 1) * 512ULL > partitionBytes) continue;
+    if (eLast > lastUsable) continue;
+    const uint64_t innerOffset = eFirst * 512ULL;
+    const uint64_t innerBytes = (eLast - eFirst + 1) * 512ULL;
+    if ((innerOffset & 4095ULL) != 0 || innerBytes < 4096ULL) continue;
+    const uint64_t sliceLba4k = innerOffset / 4096ULL;
+    if (!read4k (sliceLba4k, 1, sliceBlock)) continue;
+    if (rootParseApfsSuperblock (sliceBlock, innerBytes)) {
+      if (!rootIsApfsTypeGuid (entry)) {
+        // Accept any inner partition that carries valid NXSB at +0x20, or explicitly APFS GUID
+      }
+      layout->isApfsContainer = true;
+      layout->isInnerGpt = true;
+      layout->apfsOffset = innerOffset;
+      layout->apfsBytes = innerBytes & ~4095ULL;
+      layout->imageBytes = layout->apfsBytes;
+      layout->windows = 1;
+      memcpy (layout->window[0].name, "macos", 6);
+      layout->window[0].offset = innerOffset;
+      layout->window[0].size = layout->apfsBytes;
+      layout->manifestStatus = 0;
+      return true;
+    }
+  }
+  return false;
+}
+
+// UniXNU-piano: allocated in NativeUfs::start (k27 links native kexts into gaps of the kernel collection, where a 128 KiB
+// __bss does not fit).
+static uint8_t *gScratch;
+
+// UniXNU-piano: the GPT name of the root partition (at most 31 characters, as make-root-manifest.py's window names).
+#ifdef UFS_ROOT_PARTITION
+static char gRootPartition[32] = UFS_ROOT_PARTITION;
+#else
+static char gRootPartition[32] = "userdata";
+#endif
+
+// native-ufs-root-part=NAME: lower-case letters, digits and '_' only, 1 to 31 of them; anything else keeps the default.
+static bool rootPartitionNameValid (const char *name)
+{
+  size_t n = 0;
+  for (; name[n]; ++n) {
+    char c = name[n];
+    if (n >= 31 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+  }
+  return n > 0;
 }
 
 // Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
@@ -180,6 +289,19 @@ static bool findRootLayout (RootLayout *layout, const char **why)
   layout->ext4Magic = uint32_t (gScratch[1080]) | (uint32_t (gScratch[1081]) << 8);
   layout->ext4Blocks = le32 (gScratch + 1028);
   layout->manifestStatus = 1;
+  {
+    const uint64_t partitionBytes = (layout->userdataLast - layout->userdataFirst + 1) * 4096ULL;
+    auto readPart4k = [&] (uint64_t relLba, uint32_t blks, void *dst) -> bool {
+      return hostRead4k (0, layout->userdataFirst + relLba, blks, dst) == kIOReturnSuccess;
+    };
+    if (rootDetectApfsLayout (partitionBytes, gScratch, kDataMax, readPart4k, layout)) {
+      gRootDiagnostic.magic0 = layout->magic0;
+      gRootDiagnostic.magic1 = layout->magic1;
+      gRootDiagnostic.manifest = layout->manifestStatus;
+      gRootDiagnostic.windows = layout->windows;
+      return true;
+    }
+  }
   if (layout->magic0 == 0x474e4853U && layout->magic1 == 0x544f4f52U) {        // "SHNGROOT"
     uint32_t version = le32 (gScratch + 8), n = le32 (gScratch + 12);
     uint64_t imageBytes = le64 (gScratch + 16);

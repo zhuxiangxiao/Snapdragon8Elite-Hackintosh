@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""USB CDC-ACM (/dev/ttyGS0) read-only telemetry & IPC server for installer.img."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def read_iomem_high_spans(iomem_path: Path = Path("/proc/iomem")) -> list[dict]:
+    """Return System RAM spans >= 0x8c0000000 from /proc/iomem."""
+    if not iomem_path.is_file():
+        return []
+    spans = []
+    for line in iomem_path.read_text(errors="replace").splitlines():
+        if "System RAM" not in line:
+            continue
+        addr_part = line.split(":", 1)[0].strip()
+        if "-" not in addr_part:
+            continue
+        start_s, end_s = addr_part.split("-", 1)
+        try:
+            start = int(start_s, 16)
+            end = int(end_s, 16)
+        except ValueError:
+            continue
+        if end >= 0x8C0000000:
+            spans.append({"start": hex(start), "end": hex(end), "bytes": end - start + 1})
+    return spans
+
+
+def _run_helper(cmd: list[str]) -> tuple[int, str]:
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    return res.returncode, (res.stdout or res.stderr).strip()
+
+
+def handle_request(req: dict, device_helper: Path, net_helper: Path, run_dir: Path) -> dict:
+    cmd = req.get("cmd")
+    if cmd == "ping":
+        return {"ok": True, "service": "piano-installer-acm", "protocol": 1}
+
+    if cmd == "device_info":
+        rc, out = _run_helper([str(device_helper), "info", "--json"])
+        if rc != 0:
+            return {"ok": False, "error": out or f"device info failed ({rc})"}
+        try:
+            info = json.loads(out)
+        except json.JSONDecodeError:
+            return {"ok": False, "error": "invalid device info JSON", "raw": out}
+        info["iomem_high_spans"] = read_iomem_high_spans()
+        return {"ok": True, "device": info}
+
+    if cmd == "preflight":
+        rc, out = _run_helper([str(device_helper), "preflight"])
+        try:
+            data = json.loads(out)
+        except json.JSONDecodeError:
+            data = {"ok": rc == 0, "raw": out}
+        return data
+
+    if cmd == "extract_status":
+        manifest = run_dir / "extract-manifest.json"
+        if not manifest.is_file():
+            return {"ok": False, "error": "extract-manifest.json not present"}
+        data = json.loads(manifest.read_text())
+        # Ensure persist section only exposes counts/paths, never raw MAC values
+        if "persist" in data and isinstance(data["persist"], dict):
+            data["persist"].pop("wifi_macs", None)
+            data["persist"].pop("bt_macs", None)
+        return {"ok": True, "manifest": data}
+
+    if cmd == "net_status":
+        if not net_helper.is_file():
+            return {"ok": False, "error": "piano-net helper missing"}
+        rc, out = _run_helper([str(net_helper), "status"])
+        if rc != 0:
+            return {"ok": False, "error": out}
+        try:
+            return {"ok": True, "net": json.loads(out)}
+        except json.JSONDecodeError:
+            return {"ok": True, "net_raw": out}
+
+    if cmd == "iomem_spans":
+        return {"ok": True, "spans": read_iomem_high_spans()}
+
+    return {"ok": False, "error": f"unknown command: {cmd!r}"}
+
+
+def serve_streams(in_stream, out_stream, device_helper: Path, net_helper: Path, run_dir: Path, once: bool = False) -> int:
+    while True:
+        line = in_stream.readline()
+        if not line:
+            break
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            req = json.loads(raw)
+            if not isinstance(req, dict):
+                raise ValueError("request must be a JSON object")
+            resp = handle_request(req, device_helper, net_helper, run_dir)
+        except Exception as exc:
+            resp = {"ok": False, "error": str(exc)}
+        out_stream.write(json.dumps(resp) + "\n")
+        out_stream.flush()
+        if once:
+            break
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--device", default="/dev/ttyGS0", help="ACM serial device (default /dev/ttyGS0)")
+    ap.add_argument("--stdio", action="store_true", help="serve JSON-lines over stdin/stdout")
+    ap.add_argument("--once", action="store_true", help="handle a single request and exit")
+    ap.add_argument("--device-helper", type=Path, default=HERE / "device")
+    ap.add_argument("--net-helper", type=Path, default=HERE / "piano-net")
+    ap.add_argument("--run-dir", type=Path, default=Path("/run/piano"))
+    ap.add_argument("--dry-run", action="store_true", help="validate server configuration and exit")
+    args = ap.parse_args(argv)
+
+    if args.dry_run:
+        print(json.dumps({
+            "dry_run": True,
+            "device": args.device,
+            "stdio": args.stdio,
+            "device_helper": str(args.device_helper),
+            "net_helper": str(args.net_helper),
+            "run_dir": str(args.run_dir),
+        }))
+        return 0
+
+    if args.stdio:
+        return serve_streams(sys.stdin, sys.stdout, args.device_helper, args.net_helper, args.run_dir, once=args.once)
+
+    if not os.path.exists(args.device):
+        print(f"server: ACM device {args.device} not present", file=sys.stderr)
+        return 1
+
+    with open(args.device, "r+", encoding="utf-8", errors="replace", buffering=1) as tty:
+        return serve_streams(tty, tty, args.device_helper, args.net_helper, args.run_dir, once=args.once)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

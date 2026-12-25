@@ -1,9 +1,9 @@
 #!/bin/bash
-# Build package/PianoA830 (the Adreno830 A830 kernel GPU driver with piano's board glue, docs/drivers/gpu.md) as a k27 native kext:
-#   1. the board inputs: package/PianoA830/board/PianoGpuInputs.h must match piano's boot DT and the recorded live-DT values
+# Build PianoA830 (the Adreno830 A830 kernel GPU driver with piano's board glue, docs/drivers/gpu.md) as a k27 native kext:
+#   1. the board inputs: drivers/PianoA830/board/PianoGpuInputs.h must match piano's boot DT and the recorded live-DT values
 #      (tooling/k27/gen-piano-gpu-inputs.py --check);
-#   2. the firmware: piano's own gen80000 images, pin-checked and copied into the ignored out/native-kexts/PianoA830/firmware, embedded
-#      from there (tooling/k27/stage-piano-gpu-firmware.py; PIANO_GPU_NO_FIRMWARE=1 builds without: S0 then refuses to start);
+#   2. the firmware: OSS runtime mode by default (--runtime writes PianoGpuFirmwarePins.h without embedding .incbin blobs and stages
+#      blobs to out/firmware/PianoA830/ when PIANO_GPU_FW is present; PIANO_GPU_EMBED_FW=1 restores legacy embedded .incbin);
 #   3. Adreno830's host tests (ASan/UBSan) with piano's firmware pins, upstream and ADRENO830_MACOS (tooling/k27/run-a830-host-tests.py;
 #      PIANO_A830_HOST_TESTS=0 skips them, =1 forces them, default: when the sources changed);
 #   4. the objects with the k27 kernel recipe (-DADRENO830_MACOS: WindowServer as the render server, macOS client lists, no staged
@@ -25,11 +25,19 @@ O=$D/out/native-kexts/PianoA830
 mkdir -p "$O" "$D/out/k27/kext"
 python3 "$D/tooling/k27/gen-piano-gpu-inputs.py" --check
 "$D/drivers/include/tests/run.sh" >&2   # PianoScmLock.h: the secure-call lock the board takes (docs/scm-lock.md)
+python3 "$D/drivers/common/tests/run-firmware-tests.py" >&2
 fw_args=()
 if [ -n "${PIANO_GPU_NO_FIRMWARE:-}" ]; then
   fw_args+=(--no-firmware)
-elif [ -n "${PIANO_GPU_PINS_FILE:-}" ]; then
-  fw_args+=(--auto-pins --pins-file "$PIANO_GPU_PINS_FILE" --profile "${PIANO_GPU_FW_PROFILE:?Set PIANO_GPU_FW_PROFILE with PIANO_GPU_PINS_FILE}")
+elif [ "${PIANO_GPU_EMBED_FW:-0}" = 1 ]; then
+  if [ -n "${PIANO_GPU_PINS_FILE:-}" ]; then
+    fw_args+=(--auto-pins --pins-file "$PIANO_GPU_PINS_FILE" --profile "${PIANO_GPU_FW_PROFILE:?Set PIANO_GPU_FW_PROFILE with PIANO_GPU_PINS_FILE}")
+  fi
+else
+  fw_args+=(--runtime)
+  if [ -n "${PIANO_GPU_PINS_FILE:-}" ]; then
+    fw_args+=(--pins-file "$PIANO_GPU_PINS_FILE" --profile "${PIANO_GPU_FW_PROFILE:?Set PIANO_GPU_FW_PROFILE with PIANO_GPU_PINS_FILE}")
+  fi
 fi
 python3 "$D/tooling/k27/stage-piano-gpu-firmware.py" "${fw_args[@]}"
 # PIANO_A830_HOST_TESTS: 1 always, 0 never, auto (default) when the driver sources, the kits or the test runner changed since the last
@@ -42,7 +50,11 @@ if [ "$HT" = 1 ] || { [ "$HT" = auto ] && [ "$(cat "$O/host-tests/stamp" 2>/dev/
   if [ "$(uname -s)" = Linux ] && [ -z "${ASAN_OPTIONS:-}" ]; then
     export ASAN_OPTIONS=detect_leaks=0
   fi
-  python3 "$D/tooling/k27/run-a830-host-tests.py" ${PIANO_GPU_NO_FIRMWARE:+--no-firmware} --out "$O/host-tests" \
+  ht_fw=()
+  if [ -n "${PIANO_GPU_NO_FIRMWARE:-}" ] || [ ! -f "$O/firmware/gen80000_gmu.bin" ]; then
+    ht_fw+=(--no-firmware)
+  fi
+  python3 "$D/tooling/k27/run-a830-host-tests.py" "${ht_fw[@]}" --out "$O/host-tests" \
     || { echo "Error: Adreno830 host tests failed ($O/host-tests/*.log)" >&2; exit 1; }
   echo "$STAMP" > "$O/host-tests/stamp"
 fi
@@ -88,12 +100,15 @@ SRC=()
 for s in $INHERITED $GEN8; do SRC+=("$A/$s.cpp"); done
 SRC+=("$A"/platform/sm8750/Sm8750{GpuPower,Rpmh,Scm,SocInfo,AossQmp,Llcc,Tsens}.c "$K/AdrenoPM4/AdrenoPM4.c" "$K"/ArmSmmu4K/ArmSmmu4K*.c)
 SRC+=("$B/PianoA830.cpp" "$B/PianoA830Board.cpp" "$B/PianoA830Survey.cpp" "$D/tooling/k27/NativeKextGlue.cpp")
+SRC+=("$D/drivers/common/PianoFirmware.cpp" "$D/drivers/common/PianoFirmwareCore.c" "$D/drivers/common/PianoFirmwareZlib.c" "$D/drivers/PianoPower/FatVolume.c")
 [ -f "$O/gen/PianoA830Firmware.c" ] && SRC+=("$O/gen/PianoA830Firmware.c")
 rm -rf "$O/obj"
 python3 "$D/tooling/k27/build-native-kext.py" PianoA830 "${SRC[@]}" -I "$A" -I "$A/platform/sm8750" -I "$K/ArmSmmu4K" -I "$K/AdrenoPM4" \
-  -I "$B" -I "$O/gen" -I "$GFX" -D ADRENO830_MACOS --obj "${K27_OBJ:-k27-native-obj}" --out "$O/obj"
+  -I "$B" -I "$O/gen" -I "$GFX" -I "$D/drivers/include" -I "$D/drivers/common" -I "$D/drivers/PianoPower" \
+  -D ADRENO830_MACOS --obj "${K27_OBJ:-k27-native-obj}" --out "$O/obj"
 rm -f "$O"/*.o
 python3 "$D/tooling/k27/coalesce-weak.py" "$O/obj/objects.json" "$O"
-python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "${K27_KERNEL:-$K27/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}"
+python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "${K27_KERNEL:-$K27/out/k27/kernel-k27-${K27_TREE_TOP:-0066}-native.macho}" \
+  --library-prefix _native_ufs_part_
 sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoA830.json" > "$D/out/k27/kext/PianoA830.json"
 echo "$D/out/k27/kext/PianoA830.json"

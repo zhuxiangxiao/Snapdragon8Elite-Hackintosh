@@ -38,18 +38,20 @@ class ProfileTests(unittest.TestCase):
         for token in ('piano-dpu-modes=120', 'piano-metal-v2-ws=1', 'piano-wifi-awdl=1',
                       'piano-video=6', 'piano-video-vt=1', 'piano-aks-ui=1', 'piano-bt=5',
                       'piano-audio=10', 'piano-keyboard-mt2=1', 'native-gop-display-dyn-refresh=1',
-                      'piano-backlight-full-range=1', 'data-persist=2', 'native-ufs-root-part=macos',
+                      'piano-backlight-full-range=1', 'native-ufs-root-part=macos',
                       'piano-gpu-pt-2m=1', 'piano-outside-pil=1'):
             self.assertIn(token, values['args'])
         self.assertNotIn('piano-dpu-modes=60', values['args'])
         self.assertNotIn('piano-gpu-pt-2m=0', values['args'])
-        for forbidden in ('piano-reset-after', 'data-store-lba=', 'bluetoothd', 'MLB', 'serial-number',
+        for forbidden in ('piano-reset-after', 'data-store-lba=', 'data-persist=',
+                          'data-volatile-mib=', 'data-volatile-reserve-mib=',
+                          'data-store-concurrent=', 'data-store-write-back=',
+                          'bluetoothd', 'MLB', 'serial-number',
                           'piano-wifi-country=', 'debug='):
             self.assertNotIn(forbidden, raw)
         helper = load_module('profile_args_test', ROOT / 'tooling/adt/profile_args.py')
-        args = helper.load_profile(profile, {'PIANO_DATA_STORE_LBA': SYNTHETIC_LBA})
-        self.assertIn(f'data-store-lba={SYNTHETIC_LBA}', args)
-        self.assertEqual(sum(x.startswith('data-persist=') for x in args), 1)
+        args = helper.load_profile(profile)
+        self.assertFalse(any(x.startswith(('data-store-lba=', 'data-persist=')) for x in args))
         merged = helper.merge_args(['x=1', 'piano-dpu-modes=120'], ['x=2', 'z=3'])
         self.assertEqual(merged, ['x=2', 'piano-dpu-modes=120', 'z=3'])
 
@@ -70,7 +72,7 @@ class ProfileTests(unittest.TestCase):
         values = tomllib.loads(profile.read_text())
         for token in ('piano-cpufreq-perf=1', 'piano-cpufreq-fullopp=0', 'piano-cpuidle=3',
                       'piano-cpuidle-period=60', 'piano-llcc-island=4', 'piano-llcc-island-live=1',
-                      'piano-dpu-modes=120', 'piano-metal-v2-ws=1', 'data-persist=2',
+                      'piano-dpu-modes=120', 'piano-metal-v2-ws=1',
                       'piano-wifi-en0=1', 'piano-wifi-en0-name=0', 'piano-wifi-awdl=1',
                       'native-gop-display-flip=1', 'native-gop-display-flip-lossless=1',
                       'piano-dpu-flip=4', 'piano-dpu-underrun=1', 'piano-gpu-idle=2',
@@ -87,10 +89,8 @@ class ProfileTests(unittest.TestCase):
         helper = load_module('profile_args_test', ROOT / 'tooling/adt/profile_args.py')
         builder = load_module('ram_builder_test', ROOT / 'tooling/bootimg/build-ram-images.py')
         boot = load_module('boot_args_test', ROOT / 'tooling/adt/boot_args.py')
-        args = helper.load_profile(profile, {'PIANO_DATA_STORE_LBA': SYNTHETIC_LBA})
-        base = builder.deny_exec(helper.merge_args(args, []), (), [])
-        base = [x for x in base if x.split('=', 1)[0] != 'data-persist'] + ['data-persist=2',
-                                                                             'droidvm-utc=20261220120000']
+        args = helper.load_profile(profile)
+        base = builder.deny_exec(helper.merge_args(args, []), (), []) + ['droidvm-utc=20261220120000']
         one, smp, tail = builder.boot_entry_args(boot, base)
         self.assertLessEqual(len(smp.encode()), 1013)
         merged_bytes = len(smp.encode()) + (1 + len(' '.join(tail).encode()) if tail else 0)
@@ -98,16 +98,14 @@ class ProfileTests(unittest.TestCase):
 
     def test_profile_boot_entry_args_fit_the_budgets(self):
         # The builder's --profile composition: the profile's own arguments merged with PIANO_EXTRA_ARGS
-        # (here empty), the managed data-persist token, and droidvm-utc -- never the K27_ARGS bringup set.
+        # (here empty), and droidvm-utc -- never the K27_ARGS bringup set.
         helper = load_module('profile_args_test', ROOT / 'tooling/adt/profile_args.py')
         builder = load_module('ram_builder_test', ROOT / 'tooling/bootimg/build-ram-images.py')
         boot = load_module('boot_args_test', ROOT / 'tooling/adt/boot_args.py')
         profile = ROOT / 'configs/profiles/piano-120hz-v2.toml'
-        args = helper.load_profile(profile, {'PIANO_DATA_STORE_LBA': SYNTHETIC_LBA})
+        args = helper.load_profile(profile)
         extra = helper.merge_args(args, [])
-        base = builder.deny_exec(extra, (), [])
-        base = [x for x in base if x.split('=', 1)[0] != 'data-persist'] + ['data-persist=2',
-                                                                             'droidvm-utc=20261220120000']
+        base = builder.deny_exec(extra, (), []) + ['droidvm-utc=20261220120000']
         one, smp, tail = builder.boot_entry_args(boot, base)
         # The loader lines (each with its CPU entry suffix) and the merged boot-args stay inside their budgets.
         self.assertLessEqual(len(one.encode()), 1008)
@@ -130,14 +128,11 @@ class ProfileTests(unittest.TestCase):
         builder = load_module('ram_builder_test', ROOT / 'tooling/bootimg/build-ram-images.py')
         boot = load_module('boot_args_test', ROOT / 'tooling/adt/boot_args.py')
         profile = ROOT / 'configs/profiles/piano-120hz-v2.toml'
-        args = helper.load_profile(profile, {'PIANO_DATA_STORE_LBA': SYNTHETIC_LBA,
-                                             'PIANO_WIFI_COUNTRY': 'US',
+        args = helper.load_profile(profile, {'PIANO_WIFI_COUNTRY': 'US',
                                              'PIANO_DEBUG_FLAGS': 'debug=0x14e'})
         self.assertIn('piano-wifi-country=US', args)
         self.assertIn('debug=0x14e', args)
-        base = builder.deny_exec(helper.merge_args(args, []), (), [])
-        base = [x for x in base if x.split('=', 1)[0] != 'data-persist'] + ['data-persist=2',
-                                                                             'droidvm-utc=20261220120000']
+        base = builder.deny_exec(helper.merge_args(args, []), (), []) + ['droidvm-utc=20261220120000']
         one, smp, tail = builder.boot_entry_args(boot, base)
         self.assertLessEqual(len(smp.encode()), 1008)
         merged_bytes = len(smp.encode()) + (1 + len(' '.join(tail).encode()) if tail else 0)
@@ -156,15 +151,12 @@ class ProfileTests(unittest.TestCase):
         helper = load_module('profile_args_test', ROOT / 'tooling/adt/profile_args.py')
         builder = load_module('ram_builder_test', ROOT / 'tooling/bootimg/build-ram-images.py')
         boot = load_module('boot_args_test', ROOT / 'tooling/adt/boot_args.py')
-        args = helper.load_profile(profile, {'PIANO_DATA_STORE_LBA': SYNTHETIC_LBA,
-                                             'PIANO_WIFI_COUNTRY': 'US',
+        args = helper.load_profile(profile, {'PIANO_WIFI_COUNTRY': 'US',
                                              'PIANO_DEBUG_FLAGS': 'debug=0x14e'})
         self.assertIn('piano-wifi-country=US', args)
         self.assertIn('debug=0x14e', args)
         args = helper.merge_args(args, ['piano-mem-mode=adopted'])
-        base = builder.deny_exec(args, (), [])
-        base = [x for x in base if x.split('=', 1)[0] != 'data-persist'] + ['data-persist=2',
-                                                                             'droidvm-utc=20261220120000']
+        base = builder.deny_exec(args, (), []) + ['droidvm-utc=20261220120000']
         one, smp, tail = builder.boot_entry_args(boot, base)
         self.assertLessEqual(len(one.encode()), 1008)
         self.assertLessEqual(len(smp.encode()), 1008)

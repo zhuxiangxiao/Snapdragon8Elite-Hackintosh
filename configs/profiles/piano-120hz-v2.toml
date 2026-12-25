@@ -1,10 +1,9 @@
-# Public, machine-independent fix14-21g V2 baseline. 120 Hz only.
-# PIANO_DATA_STORE_LBA is required at build time for the selected device and seed.
+# Public, machine-independent V2 baseline. 120 Hz only (native APFS Volume Group, zero NativeRamBlock).
 # PIANO_WIFI_COUNTRY and PIANO_DEBUG_FLAGS are optional local overrides.
 format = 1
 name = "piano-120hz-v2"
 refresh_hz = 120
-optional_env = ["PIANO_WIFI_COUNTRY", "PIANO_DEBUG_FLAGS", "PIANO_DATA_STORE_LBA"]
+optional_env = ["PIANO_WIFI_COUNTRY", "PIANO_DEBUG_FLAGS"]
 args = [
   "kt_fixed_zones=120" ,
   "-no_slto_panic" ,
@@ -29,12 +28,8 @@ args = [
   "piano-long-boot-args=1" ,
   "native-ufs-root-part=macos" ,
   "panic_on_crash_disabled=1" ,
-  "data-volatile-mib=3072" ,
-  "data-volatile-reserve-mib=512" ,
   "cs-native4k-skip=1" ,
   "native-gop-display-flip=1" ,
-  "data-store-concurrent=2" ,
-  "data-store-write-back=1" ,
   "armcpu-self-ipi=1" ,
   "acm_fastsim=1" ,
   "native-ufs-wb=1" ,
@@ -43,7 +38,6 @@ args = [
   "native-ufs-maxio=1024" ,
   "debug-ack=2400000" ,
   "piano-metal-v2-ws=1" ,
-  "data-persist=2" ,
   # Deep cluster/rail cpuidle (ret + cl5 + ss3); override via PIANO_EXTRA_ARGS="piano-cpuidle=1" for A/B fallback.
   "piano-cpuidle=3" ,
   "piano-cpuidle-period=60" ,

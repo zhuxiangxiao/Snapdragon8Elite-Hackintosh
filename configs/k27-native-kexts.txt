@@ -3,8 +3,7 @@
 # §5, enforced by tooling/k27/check-native-kexts.py): none of the VM-era paravirtual kexts (virtio block root, Ethernet, audio,
 # video, input, the stub GPU accelerator, the virtio display).
 ARMPlatformStandIn   # AppleARMPlatform's classes, which IOMobileGraphicsFamily and its kexts link against; and a diagnostic-data stand-in on IOResources (docs/identity.md section 9: no MobileGestalt wait in iokit-restricted sandboxes; no hardware)
-NativeUfs            # UFS root windows + Data store
-NativeRamBlock       # the Data disk (RAM seed + changed pages in NativeUfs's store)
+NativeUfs            # UFS APFS Volume Group container (RW) + root windows
 NativeGopDisplay     # the display: CPU copy into the GOP framebuffer, and its AppleParavirtGPU nub
 PianoA830            # the Adreno 830 GPU (docs/drivers/gpu.md) and its AGXAccelerator; inert without piano-gpu=N (PIANO_GPU=2 adds it)
 PianoBacklight       # the panel backlight (2x KTZ8866 over software I2C, docs/drivers/backlight.md); inert without piano-backlight=N

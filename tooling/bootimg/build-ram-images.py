@@ -115,10 +115,7 @@ K27_ARGS = ['-v', 'debug=0x14e', 'kt_fixed_zones=120', '-no_slto_panic', 'tlto_u
             'piano-reset-to=bootloader',
             # Root from UFS (package/NativeUfs): the SHNGROOT windows OS/SystemOS in linux_rootfs, read only, unverified
             # build (no NATIVE_VERIFIED_BLOCK: development tablet); diagnostics in the console log.
-            'native-ufs-root=1', 'native-ufs-diagnostics=1',
-            # NativeRamBlock's changed Data pages in NativeUfs's store window at the end of linux_rootfs (2: read and write). A RAM image
-            # takes the value data_store_args gives (PIANO_DATA_PERSIST, else from the installed seed); build-esp.py sets its own.
-            'data-persist=' + os.environ.get('PIANO_DATA_PERSIST', '2')]
+            'native-ufs-root=1', 'native-ufs-diagnostics=1']
 # PIANO_RESET_AFTER=0: neither the timed reset nor the restart reason (k27 0056/0057 would be inert at 0 anyway), so the image boots
 # as the installed system does, e.g. for k27 0063's boot guard tests (docs/boot-guard.md, tooling/k27/build-guard-test-images.sh):
 # nothing then resets the tablet but what the image's own arguments arm.
@@ -468,7 +465,8 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False, profile=None
     payloads.mkdir(parents=True)
     shutil.copyfile(kc, payloads / 'kernel.macho')
     shutil.copyfile(trust, payloads / 'kernel.macho.trustcache')
-    shutil.copyfile(seed, payloads / 'scratch-data.img')
+    if seed is not None:
+        shutil.copyfile(seed, payloads / 'scratch-data.img')
     adt_file = payloads / 'kernel.macho.adt'
     shutil.copyfile(adt, adt_file)
     addon, sensor_pack = sensor_pack_addon(adt)
@@ -512,16 +510,30 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False, profile=None
     if scratch_plan and not exact:
         raise SystemExit('PIANO_SCRATCH_PLAN needs PIANO_EXACT_ARGS (the merged profile with the plan\'s binding; docs/tools/durability.md)')
     if exact:
-        mode = exact_store_mode(exact)
-        names = {'data-persist'} | {x.split('=', 1)[0] for x in extra}
+        names = {'data-persist', 'data-store-lba'} | {x.split('=', 1)[0] for x in extra}
         base = [x for x in exact if x != 'sheng-smp=1' and x.split('=', 1)[0] not in names] + extra
-        persist, store_record = data_store_args(seed, kc, base, exact_mode=mode)
-        base += persist
+        if seed is not None:
+            mode = exact_store_mode(exact)
+            persist, store_record = data_store_args(seed, kc, base, exact_mode=mode)
+            base += persist
+        else:
+            store_record = {'data_persist': 0, 'native_apfs_vg': True, 'seed_identity': None, 'installed_seed': None,
+                            'installed_seed_from': None, 'same_seed': False, 'kc_has_store_guard': False,
+                            'replace': None, 'flatten': False, 'scratch': False}
     else:
         # --profile is the daily-driver line: the profile's own arguments (merged with PIANO_EXTRA_ARGS above), never the
-        # bringup K27_ARGS set (-v, debug=0x14e, droidvm-tz, native-ufs-diagnostics stay out). A profile build asks for
-        # data-persist=2 unless PIANO_DATA_PERSIST explicitly overrides it (0: a volatile RAM test, no store LBA needed).
-        if profile:
+        # bringup K27_ARGS set (-v, debug=0x14e, droidvm-tz, native-ufs-diagnostics stay out). When --seed is omitted
+        # (native APFS Volume Group via NativeUfs), no scratch-data.img, data-persist= or data-store-lba= is emitted.
+        if seed is None:
+            store_record = {'data_persist': 0, 'native_apfs_vg': True, 'seed_identity': None, 'installed_seed': None,
+                            'installed_seed_from': None, 'same_seed': False, 'kc_has_store_guard': False,
+                            'replace': None, 'flatten': False, 'scratch': False}
+            if profile:
+                base = deny_exec(extra, (), deny_exec_env()) + [f'droidvm-utc={utc}']
+            else:
+                base = deny_exec(fast_boot(K27_ARGS, extra), extra, deny_exec_env()) + [f'droidvm-utc={utc}'] + extra
+            base = [x for x in base if x.split('=', 1)[0] not in ('data-persist', 'data-store-lba')]
+        elif profile:
             exact_mode = '2' if os.environ.get('PIANO_DATA_PERSIST') is None else None
             persist, store_record = data_store_args(seed, kc, extra, exact_mode=exact_mode)
             base = deny_exec(extra, (), deny_exec_env())
@@ -540,7 +552,7 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False, profile=None
         merged, status = ba.merged(smp, adt_file.read_bytes())
         if status != 'appended':
             raise SystemExit(f'piano-boot-args: the payload ADT does not give the kernel its set ({status})')
-        if scratch_plan:
+        if scratch_plan and seed is not None:
             pc = persist_common()
             effective = pc.check_scratch_plan(scratch_plan, pc.seed_info(payloads / 'scratch-data.img'), merged.split(),
                                               payloads / 'kernel.macho')
@@ -557,8 +569,9 @@ def macos_payload(work, kc, trust, seed, adt, utc, extra_ram=False, profile=None
     live = resumes and not store_record.get('replace') and not store_record.get('scratch')
     seed_reader_source = seed if not live else None
     ba.check_userland({'macos-1cpu': one, 'macos-8cpu': smp}, adt_file.read_bytes(), kc, seed=seed_reader_source, live=live)
+    initrd_line = 'initrd = "Payloads/scratch-data.img"\n' if seed is not None else ''
     entry = ('[[entry]]\nid = "{id}"\ntitle = "{title}"\ntype = "xnu"\npath = "Payloads/kernel.macho"\n'
-             'initrd = "Payloads/scratch-data.img"\nargs = "{args}"\n')
+             + initrd_line + 'args = "{args}"\n')
     (stage / 'EFI/UniXNU/unixnu.toml').write_text(
         '# piano M2: k27 (macOS 27.0.1) natively at EL1, RAM boot. No OS volume natively yet: expect the kernel log on the panel\n'
         '# and a wait for the root volume. The menu boots the default entry after MENU_TIMEOUT s (-1: wait for a key).\n'
@@ -632,11 +645,11 @@ def main():
                    help='use the bring-up K27_ARGS set instead of a profile (diagnostics: -v, debug=, reset timers)')
     p.add_argument('--utc', type=int, default=int(time.time()))
     a = p.parse_args()
-    macos_inputs = (a.kc, a.trust, a.seed, a.adt)
+    macos_inputs = (a.kc, a.trust, a.adt)
     if any(macos_inputs) and not all(macos_inputs):
-        p.error('--kc, --trust, --seed and --adt must be supplied together')
-    if a.extra_ram and not all(macos_inputs):
-        p.error('--extra-ram requires --kc, --trust, --seed and --adt')
+        p.error('--kc, --trust and --adt must be supplied together')
+    if (a.seed or a.extra_ram) and not all(macos_inputs):
+        p.error('--seed and --extra-ram require --kc, --trust and --adt')
     # The daily-driver default: a bare build (no --profile, no PIANO_PROFILE, no --legacy-k27-args)
     # gets the public 120 Hz profile -- the line with AWDL / en0 / Bluetooth / iCloud intact. The
     # seed-driven and test lines keep their exact previous behaviour: the bring-up signals
@@ -659,12 +672,12 @@ def main():
                   '--profile configs/profiles/piano-120hz-v2.toml for the daily driver', file=sys.stderr)
         elif a.kc and a.seed and not _seed_can_persist(a.seed, a.kc):
             print('note: the seed is not the installed one (Data runs volatile for it); using the seed-driven '
-                  'K27_ARGS set; --profile configs/profiles/piano-120hz-v2.toml with PIANO_DATA_STORE_LBA for the '
-                  'daily driver', file=sys.stderr)
+                  'K27_ARGS set; --profile configs/profiles/piano-120hz-v2.toml for the daily driver',
+                  file=sys.stderr)
         else:
             a.profile = DEVICE / 'configs' / 'profiles' / 'piano-120hz-v2.toml'
             print('note: no --profile; defaulting to the daily-driver profile configs/profiles/piano-120hz-v2.toml '
-                  '(PIANO_DATA_STORE_LBA required; --legacy-k27-args for the diagnostic K27_ARGS set)', file=sys.stderr)
+                  '(--legacy-k27-args for the diagnostic K27_ARGS set)', file=sys.stderr)
     if sha(MKBOOTIMG) != MKBOOTIMG_SHA256:
         raise SystemExit(f'{MKBOOTIMG} is not the Ubuntu RAM set\'s mkbootimg.py')
     a.out.mkdir(parents=True, exist_ok=True)
@@ -692,7 +705,8 @@ def main():
             image, info = pack(a.out, a.fd, a.dtb, ramdisk, work, f'boot-piano-macos-ram-{a.fd_name}')
             report['images'][image.name] = {**info, **extra, 'payload_sha256': sha(ramdisk), 'payload_bytes': ramdisk.stat().st_size,
                                             'kc_sha256': sha(a.kc), 'trust_sha256': sha(a.trust),
-                                            'seed_sha256': sha(a.seed), 'sha256': sha(image), 'bytes': image.stat().st_size}
+                                            'seed_sha256': sha(a.seed) if a.seed else None, 'sha256': sha(image),
+                                            'bytes': image.stat().st_size}
     (a.out / f'build-{a.fd_name}.json').write_text(json.dumps(report, indent=2) + '\n')
     for name, info in report['images'].items():
         print(f'{name}: {info["bytes"]} bytes sha256 {info["sha256"]}')

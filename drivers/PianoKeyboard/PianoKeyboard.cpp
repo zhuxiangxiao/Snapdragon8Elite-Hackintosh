@@ -128,6 +128,7 @@
 #include "../PianoTouch/PianoTouchClient.h"          // the touch screen's last contact: a cover tap during a screen touch is dropped
 #include <IOKit/IOMessage.h>
 #include <libkern/c++/OSBoolean.h>
+#include <PianoFirmware.h>
 #include <PianoPowerContract.h>
 #include <PianoPerfInput.h>   // the input boost's event to PianoThermal (2026-11-22)
 namespace { pianoperf::InputNotifier gPerfInput; }   // PianoThermal's input boost (PianoPerfInput.h)
@@ -139,12 +140,19 @@ SYSCTL_DECL(_machdep);
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last step reached, negative when it failed there.
 volatile int32_t piano_keyboard_stage = 0;
-// The MCU image, from out/native-kexts/PianoKeyboard/gen/PianoKeyboardFirmware.c (size 0 when built without it).
+// Optional legacy embedded MCU image from PianoKeyboardFirmware.c (size 0 in OSS runtime mode).
 extern const uint8_t piano_keyboard_firmware[];
 extern const uint64_t piano_keyboard_firmware_size;
 }
 
 namespace {
+
+// Multi-version SHA-256 whitelist pins for runtime firmware loading (EFI/UniXNU/firmware/PianoKeyboard/MCU_Upgrade.bin).
+static __attribute__((used, aligned(8))) const PianoFirmwarePin kKeyboardPins[] = {
+  {PIANO_FW_PIN_MAGIC_INIT, "PianoKeyboard/MCU_Upgrade.bin", 83436u, 0u,
+   {0xc0, 0x3d, 0x6b, 0x65, 0x0c, 0xb8, 0x5a, 0x98, 0x33, 0x59, 0xc6, 0x68, 0x6d, 0x83, 0x18, 0x75,
+    0xdf, 0x10, 0xee, 0x12, 0x06, 0xfd, 0x31, 0xaf, 0xc1, 0x40, 0x3b, 0xae, 0xfe, 0xb7, 0xe4, 0x07}},
+};
 
 struct Args {
   uint32_t level, stop, trace, halfUs, pollMs, rails, touchpad, backlight, tap, invert, divide, mouse, auth, raw, fnrow, hall, lid;
@@ -797,6 +805,7 @@ class PianoKeyboard : public IOService {
   volatile bool fServing = false;
   bool fSleepWanted = false, fParked = false;
   uint32_t fSleeps = 0, fStatusCfg = 0;
+  PianoFirmware fFwStore = {};
 
   static void threadMain(void *self, wait_result_t);
   static bool eventServicePublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
@@ -807,6 +816,7 @@ class PianoKeyboard : public IOService {
   bool setupPins();
   bool setupRails();
   bool powerOn();
+  bool ensureFirmware(uint32_t waitS, int *fwRc = nullptr);
   bool loadFirmware();
   void armIrq();
   bool publish();
@@ -964,11 +974,30 @@ void PianoKeyboard::run()
 {
   if (!step(1, "survey (read only): pins, hall sensor, rails, RSC")) return;
   survey();
-  const bool served = step(2, "pins: reset/sleep low (asserted), gpio56/57/97/95 GPIO inputs") && setupPins() &&
-                      step(3, "rails: RPMh votes L11B 1.8 V then L14B 3.3 V") && setupRails() &&
-                      step(4, "power-on: reset released, boot ROM 500 ms, sleep released 50 ms; boot ROM id and state") && powerOn() &&
-                      step(5, "firmware: header, data blocks, verify, boot") && loadFirmware() &&
-                      step(6, "serving: gpio97 edges latched and polled, frames read from register 0x4c");
+  const bool hwReady = step(2, "pins: reset/sleep low (asserted), gpio56/57/97/95 GPIO inputs") && setupPins() &&
+                       step(3, "rails: RPMh votes L11B 1.8 V then L14B 3.3 V") && setupRails() &&
+                       step(4, "power-on: reset released, boot ROM 500 ms, sleep released 50 ms; boot ROM id and state") && powerOn();
+  bool served = false;
+  if (hwReady) {
+    int fwRc = PIANO_FW_OK;
+    if (!step(5, "firmware: header, data blocks, verify, boot")) {
+      served = false;
+    } else if (!ensureFirmware(60, &fwRc)) {
+      if (fwRc == PIANO_FW_NOT_FOUND || fwRc == PIANO_FW_NO_ESP) {
+        note("WARNING: runtime firmware %s/%s absent (%s); degrading cleanly to read-only survey / hall-sensor monitoring",
+             PIANO_FW_DIR, kKeyboardPins[0].path, piano_fw_error(fwRc));
+        setProperty("piano-keyboard-degraded", "read-only-hall-only");
+      } else {
+        note("WARNING: runtime firmware %s/%s unusable (%s); degrading to hall-sensor monitoring",
+             PIANO_FW_DIR, kKeyboardPins[0].path, piano_fw_error(fwRc));
+        setProperty("piano-keyboard-degraded", "firmware-error");
+      }
+      stage(-5, "firmware: runtime image absent (stopped before download)");
+    } else {
+      served = loadFirmware() &&
+               step(6, "serving: gpio97 edges latched and polled, frames read from register 0x4c");
+    }
+  }
   setProperty("piano-keyboard-stage", uint64_t(uint32_t(piano_keyboard_stage)), 32);
   if (!served) {
     armHallEdge();
@@ -1016,10 +1045,14 @@ void PianoKeyboard::survey()
       note("rsc: cannot map %#llx", (unsigned long long)kRscDrv);
     }
   }
-  uint32_t code = 0;
-  const int image = imageCheck(piano_keyboard_firmware, uint32_t(piano_keyboard_firmware_size), &code);
-  note("firmware: %llu bytes, %s (code %u bytes, %u blocks)", (unsigned long long)piano_keyboard_firmware_size,
-       image ? "NOT usable" : "image checks pass", code, (code + kDataChunk - 1) / kDataChunk);
+  if (!piano_keyboard_firmware_size) {
+    note("firmware: runtime (%s/%s; not embedded in kext)", PIANO_FW_DIR, kKeyboardPins[0].path);
+  } else {
+    uint32_t code = 0;
+    const int image = imageCheck(piano_keyboard_firmware, uint32_t(piano_keyboard_firmware_size), &code);
+    note("firmware: embedded %llu bytes, %s (code %u bytes, %u blocks)", (unsigned long long)piano_keyboard_firmware_size,
+         image ? "NOT usable" : "image checks pass", code, (code + kDataChunk - 1) / kDataChunk);
+  }
 }
 
 // ------------------------------------------------------------------------------------------------------------ the hall sensor
@@ -1271,17 +1304,50 @@ bool PianoKeyboard::powerOn()
   return true;
 }
 
+bool PianoKeyboard::ensureFirmware(uint32_t waitS, int *fwRc)
+{
+  if (fwRc) *fwRc = PIANO_FW_OK;
+  if (fFwStore.data && fFwStore.size) return true;
+  piano_fw_release(&fFwStore);
+  const int rc = piano_fw_load_any(kKeyboardPins, sizeof kKeyboardPins / sizeof kKeyboardPins[0],
+                                   piano_keyboard_firmware, piano_keyboard_firmware_size, waitS, &fFwStore);
+  if (fwRc) *fwRc = rc;
+  if (rc != PIANO_FW_OK) {
+    note("firmware: %s/%s: %s (%s)", PIANO_FW_DIR, kKeyboardPins[0].path, piano_fw_error(rc),
+         fFwStore.trail[0] ? fFwStore.trail : "no source tried");
+    piano_fw_release(&fFwStore);
+    return false;
+  }
+  uint32_t code = 0;
+  const int checked = imageCheck(fFwStore.data, fFwStore.size, &code);
+  if (checked) {
+    note("firmware: image check %d (-1 size, -2 magic, -3 code size, -4 code sum) from %s",
+         checked, piano_fw_source(fFwStore.source));
+    piano_fw_release(&fFwStore);
+    if (fwRc) *fwRc = PIANO_FW_DAMAGED;
+    return false;
+  }
+  note("firmware: loaded %u bytes (code %u bytes, %u blocks) from %s (%s)", fFwStore.size, code,
+       (code + kDataChunk - 1) / kDataChunk, piano_fw_source(fFwStore.source),
+       fFwStore.trail[0] ? fFwStore.trail : "ok");
+  return true;
+}
+
 bool PianoKeyboard::loadFirmware()
 {
   const uint64_t t0 = nowMs();
-  uint32_t code = 0;
-  const int checked = imageCheck(piano_keyboard_firmware, uint32_t(piano_keyboard_firmware_size), &code);
-  if (checked) {
-    note("firmware: image check %d (-1 size, -2 magic, -3 code size, -4 code sum); built without MCU_Upgrade.bin?", checked);
+  if (!ensureFirmware(60)) {
     stage(-5, "firmware: no usable image");
     return false;
   }
-  headerCommand(fWire, piano_keyboard_firmware, code);
+  uint32_t code = 0;
+  const int checked = imageCheck(fFwStore.data, fFwStore.size, &code);
+  if (checked) {
+    note("firmware: image check %d (-1 size, -2 magic, -3 code size, -4 code sum)", checked);
+    stage(-5, "firmware: no usable image");
+    return false;
+  }
+  headerCommand(fWire, fFwStore.data, code);
   I2c r = fBus.write(kAddress, fWire, kHeaderWire);
   IOSleep(3);
   const int header = r == I2c::ok && romWrite(kRomState) ? romRead() : -1;
@@ -1292,7 +1358,7 @@ bool PianoKeyboard::loadFirmware()
   }
   unsigned blocks = 0;
   for (uint32_t offset = 0; offset < code; ++blocks) {
-    const unsigned n = dataCommand(fWire, piano_keyboard_firmware, code, offset);
+    const unsigned n = dataCommand(fWire, fFwStore.data, code, offset);
     r = fBus.write(kAddress, fWire, kDataWire);
     IOSleep(3);
     if (r != I2c::ok) {

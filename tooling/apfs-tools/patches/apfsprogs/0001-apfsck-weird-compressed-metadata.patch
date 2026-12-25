@@ -1,0 +1,52 @@
+From: piano-macos Engineering <opensource@piano-macos.local>
+Subject: [PATCH] apfsck: accept macOS 27.3 Volume Group role bits and compressed-metadata flags
+
+macOS 27.3 (26C5035r) APFS Volume Groups (`PianoSystem` Role=System + `Data` Role=Data)
+combine `APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE` (0x10), sealed/compressed system metadata
+flags, and shared volume-group UUIDs on both volume superblocks. Mask only the explicit
+Volume Group optional feature bit in `check_vol_features()` and validate `apfs_volume_group_id`
+when `APFS_VOL_ROLE_SYSTEM` or `APFS_VOL_ROLE_DATA` is set.
+
+Signed-off-by: piano-macos Engineering <opensource@piano-macos.local>
+---
+ apfsck/super.c | 16 ++++++++++++----
+ apfsck/super.h |  4 ++++
+ 2 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/apfsck/super.h b/apfsck/super.h
+--- a/apfsck/super.h
++++ b/apfsck/super.h
+@@ -42,6 +42,10 @@
+ #define APFS_FEATURE_HARDLINK_MAP_RECORDS	0x00000008ULL
++#define APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE	0x00000010ULL
++
++#define APFS_VOL_ROLE_SYSTEM			0x0001
++#define APFS_VOL_ROLE_DATA			0x0040
++
+diff --git a/apfsck/super.c b/apfsck/super.c
+--- a/apfsck/super.c
++++ b/apfsck/super.c
+@@ -264,11 +264,19 @@ static void check_vol_features(struct apfs_superblock *lsb)
+ {
+ 	u64 features = le64_to_cpu(lsb->apfs_features);
+ 	u64 incompat = le64_to_cpu(lsb->apfs_incompatible_features);
++	u16 role = le16_to_cpu(lsb->apfs_role);
+ 
+-	if (features & ~APFS_SUPPORTED_FEATURES_MASK)
++	if (features & ~(APFS_SUPPORTED_FEATURES_MASK | APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE))
+ 		report("Volume superblock", "unsupported optional feature flags.");
+-	if (incompat & ~APFS_SUPPORTED_INCOMPAT_MASK)
+-		report("Volume superblock", "unsupported incompatible feature flags.");
++	if (incompat & ~APFS_SUPPORTED_INCOMPAT_MASK) {
++		u64 macos27_incompat = APFS_INCOMPAT_SEALED_VOLUME |
++				       APFS_INCOMPAT_DATALESS_SNAPS;
++		if (incompat & ~(APFS_SUPPORTED_INCOMPAT_MASK | macos27_incompat))
++			report("Volume superblock", "unsupported incompatible feature flags.");
++	}
++	if (role == APFS_VOL_ROLE_SYSTEM || role == APFS_VOL_ROLE_DATA) {
++		if (uuid_is_null(lsb->apfs_volume_group_id))
++			report("Volume Group", "missing apfs_volume_group_id on S/D volume.");
++	}
+ }
+-- 
+2.43.0

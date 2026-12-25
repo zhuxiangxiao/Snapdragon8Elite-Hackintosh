@@ -62,7 +62,7 @@ FORBIDDEN_EXACT = frozenset({
     'rawdump', 'storsec', 'cache', 'recovery', 'fsc', 'fsg', 'modemst1',
     'modemst2', 'ddr', 'cdt', 'ssd', 'keystore', 'limits', 'logfs',
     'windows', 'win', 'win11', 'win10', 'winpe', 'winre', 'msr',
-    'esp', 'efi', 'sunuefi_esp', 'sunuefi_root', 'linux_rootfs',
+    'esp', 'efi', 'macos_esp', 'sunuefi_esp', 'sunuefi_root', 'linux_rootfs',
 })
 
 FORBIDDEN_PREFIXES = (
@@ -260,7 +260,7 @@ def detect_multiboot_partitions(gpt: dict) -> dict:
     by_low = {p['name'].strip().lower(): p for p in parts}
 
     esp = None
-    for cand in ('sunuefi_esp', 'esp', 'efi'):
+    for cand in ('macos_esp', 'sunuefi_esp', 'esp', 'efi'):
         if cand in by_low:
             esp = by_low[cand]
             break

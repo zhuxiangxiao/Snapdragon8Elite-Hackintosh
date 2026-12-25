@@ -23,15 +23,30 @@ bounded() {
   return $rc
 }
 
-# ---- 1. Available RAM (adopted window >= 22 GiB, else >= 20 GiB) ----
-mem_mode=$(sysctl -n kern.bootargs 2>/dev/null | grep -o 'piano-mem-mode=[a-z0-9]*' | head -1 | cut -d= -f2)
-[ -n "$mem_mode" ] || mem_mode=$(ioreg -r -p IODeviceTree -n chosen -l -d 1 2>/dev/null | grep -o 'piano-mem-mode=[a-z0-9]*' | head -1 | cut -d= -f2)
+# ---- 1. Available RAM (scaled by piano-ram-gb= SKU tier / adopted memory window) ----
+boot_args_mem="$(sysctl -n kern.piano_bootargs 2>/dev/null || sysctl -n kern.bootargs 2>/dev/null || true) $(ioreg -r -p IODeviceTree -n chosen -l -d 1 2>/dev/null || true)"
+mem_mode=$(printf '%s' "$boot_args_mem" | grep -o 'piano-mem-mode=[a-z0-9]*' | head -1 | cut -d= -f2)
+ram_gb=$(printf '%s' "$boot_args_mem" | grep -o 'piano-ram-gb=[0-9]*' | head -1 | cut -d= -f2)
 mem=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
-if [ "$mem_mode" = "adopted" ]; then need=23622320128; else need=21474836480; fi
+case "${ram_gb:-24}" in
+  8)  need=4294967296 ;;    # 8 GiB SKU (5 GiB macOS window minus firmware carveouts)
+  12) need=8589934592 ;;    # 12 GiB SKU (9 GiB macOS window minus carveouts)
+  16) need=12884901888 ;;   # 16 GiB SKU (13 GiB macOS window minus carveouts)
+  24)
+    if [ "$mem_mode" = "adopted" ]; then
+      need=23622320128
+    else
+      need=21474836480
+    fi
+    ;;
+  *)
+    need=$(( ${ram_gb:-20} * 1073741824 / 2 ))
+    ;;
+esac
 if [ "$mem" -ge "$need" ] 2>/dev/null; then
-  add_result PASS "01 RAM" "hw.memsize=$mem >= $need (mem-mode=${mem_mode:-default})"
+  add_result PASS "01 RAM" "hw.memsize=$mem >= $need (ram-gb=${ram_gb:-24} mem-mode=${mem_mode:-default})"
 else
-  add_result FAIL "01 RAM" "hw.memsize=$mem < $need (mem-mode=${mem_mode:-default})"
+  add_result FAIL "01 RAM" "hw.memsize=$mem < $need (ram-gb=${ram_gb:-24} mem-mode=${mem_mode:-default})"
 fi
 
 # ---- 2. USB Host A2 (our PianoXhciHost controller registered) ----
@@ -121,21 +136,23 @@ else
   add_result FAIL "11 PianoCamera" "PianoCamera not in the registry"
 fi
 
-# ---- 12. Persistent Data + APFS volume groups ----
-boot_args_all="$(sysctl -n kern.bootargs 2>/dev/null || true) $(ioreg -r -p IODeviceTree -n chosen -l -d 1 2>/dev/null || true)"
-ram_block=$(ioreg -rc NativeRamBlock -l 2>/dev/null || true)
+# ---- 12. NativeUfs RW + APFS Volume Group (PianoSystem + Data, rosp=2) ----
+ufs_block=$(ioreg -rc NativeUfsBlock -l 2>/dev/null || true)
+rosp=$(sysctl -n vfs.generic.apfs.rosp 2>/dev/null || echo "")
 vg_out=$(bounded 5 /usr/sbin/diskutil apfs listVolumeGroups 2>/dev/null)
 vg_rc=$?
-if printf '%s' "$boot_args_all" | grep -Eq '(^|[[:space:]"])data-persist=2([[:space:]"]|$)' \
-   && printf '%s' "$ram_block" | grep -Eq '"Errors \(Read\)"[[:space:]]*=[[:space:]]*0([^0-9]|$)' \
-   && printf '%s' "$ram_block" | grep -Eq '"Errors \(Write\)"[[:space:]]*=[[:space:]]*0([^0-9]|$)' \
+if printf '%s' "$ufs_block" | grep -Eq '"PianoUfsReadErrors"[[:space:]]*=[[:space:]]*0([^0-9]|$)' \
+   && printf '%s' "$ufs_block" | grep -Eq '"PianoUfsWriteErrors"[[:space:]]*=[[:space:]]*0([^0-9]|$)' \
+   && [ "$rosp" = "2" ] \
    && df /System/Volumes/Data >/dev/null 2>&1 \
    && [ "$vg_rc" -eq 0 ] \
    && printf '%s' "$vg_out" | grep -q "Volume Group" \
+   && printf '%s' "$vg_out" | grep -q "PianoSystem" \
+   && printf '%s' "$vg_out" | grep -q "Data" \
    && ! printf '%s' "$vg_out" | grep -q "No APFS Volume Groups"; then
-  add_result PASS "12 Persistent Data + APFS" "data-persist=2 + NativeRamBlock read/write errors=0 + Data mounted + listVolumeGroups ok"
+  add_result PASS "12 NativeUfs + APFS Volume Group" "PianoUfsRead/WriteErrors=0 + rosp=2 + /System/Volumes/Data + PianoSystem/Data VG ok"
 else
-  add_result FAIL "12 Persistent Data + APFS" "data-persist=2, NativeRamBlock errors, Data mount, or listVolumeGroups failed"
+  add_result FAIL "12 NativeUfs + APFS Volume Group" "NativeUfs errors, rosp!=2 ($rosp), Data mount, or PianoSystem/Data VG check failed"
 fi
 
 # ---- structured table ----

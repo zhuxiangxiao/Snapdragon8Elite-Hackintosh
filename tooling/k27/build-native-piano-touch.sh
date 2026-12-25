@@ -1,28 +1,15 @@
 #!/bin/bash
-# Build package/PianoTouch (the NT36532E touch screen on QUP1 SE2: GENI SPI with SE DMA, or SPI by hand; the host download; the
+# Build drivers/PianoTouch (the NT36532E touch screen on QUP1 SE2: GENI SPI with SE DMA, or SPI by hand; the host download; the
 # matrix decoder, the contacts and their gestures; a HID pointer for macOS) as a k27 native kext: the host tests first
-# (tests/geni_spi_host.c: GeniSpi.c against its register model; tests/touch_host.cpp: the protocol against an NT36532E model, the
-# staged images downloaded into it, the decoder, the tracker, palms and every gesture on synthetic frames, the HID descriptor and
-# reports, the clock decoding, the frame pace; tests/touch_mt_host.cpp: the multitouch device, its routing and the test injection;
-# tests/touch_native_host.cpp: the native touch screen), then
-# the panel images staged and embedded, then the objects in
-# out/native-kexts/PianoTouch for tooling/k27/kext/PianoTouch.json. Prints out/k27/kext/PianoTouch.json (resolved) last.
-# Inert without the boot argument piano-touch (package/PianoTouch/PianoTouch.cpp, docs/drivers/touch.md).
+# (drivers/common/tests/run-firmware-tests.py, tests/geni_spi_host.c, tests/touch_host.cpp, tests/touch_mt_host.cpp,
+# tests/touch_native_host.cpp), then runtime PianoFirmware pins + objects in out/native-kexts/PianoTouch for
+# tooling/k27/kext/PianoTouch.json. Prints out/k27/kext/PianoTouch.json (resolved) last.
+# Inert without the boot argument piano-touch (drivers/PianoTouch/PianoTouch.cpp, docs/drivers/touch.md).
 #   environment: PIANO_K27_TREE (the k27 tree, read only: compile recipes, out/x12377/inc-hid), K27_OBJ (default k27-native-obj),
-#                CC/CXX (host compilers for the tests), PIANO_TOUCH_FW_DIR (the directory with novatek_nt36532_piano_fw_{boe,csot}.bin;
-#                default ../xiaomipad-8pro-mainline's firmware/novatek/piano), PIANO_TOUCH_NO_FIRMWARE=1 (build without them: step 5
-#                then stops with "no usable image"), PIANO_TOUCH_CALIBRATION (this unit's Ubuntu touchscreen calibration, from the
-#                environment or ~/.config/piano/env; PIANO_TOUCH_CALIBRATION= in the environment does not read the file),
-#                PIANO_TOUCH_INVERT_Y (this unit's Y orientation, environment or ~/.config/piano/env: 1 reversed, 0 not; the
-#                default of piano-touch-flip=auto, before the calibration's invert_y and the panel; docs/drivers/touch.md §5),
-#                K27_KERNEL (the kernel the KC will link, default the 0059 one: the import check, and the CPU latency hold compiled
-#                in when it exports piano_cpuidle_latency_hold), LLVM_NM
-# The calibration (private: made by xiaomipad-8pro-mainline tools/extract-thp-calibration.py from the vendor thp_config.ini) is
-# checked and turned into out/native-kexts/PianoTouch/gen/PianoTouchCalibration.h by tooling/k27/gen-touch-calibration.py, which
-# prints which one is used; absent or invalid: the linear map. Neither the file, its path nor its hash is in any committed file.
-# The images (the stock OS3.0.303.0 odm_a files, pinned below as xiaomipad-8pro-mainline firmware/piano-input.json pins them) are
-# Novatek's/Xiaomi's and never committed: they are copied into the ignored out/native-kexts/PianoTouch/firmware and .incbin'd from
-# there. A missing one is left out (with a warning); one that is not the pinned file stops the build.
+#                CC/CXX (host compilers for the tests), PIANO_TOUCH_FW_DIR (optional directory with novatek_nt36532_piano_fw_{boe,csot}.bin;
+#                staged into out/firmware/PianoTouch/ when present), PIANO_TOUCH_EMBED_FW=1 (optional debug mode: .incbin firmware
+#                when present; default 0 = OSS runtime loading from EFI/UniXNU/firmware/PianoTouch/), PIANO_TOUCH_CALIBRATION,
+#                PIANO_TOUCH_INVERT_Y, K27_KERNEL, LLVM_NM
 set -euo pipefail
 D=$(cd "$(dirname "$0")/../.." && pwd)
 # shellcheck source=tooling/lib/portable.sh
@@ -32,10 +19,15 @@ HID=$K/out/x12377/inc-hid
 DRV_ROOT=${PIANO_DRIVERS_DIR:-$D/drivers}
 P=$DRV_ROOT/PianoTouch; O=$D/out/native-kexts/PianoTouch
 [ -f "$HID/IOKit/hid/IOHIDDevice.h" ] || { echo "Error: no IOKit/hid headers at $HID" >&2; exit 1; }
-mkdir -p "$O/host-tests" "$O/gen" "$O/firmware" "$D/out/k27/kext"
+mkdir -p "$O/host-tests" "$O/gen" "$O/firmware" "$D/out/firmware/PianoTouch" "$D/out/k27/kext"
 FW_DIR=${PIANO_TOUCH_FW_DIR:-}
 if [ -z "$FW_DIR" ]; then
-  for CAND in     "$D/../xiaomipad-8pro-mainline/firmware/novatek/piano"     "$HOME/xiaomipad-8pro-mainline/firmware/novatek/piano"     "$HOME/Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware/novatek/piano"     "$O/firmware"; do
+  for CAND in \
+      "$D/../xiaomipad-8pro-mainline/firmware/novatek/piano" \
+      "$HOME/xiaomipad-8pro-mainline/firmware/novatek/piano" \
+      "$HOME/Downloads/XiaomiPad8Pro-Ubuntu/xiaomipad-8pro-mainline/firmware/novatek/piano" \
+      "$D/out/firmware/PianoTouch" \
+      "$O/firmware"; do
     if [ -f "$CAND/novatek_nt36532_piano_fw_boe.bin" ]; then
       FW_DIR=$CAND
       break
@@ -44,42 +36,36 @@ if [ -z "$FW_DIR" ]; then
   [ -n "$FW_DIR" ] || FW_DIR="$D/../xiaomipad-8pro-mainline/firmware/novatek/piano"
 fi
 GEN=$O/gen/PianoTouchFirmware.c
-PRESERVE_FW_OBJ=0
+EMBED_FW=${PIANO_TOUCH_EMBED_FW:-0}
+if [ "${PIANO_TOUCH_NO_FIRMWARE:-0}" = 1 ]; then
+  EMBED_FW=0
+fi
 STAGED=()
-if [ "${PIANO_TOUCH_NO_FIRMWARE:-0}" != 1 ] && [ ! -f "$FW_DIR/novatek_nt36532_piano_fw_boe.bin" ]; then
-  if [ -f "$O/PianoTouchFirmware.o" ] && [ "$(wc -c < "$O/PianoTouchFirmware.o" | tr -d ' ')" -ge 245760 ]; then
-    PRESERVE_FW_OBJ=1
-    echo "PianoTouch: preserving existing embedded PianoTouchFirmware.o ($(wc -c < "$O/PianoTouchFirmware.o" | tr -d ' ') bytes; PIANO_TOUCH_FW_DIR not found)" >&2
+printf '%s\n' '// Generated by tooling/k27/build-native-piano-touch.sh (size 0 in OSS runtime mode; firmware loaded via PianoFirmware).' > "$GEN.tmp"
+for PANEL in boe:b7999389d49decb14019e24ce68c6fbb0a388e26391b9b0ab913e285c5e44c6b csot:14b30bb7799d273f6c5d967376694c2cbd3056f3939135ceda70ebec64abfa7a; do
+  NAME=${PANEL%%:*} SHA=${PANEL#*:} BYTES=245760
+  SRC=$FW_DIR/novatek_nt36532_piano_fw_$NAME.bin
+  DST=$O/firmware/novatek_nt36532_piano_fw_$NAME.bin
+  ESP_DST=$D/out/firmware/PianoTouch/novatek_nt36532_piano_fw_$NAME.bin
+  if [ "${PIANO_TOUCH_NO_FIRMWARE:-0}" != 1 ] && [ -f "$SRC" ]; then
+    [ "$(wc -c < "$SRC" | tr -d ' ')" = "$BYTES" ] && [ "$(piano_sha256_file "$SRC")" = "$SHA" ] \
+      || { echo "Error: $SRC is not the pinned image ($BYTES bytes, sha256 $SHA)" >&2; exit 1; }
+    cmp -s "$SRC" "$DST" || cp "$SRC" "$DST"
+    cmp -s "$SRC" "$ESP_DST" || cp "$SRC" "$ESP_DST"
+    STAGED+=("$DST")
   else
-    echo "Error: missing BOE touch firmware at $FW_DIR/novatek_nt36532_piano_fw_boe.bin and no valid prebuilt $O/PianoTouchFirmware.o (>=245760 bytes); set PIANO_TOUCH_FW_DIR (or PIANO_TOUCH_NO_FIRMWARE=1 explicitly)" >&2
-    exit 1
+    rm -f "$DST"
   fi
-fi
-if [ "$PRESERVE_FW_OBJ" != 1 ]; then
-  printf '%s\n' '// Generated by tooling/k27/build-native-piano-touch.sh: the pinned panel images from the ignored out/ copy (never committed).' > "$GEN.tmp"
-  for PANEL in boe:b7999389d49decb14019e24ce68c6fbb0a388e26391b9b0ab913e285c5e44c6b csot:14b30bb7799d273f6c5d967376694c2cbd3056f3939135ceda70ebec64abfa7a; do
-    NAME=${PANEL%%:*} SHA=${PANEL#*:} BYTES=245760
-    SRC=$FW_DIR/novatek_nt36532_piano_fw_$NAME.bin DST=$O/firmware/novatek_nt36532_piano_fw_$NAME.bin
-    if [ "${PIANO_TOUCH_NO_FIRMWARE:-0}" != 1 ] && [ -f "$SRC" ]; then
-      [ "$(wc -c < "$SRC" | tr -d ' ')" = "$BYTES" ] && [ "$(piano_sha256_file "$SRC")" = "$SHA" ] \
-        || { echo "Error: $SRC is not the pinned image ($BYTES bytes, sha256 $SHA)" >&2; exit 1; }
-      cmp -s "$SRC" "$DST" || cp "$SRC" "$DST"
-      STAGED+=("$DST")
-      printf '%s\n' "__asm__(\".section __DATA,__const\\n.p2align 3\\n.globl _piano_touch_firmware_$NAME\\n_piano_touch_firmware_$NAME:\\n.incbin \\\"$DST\\\"\\n.p2align 3\\n.globl _piano_touch_firmware_${NAME}_size\\n_piano_touch_firmware_${NAME}_size:\\n.quad $BYTES\\n\");" \
-        "const char piano_touch_firmware_${NAME}_sha[] = \"$SHA\";" >> "$GEN.tmp"
-    else
-      if [ "${PIANO_TOUCH_NO_FIRMWARE:-0}" != 1 ] && [ "$NAME" = boe ]; then
-        echo "Error: missing required BOE touch firmware at $SRC (set PIANO_TOUCH_FW_DIR or PIANO_TOUCH_NO_FIRMWARE=1)" >&2
-        exit 1
-      fi
-      [ "${PIANO_TOUCH_NO_FIRMWARE:-0}" = 1 ] || echo "Warning: no $SRC: PianoTouch built without the $NAME image (step 5 stops on that panel)" >&2
-      rm -f "$DST"
-      printf '%s\n' "__asm__(\".section __DATA,__const\\n.p2align 3\\n.globl _piano_touch_firmware_$NAME\\n_piano_touch_firmware_$NAME:\\n.quad 0\\n.globl _piano_touch_firmware_${NAME}_size\\n_piano_touch_firmware_${NAME}_size:\\n.quad 0\\n\");" \
-        "const char piano_touch_firmware_${NAME}_sha[] = \"none\";" >> "$GEN.tmp"
-    fi
-  done
-  cmp -s "$GEN.tmp" "$GEN" && rm -f "$GEN.tmp" || mv "$GEN.tmp" "$GEN"
-fi
+  if [ "$EMBED_FW" = 1 ] && [ -f "$DST" ]; then
+    printf '%s\n' "__asm__(\".section __DATA,__const\\n.p2align 3\\n.globl _piano_touch_firmware_$NAME\\n_piano_touch_firmware_$NAME:\\n.incbin \\\"$DST\\\"\\n.p2align 3\\n.globl _piano_touch_firmware_${NAME}_size\\n_piano_touch_firmware_${NAME}_size:\\n.quad $BYTES\\n\");" \
+      "const char piano_touch_firmware_${NAME}_sha[] = \"$SHA\";" >> "$GEN.tmp"
+  else
+    printf '%s\n' "__asm__(\".section __DATA,__const\\n.p2align 3\\n.globl _piano_touch_firmware_$NAME\\n_piano_touch_firmware_$NAME:\\n.quad 0\\n.globl _piano_touch_firmware_${NAME}_size\\n_piano_touch_firmware_${NAME}_size:\\n.quad 0\\n\");" \
+      "const char piano_touch_firmware_${NAME}_sha[] = \"$SHA\";" >> "$GEN.tmp"
+  fi
+done
+cmp -s "$GEN.tmp" "$GEN" && rm -f "$GEN.tmp" || mv "$GEN.tmp" "$GEN"
+
 # The calibration: PIANO_TOUCH_CALIBRATION set (even empty) in the environment wins over ~/.config/piano/env.
 CAL_ARGS=()
 if [ "${PIANO_TOUCH_CALIBRATION+set}" = set ]; then
@@ -90,6 +76,7 @@ python3 "$P/tests/calibration_gen_test.py" >&2 || { echo "Error: calibration gen
 python3 "$D/tooling/k27/gen-touch-calibration.py" --out "$O/host-tests/SyntheticCalibration.h" --name kSynthetic --invert-y none \
   "$P/tests/synthetic-calibration.json" 2> /dev/null
 "$DRV_ROOT/common/tests/run.sh" >&2   # PianoIrq.h: the TLMM INTR_CFG encoding and the guards the frame loop uses
+python3 "$DRV_ROOT/common/tests/run-firmware-tests.py" >&2   # PianoFirmware / piano_fw_load_any host tests
 # Prefer clang/clang++ on Linux when available so FourCC literals avoid GNU g++ -Werror=multichar.
 HOST_CC=${CC:-$(command -v clang >/dev/null 2>&1 && echo clang || echo cc)}
 HOST_CXX=${CXX:-$(command -v clang++ >/dev/null 2>&1 && echo clang++ || echo c++)}
@@ -116,62 +103,19 @@ NM=$(piano_find_llvm_nm || true)
 if [ -n "$NM" ] && [ -f "$KERNEL" ] && [ "$("$NM" "$KERNEL" 2>/dev/null | grep -c ' _piano_cpuidle_latency_hold$' || true)" -gt 0 ]; then HOLD=1; fi
 if [ "$HOLD" = 1 ]; then echo "PianoTouch: CPU latency hold compiled in ($(basename "$KERNEL") exports piano_cpuidle_latency_hold)" >&2
 else echo "PianoTouch: no CPU latency hold ($(basename "$KERNEL") has no piano_cpuidle_latency_hold; K27_KERNEL=... a 0061+ kernel)" >&2; fi
-PREBUILT_TOUCH_OBJ=${PIANO_TOUCH_PREBUILT_OBJ:-}
-if [ -z "$PREBUILT_TOUCH_OBJ" ] && [ -f "$O/PianoTouch.o" ] && [ "${PIANO_TOUCH_REBUILD_OBJ:-0}" != 1 ]; then
-  PREBUILT_TOUCH_OBJ=$O/PianoTouch.o
-fi
-FW_SRCS=("$GEN")
-if [ "$PRESERVE_FW_OBJ" = 1 ]; then
-  cp "$O/PianoTouchFirmware.o" "$O/PianoTouchFirmware.o.keep"
-  FW_SRCS=()
-fi
-if [ -n "$PREBUILT_TOUCH_OBJ" ]; then
-  [ -f "$PREBUILT_TOUCH_OBJ" ] || { echo "Error: PIANO_TOUCH_PREBUILT_OBJ=$PREBUILT_TOUCH_OBJ does not exist" >&2; exit 1; }
-  TOUCH_SHA_BEFORE=$(piano_sha256_file "$PREBUILT_TOUCH_OBJ")
-  if [ -n "${PIANO_TOUCH_EXPECTED_OBJ_SHA256:-}" ] && [ "$TOUCH_SHA_BEFORE" != "$PIANO_TOUCH_EXPECTED_OBJ_SHA256" ]; then
-    echo "Error: $PREBUILT_TOUCH_OBJ sha256=$TOUCH_SHA_BEFORE != expected $PIANO_TOUCH_EXPECTED_OBJ_SHA256" >&2
-    exit 1
-  fi
-  cp "$PREBUILT_TOUCH_OBJ" "$O/PianoTouch.o.keep"
-  python3 "$D/tooling/k27/build-native-kext.py" PianoTouch "$P/GeniSpi.c" "$D/tooling/k27/NativeKextGlue.cpp" ${FW_SRCS[@]+"${FW_SRCS[@]}"} \
-    -I "$P" -I "$O/gen" -I "$DRV_ROOT/PianoDwc3" -I "$HID" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" \
-    -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 -D PIANO_TOUCH_LATENCY_HOLD=$HOLD --obj "${K27_OBJ:-k27-native-obj}" >&2
-  mv "$O/PianoTouch.o.keep" "$O/PianoTouch.o"
-  TOUCH_SHA_AFTER=$(piano_sha256_file "$O/PianoTouch.o")
-  [ "$TOUCH_SHA_AFTER" = "$TOUCH_SHA_BEFORE" ] || { echo "Error: PianoTouch.o mutated ($TOUCH_SHA_AFTER != $TOUCH_SHA_BEFORE)" >&2; exit 1; }
-  EXTRA_KEEP=("$O/PianoTouch.o")
-  if [ "$PRESERVE_FW_OBJ" = 1 ]; then
-    mv "$O/PianoTouchFirmware.o.keep" "$O/PianoTouchFirmware.o"
-    EXTRA_KEEP+=("$O/PianoTouchFirmware.o")
-  fi
-  python3 - "$O/objects.json" "${EXTRA_KEEP[@]}" <<'PY'
-import json, sys
-p = sys.argv[1]
-keep = sys.argv[2:]
-items = [x for x in json.loads(open(p).read()) if x not in keep]
-open(p, "w").write(json.dumps([*keep, *items], indent=1) + "\n")
-PY
-  echo "PianoTouch: preserved prebuilt PianoTouch.o (sha256 $TOUCH_SHA_AFTER) and rebuilt GeniSpi.o only" >&2
-else
-  python3 "$D/tooling/k27/build-native-kext.py" PianoTouch "$P/PianoTouch.cpp" "$P/GeniSpi.c" "$D/tooling/k27/NativeKextGlue.cpp" ${FW_SRCS[@]+"${FW_SRCS[@]}"} \
-    -I "$P" -I "$O/gen" -I "$DRV_ROOT/PianoDwc3" -I "$HID" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" \
-    -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 -D PIANO_TOUCH_LATENCY_HOLD=$HOLD --obj "${K27_OBJ:-k27-native-obj}" >&2
-  if [ "$PRESERVE_FW_OBJ" = 1 ]; then
-    mv "$O/PianoTouchFirmware.o.keep" "$O/PianoTouchFirmware.o"
-    python3 - "$O/objects.json" "$O/PianoTouchFirmware.o" <<'PY'
-import json, sys
-p, obj = sys.argv[1], sys.argv[2]
-items = [x for x in json.loads(open(p).read()) if x != obj]
-open(p, "w").write(json.dumps([*items, obj], indent=1) + "\n")
-PY
-  fi
-fi
-if [ "${PIANO_TOUCH_NO_FIRMWARE:-0}" != 1 ]; then
-  FW_OBJ_BYTES=$(wc -c < "$O/PianoTouchFirmware.o" 2>/dev/null | tr -d ' ' || echo 0)
-  [ "${FW_OBJ_BYTES:-0}" -ge 245760 ] || { echo "Error: $O/PianoTouchFirmware.o is only ${FW_OBJ_BYTES:-0} bytes (< 245760); refusing 0-byte firmware stub" >&2; exit 1; }
-fi
-# IOHIDDevice's symbols come from IOHIDFamily, the GCC lock word from PianoA830 (both libraries of the descriptor), resolved by the KC link.
+
+rm -f "$O/PianoTouchFirmware.o" "$O/PianoTouchFirmware.o.keep" "$O/PianoTouch.o.keep"
+python3 "$D/tooling/k27/build-native-kext.py" PianoTouch \
+  "$P/PianoTouch.cpp" "$P/GeniSpi.c" "$D/tooling/k27/NativeKextGlue.cpp" \
+  "$DRV_ROOT/common/PianoFirmware.cpp" "$DRV_ROOT/common/PianoFirmwareCore.c" \
+  "$DRV_ROOT/common/PianoFirmwareZlib.c" "$DRV_ROOT/PianoPower/FatVolume.c" "$GEN" \
+  -I "$P" -I "$O/gen" -I "$DRV_ROOT/PianoDwc3" -I "$DRV_ROOT/common" -I "$DRV_ROOT/PianoPower" \
+  -I "$HID" -I "$K/out/x12377/inc-gfx" -I "$K/out/x12377/storage-abi/include" \
+  -D U:TARGET_OS_OSX -D TARGET_OS_OSX=1 -D PIANO_TOUCH_LATENCY_HOLD=$HOLD --obj "${K27_OBJ:-k27-native-obj}" >&2
+
+# IOHIDDevice's symbols come from IOHIDFamily, the GCC lock word from PianoA830, and NativeUfs's partition reader from NativeUfs.
 [ ! -f "$KERNEL" ] || python3 "$D/tooling/k27/check-kext-imports.py" "$O/objects.json" "$KERNEL" --library-prefix __ZN11IOHIDDevice \
-  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _sm8750_gcc_vote_owner | cut -c1-160 >&2
+  --library-prefix __ZNK11IOHIDDevice --library-prefix __ZTV11IOHIDDevice --library-prefix _sm8750_gcc_vote_owner \
+  --library-prefix _native_ufs_part_ | cut -c1-160 >&2
 sed "s#@OUT@#$D/out#" "$D/tooling/k27/kext/PianoTouch.json" > "$D/out/k27/kext/PianoTouch.json"
 echo "$D/out/k27/kext/PianoTouch.json"

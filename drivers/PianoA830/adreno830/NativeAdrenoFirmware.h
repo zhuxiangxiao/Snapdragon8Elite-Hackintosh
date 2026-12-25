@@ -37,6 +37,10 @@ class NativeAdrenoFirmware final {
 public:
     static IOReturn validate(const uint8_t *image,uint64_t length,
         const NativeAdrenoFirmwareRules *rules,NativeAdrenoFirmwareView *view);
+    /* Validate an image against a multi-version SHA-256 whitelist (returns kIOReturnSuccess on first match). */
+    static IOReturn validateAny(const uint8_t *image,uint64_t length,
+        const NativeAdrenoFirmwareRules *entries,size_t count,NativeAdrenoFirmwareView *view,
+        size_t *matched_index=nullptr);
     /* The driver's pin of one image; null for an index out of range. */
     static const NativeAdrenoFirmwarePin *pin(unsigned image);
     /* The pin as validation rules (kIOReturnBadArgument for an unknown image). */

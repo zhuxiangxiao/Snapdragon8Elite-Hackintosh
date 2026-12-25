@@ -1,0 +1,868 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Package the pure-OSS Release bundle for Xiaomi Pad 8 Pro (piano, macOS 27.3 26C5035r).
+
+Collects (and optionally builds on the Linux build host) all 100% open-source kernel,
+decoupled native kexts (including PianoCdsp, PianoSensors/PianoAlsService, NativeUfs;
+zero NativeRamBlock), KC linker tools (kc-build273-piano.py, scripts/kc-build.py,
+fileset_kc.py, kc_native.py, k27/segaddrs.json with @OUT@ rewritten relative to bundle
+root), configs/, UniXNU UEFI FD, prebuilt v4 ramdiskless UEFI_BOOT image, OSS
+firmware/selector/selector.bin, and precompiled 4K-signed OSS C/ObjC userland
+(QcaBTType0.dylib, BlueTool, piano-di-mount, PianoCamera.app,
+PianoCameraExtension.systemextension, PianoCameraCapture.app, mount-sysextd,
+PianoStatus.app, piano-npud, piano-aned, NativeAdrenoMetalV2.bundle), writing
+manifest.json and release.json (with SHA-256 digests and metal_cdhash).
+
+Strictly enforces ZERO Apple, Qualcomm, Novatek, Nanosic, Foursemi, or private blobs.
+"""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        from pip._vendor import tomli as tomllib
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BUILD_TAG = "26C5035r"
+FORMAT_VERSION = 1
+
+REQUIRED_KEXTS_CORE = (
+    "ARMPlatformStandIn",
+    "NativeUfs",
+    "PianoCdsp",
+    "PianoSensors",
+    "PianoTouch",
+    "PianoKeyboard",
+    "PianoA830",
+)
+FORBIDDEN_KEXTS = ("NativeRamBlock",)
+
+FORBIDDEN_EXACT_NAMES = frozenset({
+    "bluetoothd",
+    "sysextd",
+    "MenuBarAgent",
+    "thp-calibration.json",
+    "touch_cal.bin",
+    "machine.env",
+})
+
+FORBIDDEN_SUFFIXES = (
+    ".mbn",
+    ".fw",
+    ".fsm",
+    ".aea",
+    ".ipsw",
+    ".dmg",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+)
+
+FORBIDDEN_GLOBS = (
+    "novatek_nt36532*",
+    "MCU_Upgrade*",
+    "gen80000_*",
+    "vpu35_*",
+    "fs19xx*",
+    "bdwlan*",
+    "fastrpc_shell*",
+    "libc++.so*",
+    "libc++abi.so*",
+    "NativeRamBlock*",
+)
+
+ALLOWED_BIN_RELPATHS = frozenset({
+    "firmware/selector/selector.bin",
+})
+
+PRIVATE_KEY_PREFIX = b"-----BEGIN "
+PRIVATE_KEY_SUFFIX = b"PRIVATE KEY-----"
+
+PRECOMPILED_USERLAND_TARGETS = (
+    ("QcaBTType0.dylib", "userland/bt/lib/QcaBTType0.dylib", True),
+    ("BlueTool", "userland/bt/bin/BlueTool", True),
+    ("piano-bt-runtime-mount", "userland/bt/helpers/piano-bt-runtime-mount", True),
+    ("piano-bt-probe", "userland/bt/helpers/piano-bt-probe", True),
+    ("piano-di-mount", "userland/bt/helpers/piano-di-mount", True),
+    ("PianoCamera.app", "userland/camera/PianoCamera.app/Contents/MacOS/PianoCamera", True),
+    (
+        "PianoCameraExtension.systemextension",
+        "userland/camera/PianoCamera.app/Contents/Library/SystemExtensions/"
+        "com.unixnu.PianoCamera.Extension.systemextension/Contents/MacOS/"
+        "com.unixnu.PianoCamera.Extension",
+        True,
+    ),
+    ("PianoCameraCapture.app", "userland/camera/PianoCameraCapture.app/Contents/MacOS/PianoCameraCapture", True),
+    ("mount-sysextd", "userland/camera/libexec/piano-camera-sysextd-mount", True),
+    ("PianoStatus.app", "userland/status/PianoStatus.app/Contents/MacOS/PianoStatus", True),
+    ("piano-npud", "userland/cdsp-npu/piano-npud", True),
+    ("piano-aned", "userland/cdsp-npu/piano-aned", True),
+    ("libcdsprpc.dylib", "userland/cdsp-npu/libcdsprpc.dylib", True),
+    ("NativeAdrenoMetalV2.bundle", "userland/metal/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2", True),
+)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_sign4k(repo: Path):
+    path = repo / "tooling/k27/sign_macho_4k.py"
+    spec = importlib.util.spec_from_file_location("piano_sign_macho_4k", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_trust_helpers(repo: Path):
+    path = repo / "tooling/k27/trust_helpers.py"
+    spec = importlib.util.spec_from_file_location("piano_trust_helpers", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_kext_list(repo: Path) -> list[str]:
+    """Read configs/k27-native-kexts.txt + USB-Host A2 profile, enforcing zero NativeRamBlock."""
+    list_path = repo / "configs/k27-native-kexts.txt"
+    if not list_path.is_file():
+        raise ValueError(f"missing kext list: {list_path}")
+    names: list[str] = []
+    for raw in list_path.read_text(encoding="utf-8").splitlines():
+        tok = raw.split("#", 1)[0].strip()
+        if tok:
+            names.append(tok)
+    if "NativeRamBlock" in names:
+        raise ValueError("configs/k27-native-kexts.txt still references retired NativeRamBlock")
+    for a2 in ("PianoUsbHostStackA2", "PianoXhciHost"):
+        if a2 not in names:
+            names.append(a2)
+    missing = [req for req in REQUIRED_KEXTS_CORE if req not in names]
+    if missing:
+        raise ValueError(f"missing required decoupled kext(s) in k27-native-kexts.txt: {', '.join(missing)}")
+    return names
+
+
+def rewrite_out_tokens(obj, out_prefix: str = "native-kexts", repo_out: Path | None = None):
+    """Recursively rewrite @OUT@ and absolute repo out/ paths relative to bundle root."""
+    if isinstance(obj, dict):
+        return {k: rewrite_out_tokens(v, out_prefix, repo_out) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [rewrite_out_tokens(v, out_prefix, repo_out) for v in obj]
+    if isinstance(obj, str):
+        val = obj
+        if val.startswith("@OUT@/"):
+            val = val[len("@OUT@/") :]
+        elif "@OUT@/" in val:
+            val = val.replace("@OUT@/", "")
+        elif "@OUT@" in val:
+            val = val.replace("@OUT@", ".")
+        if repo_out is not None:
+            repo_out_s = str(repo_out.resolve()).rstrip("/")
+            if val.startswith(repo_out_s + "/"):
+                val = val[len(repo_out_s) + 1 :]
+        return val
+    return obj
+
+
+def rewrite_kext_descriptor(src_json: Path, *, repo_out: Path | None = None) -> dict:
+    """Load a tooling/k27/kext/<Name>.json descriptor and rewrite @OUT@ relative to bundle root."""
+    data = json.loads(src_json.read_text(encoding="utf-8"))
+    if data.get("name") in FORBIDDEN_KEXTS:
+        raise ValueError(f"forbidden retired kext descriptor: {src_json}")
+    return rewrite_out_tokens(data, out_prefix="native-kexts", repo_out=repo_out)
+
+
+def rewrite_segaddrs_file(src_path: Path, dest_path: Path, *, repo_out: Path | None = None) -> None:
+    """Copy k27/segaddrs.json (or .sh) with @OUT@ rewritten relative to bundle root."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    raw = src_path.read_text(encoding="utf-8")
+    if src_path.suffix == ".json":
+        parsed = json.loads(raw)
+        rewritten = rewrite_out_tokens(parsed, out_prefix="native-kexts", repo_out=repo_out)
+        dest_path.write_text(json.dumps(rewritten, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    else:
+        text = raw.replace("@OUT@/native-kexts/", "native-kexts/").replace("@OUT@", ".")
+        dest_path.write_text(text, encoding="utf-8")
+
+
+def scan_forbidden_blobs(bundle_dir: Path) -> list[str]:
+    """Fail-closed scan rejecting any Apple, Qualcomm, vendor firmware, or private key files."""
+    bundle_dir = Path(bundle_dir)
+    hits: list[str] = []
+    for path in sorted(bundle_dir.rglob("*")):
+        if path.is_symlink():
+            hits.append(f"{path.relative_to(bundle_dir).as_posix()} (symlink not permitted in release bundle)")
+            continue
+        if not path.is_file():
+            continue
+        rel = path.relative_to(bundle_dir).as_posix()
+        name = path.name
+        low_name = name.lower()
+
+        if name in FORBIDDEN_EXACT_NAMES:
+            hits.append(f"{rel} (forbidden proprietary/private artifact: {name})")
+            continue
+        if low_name.endswith(".bin") and rel not in ALLOWED_BIN_RELPATHS:
+            hits.append(f"{rel} (forbidden .bin blob; only selector.bin is allowed)")
+            continue
+        if any(low_name.endswith(sfx) for sfx in FORBIDDEN_SUFFIXES):
+            hits.append(f"{rel} (forbidden proprietary extension)")
+            continue
+        if any(fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(low_name, pat.lower()) for pat in FORBIDDEN_GLOBS):
+            hits.append(f"{rel} (matches forbidden firmware/retired pattern)")
+            continue
+        if "NativeRamBlock" in rel:
+            hits.append(f"{rel} (retired NativeRamBlock artifact)")
+            continue
+
+        # Inspect small header for private key material
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(512)
+            if PRIVATE_KEY_PREFIX in head and PRIVATE_KEY_SUFFIX in head:
+                hits.append(f"{rel} (private key PEM material)")
+        except OSError:
+            pass
+    return hits
+
+
+def _copy_file(src: Path, dst: Path, mode: int | None = None) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    if mode is not None:
+        os.chmod(dst, mode)
+
+
+def _copy_tree(src: Path, dst: Path) -> None:
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in sorted(src.rglob("*")):
+        if item.is_symlink():
+            raise ValueError(f"symlink not permitted in release source {item}")
+        rel = item.relative_to(src)
+        target = dst / rel
+        if item.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif item.is_file():
+            _copy_file(item, target)
+
+
+def run_prerequisites(repo: Path, *, build_missing: bool = False, dry_run: bool = False) -> list[list[str]]:
+    """Return (and optionally execute on Debian/Linux) prerequisite OSS build commands."""
+    cmds = [
+        ["bash", str(repo / "tooling/camera/fetch-ubuntu-camera-sources.sh")],
+        ["python3", str(repo / "tooling/camera/sensor-tables.py"), "extract", str(repo / "out/upstream/k"), str(repo / "data/camera")],
+        ["bash", str(repo / "tooling/k27/build-native-piano-camera.sh")],
+        ["bash", str(repo / "metal-v2/build-bundle-f1-a830-debian.sh")],
+        ["bash", str(repo / "tooling/native/piano-status/build-piano-status.sh")],
+        ["bash", str(repo / "tooling/cdsp-npu/build.sh"), str(repo / "out/cdsp-npu")],
+        ["python3", str(repo / "tooling/camera/extension/build-linux-camera.py"), str(repo / "out/camera-linux"), "--with-tools"],
+    ]
+    if dry_run or not build_missing:
+        return cmds
+
+    for cmd in cmds:
+        # Handle stdout redirect for camera MANIFEST right after extract
+        if Path(cmd[1]).name == "sensor-tables.py" and cmd[2] == "extract":
+            subprocess.run(cmd, cwd=repo, check=True)
+            manifest_out = subprocess.check_output(
+                ["python3", str(repo / "tooling/camera/sensor-tables.py"), "manifest", str(repo / "data/camera")],
+                cwd=repo,
+                text=True,
+            )
+            (repo / "data/camera/MANIFEST").write_text(manifest_out, encoding="utf-8")
+        else:
+            subprocess.run(cmd, cwd=repo, check=True)
+    return cmds
+
+
+def build_oss_bt_helpers(repo: Path, out_dir: Path, *, sdk: Path | None = None) -> dict:
+    """Cross-compile and 4K-sign OSS Bluetooth/DynamicIsland helpers (QcaBTType0.dylib, BlueTool, mounts, probe)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cc = Path(os.environ.get("DARWIN_CC") or (repo / "metal-v2/bin/darwin-a830-cc"))
+    if not cc.is_file():
+        raise FileNotFoundError(f"missing Darwin cross compiler: {cc}")
+    if sdk is None:
+        sdk_env = os.environ.get("MACOS_SDK")
+        if sdk_env:
+            sdk = Path(sdk_env)
+        else:
+            for cand in (Path("/opt/unixnu-linux/sdks/MacOSX.sdk"), Path("/opt/unixnu-linux/sdks/MacOSX26.1.sdk")):
+                if cand.is_dir():
+                    sdk = cand
+                    break
+    if sdk is None or not sdk.is_dir():
+        raise FileNotFoundError("macOS SDK not found (set MACOS_SDK)")
+
+    sys.path.insert(0, str(repo / "tooling/native/piano-bluetooth/patcher"))
+    import importlib
+    native = importlib.import_module("native_macos27")
+    sign4k = _load_sign4k(repo)
+
+    build_tmp = out_dir / ".build"
+    build_tmp.mkdir(parents=True, exist_ok=True)
+    (build_tmp / "qbt_macos27_layout.h").write_text(native.layout_header(), encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "MACOS_SDK": str(sdk),
+        "LLVM_BIN": os.environ.get("LLVM_BIN", "/opt/unixnu-linux/llvm/bin"),
+    }
+    bt_src = repo / "tooling/native/piano-bluetooth"
+
+    def cc_and_sign(src_rel: str, dst_rel: str, ident: str, extra: list[str], ents: dict | None = None) -> str:
+        dst = out_dir / dst_rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                str(cc), "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-deprecated-declarations",
+                "-fstack-protector-strong", *extra, str(bt_src / src_rel), "-o", str(dst),
+            ],
+            env=env,
+            check=True,
+        )
+        signed, cdhash = sign4k.sign_macho_4k(dst.read_bytes(), ident, entitlements=ents)
+        dst.write_bytes(signed)
+        dst.chmod(0o755)
+        sign4k.verify_macho_4k(signed)
+        return cdhash
+
+    import plistlib  # noqa: F401
+    cdhashes = {}
+    cdhashes["QcaBTType0.dylib"] = cc_and_sign(
+        "userland/Type0.c",
+        "lib/QcaBTType0.dylib",
+        "com.unixnu.piano.bluetooth.Type0",
+        ["-dynamiclib", "-install_name", native.NATIVE_DYLIB.decode(), "-fvisibility=hidden",
+         "-I", str(build_tmp), '-DQBT_LAYOUT_HEADER="qbt_macos27_layout.h"'],
+    )
+    cdhashes["BlueTool"] = cc_and_sign(
+        "userland/BlueTool.c",
+        "bin/BlueTool",
+        "com.unixnu.piano.bluetooth.BlueTool",
+        ["-fblocks"],
+        ents={"com.apple.private.security.no-container": True},
+    )
+    mount_ents = {"com.apple.private.security.no-container": True, "com.apple.private.bindfs-allow": True}
+    cdhashes["piano-bt-runtime-mount"] = cc_and_sign(
+        "mount-runtime.c",
+        "helpers/piano-bt-runtime-mount",
+        "com.unixnu.piano.bluetooth.mount",
+        [],
+        ents=mount_ents,
+    )
+    cdhashes["piano-di-mount"] = cc_and_sign(
+        "mount-di.c",
+        "helpers/piano-di-mount",
+        "com.unixnu.piano.dynamic-island.mount",
+        [],
+        ents=mount_ents,
+    )
+    cdhashes["piano-bt-probe"] = cc_and_sign(
+        "probe.m",
+        "helpers/piano-bt-probe",
+        "com.unixnu.piano.bluetooth.probe",
+        ["-fobjc-arc", "-fblocks", "-framework", "Foundation", "-framework", "IOBluetooth", "-framework", "CoreBluetooth"],
+        ents={"com.apple.private.security.no-container": True, "com.apple.private.tcc.allow": ["kTCCServiceBluetoothAlways"]},
+    )
+    for src_name, dst_rel in (
+        ("start-runtime.sh", "scripts/piano-bluetooth-start"),
+        ("com.unixnu.piano-bluetooth-path1.plist", "launchd/com.unixnu.piano-bluetooth-path1.plist"),
+        ("com.unixnu.piano-dynamic-island.plist", "launchd/com.unixnu.piano-dynamic-island.plist"),
+    ):
+        _copy_file(bt_src / src_name, out_dir / dst_rel, mode=0o755 if dst_rel.startswith("scripts/") else 0o644)
+    shutil.rmtree(build_tmp, ignore_errors=True)
+    return cdhashes
+
+
+def _detect_k273_tree(repo: Path, explicit: Path | None) -> Path | None:
+    if explicit is not None:
+        return explicit
+    for env_key in ("K273_TREE", "PIANO_K27_TREE"):
+        v = os.environ.get(env_key)
+        if v and Path(v).is_dir():
+            return Path(v)
+    for cand in (
+        repo / "out/k273/k27-tree-gpu-tier-wc",
+        repo / "out/k273/k27-tree",
+        repo / "out/ci/k273-tree",
+        repo / "unixnu-research/k27-tree",
+    ):
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _verify_4k_macho_if_present(path: Path, sign4k, th, *, label: str) -> dict:
+    """Verify Mach-O 4K signature when path is a real Mach-O; return {sha256, cdhash, verified_4k}."""
+    data = path.read_bytes()
+    digest = sha256_bytes(data)
+    if data[:4] == b"\xcf\xfa\xed\xfe":
+        meta = sign4k.verify_macho_4k(data)
+        return {"sha256": digest, "cdhash": meta["cdhash"], "verified_4k": True, "label": label}
+    if data[:4] in (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+        cd = th.cdhash_bytes(data, label)
+        return {"sha256": digest, "cdhash": cd.hex() if cd else None, "verified_4k": False, "label": label}
+    return {"sha256": digest, "cdhash": None, "verified_4k": False, "label": label}
+
+
+def create_release_tar_zst(bundle_dir: Path, tar_zst_path: Path) -> str:
+    """Create deterministic .tar.zst archive of bundle_dir and return its SHA-256."""
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        raise RuntimeError("zstd CLI is required to write --release-tar (.tar.zst)")
+    tar_zst_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=str(tar_zst_path.parent), prefix=".release-", suffix=".tar", delete=False) as tf:
+        tar_tmp = Path(tf.name)
+    zst_tmp = tar_zst_path.with_name(f".{tar_zst_path.name}.tmp")
+    try:
+        with tarfile.open(tar_tmp, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            for item in sorted(bundle_dir.rglob("*"), key=lambda p: p.relative_to(bundle_dir).as_posix()):
+                rel = item.relative_to(bundle_dir).as_posix()
+                info = tar.gettarinfo(str(item), arcname=rel)
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = 0
+                if item.is_file():
+                    with item.open("rb") as fh:
+                        tar.addfile(info, fh)
+                else:
+                    tar.addfile(info)
+        subprocess.run([zstd_bin, "-19", "-T0", "-q", "-f", "-o", str(zst_tmp), str(tar_tmp)], check=True)
+        os.replace(zst_tmp, tar_zst_path)
+    finally:
+        tar_tmp.unlink(missing_ok=True)
+        zst_tmp.unlink(missing_ok=True)
+    return sha256_file(tar_zst_path)
+
+
+def pack_release(
+    *,
+    repo: Path = REPO_ROOT,
+    out_dir: Path,
+    release_tar: Path | None = None,
+    k273_tree: Path | None = None,
+    kernel_path: Path | None = None,
+    native_kexts_dir: Path | None = None,
+    metal_bundle: Path | None = None,
+    uefi_fd: Path | None = None,
+    uefi_boot: Path | None = None,
+    selector_bin: Path | None = None,
+    status_app: Path | None = None,
+    cdsp_npu_dir: Path | None = None,
+    camera_pkg: Path | None = None,
+    bt_helpers_dir: Path | None = None,
+    userland_tools_dir: Path | None = None,
+    allow_missing_built: bool = False,
+    build_prereqs: bool = False,
+    dry_run: bool = False,
+) -> dict:
+    """Assemble and verify the pure-OSS Release bundle."""
+    repo = repo.resolve()
+    out_dir = out_dir.resolve()
+    kexts = load_kext_list(repo)
+    tree = _detect_k273_tree(repo, k273_tree)
+
+    if build_prereqs:
+        run_prerequisites(repo, build_missing=not dry_run, dry_run=dry_run)
+
+    # Resolve inputs
+    nk_dir = native_kexts_dir or (repo / "out/native-kexts")
+    m_bundle = metal_bundle or (repo / "metal-v2/build-bundle/NativeAdrenoMetalV2.bundle")
+    fd_path = uefi_fd or (repo / "out/fd/piano-uefi-A-bundled.fd")
+    uboot_path = uefi_boot or (repo / "out/persistent/boot-piano-macos-persistent-v4.img")
+    sel_path = selector_bin or (
+        (repo / "out/selector/selector.bin")
+        if (repo / "out/selector/selector.bin").is_file()
+        else (repo / "firmware/selector/selector.bin")
+    )
+    st_app = status_app or (repo / "out/piano-status/PianoStatus.app")
+    npu_dir = cdsp_npu_dir or (repo / "out/cdsp-npu")
+    cam_dir = camera_pkg or (
+        (repo / "out/camera-linux") if (repo / "out/camera-linux").is_dir() else (repo / "out/camera")
+    )
+    bt_dir = bt_helpers_dir or (repo / "out/bt-oss-helpers")
+
+    k_path = kernel_path
+    if k_path is None and tree is not None:
+        cands = sorted((tree / "out/k27").glob("kernel-k273-*-native.macho"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not cands:
+            cands = sorted((tree / "out/k27").glob("kernel-k27-*-native.macho"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if cands:
+            k_path = cands[0]
+
+    kc_builder_files = {}
+    if tree is not None:
+        for rel_src in (
+            "k27/kc-build273-piano.py",
+            "scripts/kc-build.py",
+            "scripts/fileset_kc.py",
+            "scripts/kc_native.py",
+            "configs/kc-keep.txt",
+        ):
+            p = tree / rel_src
+            if p.is_file():
+                kc_builder_files[rel_src] = p
+        for seg_rel in ("k27/segaddrs.json", "k27/segaddrs.sh"):
+            sp = tree / seg_rel
+            if sp.is_file():
+                kc_builder_files[seg_rel] = sp
+    # Also check repo-local k27/segaddrs.json fallback
+    if "k27/segaddrs.json" not in kc_builder_files and (repo / "k27/segaddrs.json").is_file():
+        kc_builder_files["k27/segaddrs.json"] = repo / "k27/segaddrs.json"
+
+    missing_required: list[str] = []
+    if k_path is None or not k_path.is_file():
+        missing_required.append("kernel/kernel-k273-native.macho")
+    for rel_kc in ("k27/kc-build273-piano.py", "scripts/kc-build.py", "scripts/fileset_kc.py", "scripts/kc_native.py"):
+        if rel_kc not in kc_builder_files:
+            missing_required.append(f"kc-builder/{rel_kc}")
+    if "k27/segaddrs.json" not in kc_builder_files and "k27/segaddrs.sh" not in kc_builder_files:
+        missing_required.append("kc-builder/k27/segaddrs.json")
+    if not fd_path.is_file():
+        missing_required.append("firmware/uefi/piano-uefi-A-bundled.fd")
+    if not uboot_path.is_file():
+        missing_required.append("firmware/uefi/UEFI_BOOT.img")
+    if not sel_path.is_file():
+        missing_required.append("firmware/selector/selector.bin")
+    for kname in kexts:
+        if kname in ("PianoUsbHostStack", "PianoUsbHostStackA2"):
+            continue
+        if not (nk_dir / kname / "objects.json").is_file():
+            missing_required.append(f"native-kexts/{kname}/objects.json")
+    for label, rel_dst, _ in PRECOMPILED_USERLAND_TARGETS:
+        if label == "NativeAdrenoMetalV2.bundle":
+            if not (m_bundle / "Contents/MacOS/NativeAdrenoMetalV2").is_file():
+                missing_required.append(rel_dst)
+        elif label == "PianoStatus.app":
+            if not (st_app / "Contents/MacOS/PianoStatus").is_file():
+                missing_required.append(rel_dst)
+        elif label in ("piano-npud", "piano-aned", "libcdsprpc.dylib"):
+            if not (npu_dir / label).is_file():
+                missing_required.append(rel_dst)
+        elif label in ("PianoCamera.app", "PianoCameraExtension.systemextension", "PianoCameraCapture.app", "mount-sysextd"):
+            sub = rel_dst.removeprefix("userland/camera/")
+            if not (cam_dir / sub).is_file():
+                missing_required.append(rel_dst)
+        else:
+            sub = rel_dst.removeprefix("userland/bt/")
+            if not (bt_dir / sub).is_file():
+                missing_required.append(rel_dst)
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "out_dir": str(out_dir),
+            "release_tar": str(release_tar) if release_tar else None,
+            "allow_missing_built": allow_missing_built,
+            "kexts": kexts,
+            "missing_built": missing_required,
+            "prereq_commands": [" ".join(c) for c in run_prerequisites(repo, build_missing=False, dry_run=True)],
+        }
+
+    if missing_required and not allow_missing_built:
+        raise SystemExit(
+            "installer-pack strict mode refused incomplete build inputs "
+            f"(pass --allow-missing-built for host synthetic checks):\n  - "
+            + "\n  - ".join(missing_required)
+        )
+
+    sign4k = _load_sign4k(repo)
+    th = _load_trust_helpers(repo)
+    repo_out = repo / "out"
+
+    with tempfile.TemporaryDirectory(prefix=".installer-pack-", dir=str(out_dir.parent if out_dir.parent.exists() else Path.cwd())) as td:
+        stage = Path(td) / "bundle"
+        stage.mkdir(parents=True, exist_ok=True)
+
+        # 1. Configs & ADT / KC support files from repo
+        for cfg_rel in (
+            "configs/k27-native-kexts.txt",
+            "configs/k273-adt.toml",
+            "configs/board.toml",
+            "configs/k27-gop-display.toml",
+            "configs/profiles/piano-120hz-v2.toml",
+            "configs/userland.toml",
+        ):
+            src = repo / cfg_rel
+            if src.is_file():
+                _copy_file(src, stage / cfg_rel, 0o644)
+
+        for helper_rel in (
+            "tooling/k27/normalize-bluetooth-codeless.py",
+            "tooling/k27/check-native-kexts.py",
+            "tooling/k27/check-bluetooth-stack.py",
+            "tooling/k27/check-usbhost-stack.py",
+            "tooling/kc/align-kc-cpusubtype.py",
+            "tooling/k273/compact-kc-linkedit.py",
+            "tooling/userland/install.sh",
+            "tooling/userland/stage.py",
+        ):
+            src = repo / helper_rel
+            if src.is_file():
+                _copy_file(src, stage / helper_rel, 0o755 if src.suffix == ".sh" else 0o644)
+
+        # 2. Kext descriptors (@OUT@ rewritten relative to bundle root) + built kext objects
+        for kname in kexts:
+            if kname in FORBIDDEN_KEXTS:
+                raise SystemExit(f"REFUSED: retired kext {kname} must not enter release bundle")
+            desc_src = repo / f"tooling/k27/kext/{kname}.json"
+            if desc_src.is_file():
+                rewritten_desc = rewrite_kext_descriptor(desc_src, repo_out=repo_out)
+                desc_dst = stage / "kexts" / f"{kname}.json"
+                desc_dst.parent.mkdir(parents=True, exist_ok=True)
+                desc_dst.write_text(json.dumps(rewritten_desc, indent=2) + "\n", encoding="utf-8")
+
+            kobj_src = nk_dir / kname
+            if kobj_src.is_dir():
+                kobj_dst = stage / "native-kexts" / kname
+                kobj_dst.mkdir(parents=True, exist_ok=True)
+                for fitem in sorted(kobj_src.iterdir()):
+                    if not fitem.is_file():
+                        continue
+                    if fitem.name == "objects.json":
+                        objs = json.loads(fitem.read_text(encoding="utf-8"))
+                        rewritten_objs = []
+                        for o in objs:
+                            op = Path(o)
+                            rewritten_objs.append(f"native-kexts/{kname}/{op.name}")
+                        (kobj_dst / "objects.json").write_text(json.dumps(rewritten_objs, indent=1) + "\n", encoding="utf-8")
+                    elif fitem.suffix in (".o", ".json"):
+                        _copy_file(fitem, kobj_dst / fitem.name, 0o644)
+
+        # 3. Kernel + KC builder + segaddrs.json (@OUT@ rewritten)
+        if k_path and k_path.is_file():
+            _copy_file(k_path, stage / "kernel/kernel-k273-native.macho", 0o755)
+        for rel_kc, src_kc in kc_builder_files.items():
+            dst_kc = stage / "kc-builder" / rel_kc
+            if rel_kc in ("k27/segaddrs.json", "k27/segaddrs.sh"):
+                rewrite_segaddrs_file(src_kc, dst_kc, repo_out=repo_out)
+            else:
+                _copy_file(src_kc, dst_kc, 0o644)
+
+        # 4. Firmware / UEFI / Selector (zero proprietary blobs; only selector.bin allowed as .bin)
+        if fd_path.is_file():
+            _copy_file(fd_path, stage / "firmware/uefi/piano-uefi-A-bundled.fd", 0o644)
+        if uboot_path.is_file():
+            _copy_file(uboot_path, stage / "firmware/uefi/UEFI_BOOT.img", 0o644)
+        if sel_path.is_file():
+            _copy_file(sel_path, stage / "firmware/selector/selector.bin", 0o644)
+
+        # 5. Precompiled 4K-signed OSS userland
+        if m_bundle.is_dir():
+            _copy_tree(m_bundle, stage / "userland/metal/NativeAdrenoMetalV2.bundle")
+        if st_app.is_dir():
+            _copy_tree(st_app, stage / "userland/status/PianoStatus.app")
+            st_plist = st_app.parent / "com.unixnu.piano-status.plist"
+            if st_plist.is_file():
+                _copy_file(st_plist, stage / "userland/status/com.unixnu.piano-status.plist", 0o644)
+        if npu_dir.is_dir():
+            for fname in (
+                "libcdsprpc.dylib",
+                "piano-npud",
+                "piano-aned",
+                "piano-cdsp-ctl",
+                "piano-ane-stat",
+                "piano-cdsp-bench",
+                "libpiano_npu_skel.so",
+            ):
+                cand = npu_dir / fname
+                if cand.is_file():
+                    _copy_file(cand, stage / "userland/cdsp-npu" / fname, 0o755 if fname != "libpiano_npu_skel.so" else 0o644)
+            ane_sys = repo / "tooling/cdsp-npu/ane_system"
+            if ane_sys.is_dir():
+                for fname in (
+                    "piano-npud-start.sh",
+                    "com.piano.npud.plist",
+                    "piano-ane-bootstrap.sh",
+                    "com.piano.ane-bootstrap.plist",
+                    "com.piano.aned.plist",
+                    "rollback-aned.sh",
+                ):
+                    cand = ane_sys / fname
+                    if cand.is_file():
+                        _copy_file(cand, stage / "userland/cdsp-npu/ane_system" / fname, 0o755 if fname.endswith(".sh") else 0o644)
+        if cam_dir.is_dir():
+            for sub in ("PianoCamera.app", "PianoCameraCapture.app", "libexec", "bin", "plists"):
+                if (cam_dir / sub).is_dir():
+                    _copy_tree(cam_dir / sub, stage / "userland/camera" / sub)
+            for mf in ("cdhashes.json", "tools-cdhashes.json"):
+                if (cam_dir / mf).is_file():
+                    _copy_file(cam_dir / mf, stage / "userland/camera" / mf, 0o644)
+        if bt_dir.is_dir():
+            for sub in ("lib", "bin", "helpers", "scripts", "launchd"):
+                if (bt_dir / sub).is_dir():
+                    _copy_tree(bt_dir / sub, stage / "userland/bt" / sub)
+        if userland_tools_dir and userland_tools_dir.is_dir():
+            _copy_tree(userland_tools_dir, stage / "userland/tools")
+
+        # 6. Zero proprietary blob enforcement BEFORE signing/manifest recording
+        blob_violations = scan_forbidden_blobs(stage)
+        if blob_violations:
+            raise SystemExit(
+                "installer-pack ZERO-PROPRIETARY-BLOB GATE FAILED:\n  - "
+                + "\n  - ".join(blob_violations)
+            )
+
+        # 7. Verify 4K signatures & compute CDHashes for precompiled userland
+        userland_records = {}
+        for label, rel_dst, _req in PRECOMPILED_USERLAND_TARGETS:
+            fpath = stage / rel_dst
+            if not fpath.is_file():
+                continue
+            rec = _verify_4k_macho_if_present(fpath, sign4k, th, label=label)
+            if not allow_missing_built and fpath.read_bytes()[:4] == b"\xcf\xfa\xed\xfe" and not rec["verified_4k"]:
+                raise SystemExit(f"Mach-O {rel_dst} failed 4K signature verification")
+            userland_records[label] = {"path": rel_dst, **rec}
+
+        metal_cdhash = (userland_records.get("NativeAdrenoMetalV2.bundle") or {}).get("cdhash")
+        if not allow_missing_built and not metal_cdhash:
+            raise SystemExit("NativeAdrenoMetalV2.bundle missing valid 4K CDHash")
+
+        # 8. Build manifest.json & release.json
+        files_manifest = {}
+        for fpath in sorted(stage.rglob("*")):
+            if fpath.is_file():
+                rel = fpath.relative_to(stage).as_posix()
+                files_manifest[rel] = {
+                    "bytes": fpath.stat().st_size,
+                    "sha256": sha256_file(fpath),
+                }
+
+        manifest_doc = {
+            "format": FORMAT_VERSION,
+            "build": BUILD_TAG,
+            "allow_missing_built": bool(allow_missing_built),
+            "kexts": kexts,
+            "missing_built": missing_required,
+            "files": files_manifest,
+        }
+        (stage / "manifest.json").write_text(json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        release_doc = {
+            "format": FORMAT_VERSION,
+            "build": BUILD_TAG,
+            "metal_cdhash": metal_cdhash,
+            "userland": userland_records,
+            "kext_count": len(kexts),
+            "zero_native_ram_block": "NativeRamBlock" not in kexts,
+            "zero_proprietary_blobs": True,
+            "allow_missing_built": bool(allow_missing_built),
+            "missing_built": missing_required,
+            "manifest_sha256": sha256_file(stage / "manifest.json"),
+        }
+        (stage / "release.json").write_text(json.dumps(release_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        # Atomically replace out_dir
+        out_dir.parent.mkdir(parents=True, exist_ok=True)
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        shutil.move(str(stage), str(out_dir))
+
+    tar_sha = None
+    if release_tar is not None:
+        tar_sha = create_release_tar_zst(out_dir, release_tar.resolve())
+        release_doc["release_tar"] = str(release_tar.resolve())
+        release_doc["release_tar_sha256"] = tar_sha
+
+    return release_doc
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--repo", type=Path, default=REPO_ROOT)
+    ap.add_argument("--out-dir", type=Path, default=REPO_ROOT / "out/release-bundle")
+    ap.add_argument("--release-tar", type=Path, default=None, help="optional output .tar.zst archive")
+    ap.add_argument("--k273-tree", type=Path, default=None)
+    ap.add_argument("--kernel", type=Path, default=None)
+    ap.add_argument("--native-kexts-dir", type=Path, default=None)
+    ap.add_argument("--metal-bundle", type=Path, default=None)
+    ap.add_argument("--uefi-fd", type=Path, default=None)
+    ap.add_argument("--uefi-boot", type=Path, default=None)
+    ap.add_argument("--selector", type=Path, default=None)
+    ap.add_argument("--status-app", type=Path, default=None)
+    ap.add_argument("--cdsp-npu-dir", type=Path, default=None)
+    ap.add_argument("--camera-pkg", type=Path, default=None)
+    ap.add_argument("--bt-helpers-dir", type=Path, default=None)
+    ap.add_argument("--userland-tools-dir", type=Path, default=None)
+    ap.add_argument("--build-prereqs", action="store_true", help="run camera/Metal/Status/NPU build prerequisites")
+    ap.add_argument("--allow-missing-built", action="store_true", help="allow missing Debian cross-built artifacts for host/synthetic validation")
+    ap.add_argument("--check-only", action="store_true", help="verify OSS kext policy and optional --out-dir bundle without modifying files")
+    ap.add_argument("--dry-run", action="store_true", help="print planned inputs and prerequisite steps without writing")
+    ap.add_argument("--json", action="store_true", help="print machine-readable JSON output")
+    args = ap.parse_args(argv)
+
+    if args.check_only:
+        kexts = load_kext_list(args.repo)
+        blob_hits = scan_forbidden_blobs(args.out_dir) if args.out_dir.is_dir() else []
+        ok = not blob_hits
+        out_doc = {
+            "mode": "check-only",
+            "ok": ok,
+            "kext_count": len(kexts),
+            "zero_native_ram_block": "NativeRamBlock" not in kexts,
+            "out_dir_exists": args.out_dir.is_dir(),
+            "forbidden_blobs": blob_hits,
+        }
+        print(json.dumps(out_doc, indent=2))
+        return 0 if ok else 1
+
+    res = pack_release(
+        repo=args.repo,
+        out_dir=args.out_dir,
+        release_tar=args.release_tar,
+        k273_tree=args.k273_tree,
+        kernel_path=args.kernel,
+        native_kexts_dir=args.native_kexts_dir,
+        metal_bundle=args.metal_bundle,
+        uefi_fd=args.uefi_fd,
+        uefi_boot=args.uefi_boot,
+        selector_bin=args.selector_bin if hasattr(args, "selector_bin") else args.selector,
+        status_app=args.status_app,
+        cdsp_npu_dir=args.cdsp_npu_dir,
+        camera_pkg=args.camera_pkg,
+        bt_helpers_dir=args.bt_helpers_dir,
+        userland_tools_dir=args.userland_tools_dir,
+        allow_missing_built=args.allow_missing_built,
+        build_prereqs=args.build_prereqs,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"installer-pack: error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None

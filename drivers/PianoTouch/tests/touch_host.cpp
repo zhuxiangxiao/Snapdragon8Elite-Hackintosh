@@ -2319,6 +2319,72 @@ static void testSettle()
   CHECK(matrixSettle(m, 0));   // with a reference: true, nothing changes
 }
 
+static void testAdtCalibration()
+{
+  // Build a valid 452-byte PTCHCAL1 blob matching kSynthetic and verify CRC-32 + calibrationValid() + corruption checks.
+  Calibration src = {};
+  src.present = true;
+  for (int i = 0; i < 40; ++i) src.rowMap[i] = 26 + i * 53;
+  for (int i = 0; i < 60; ++i) src.columnMap[i] = 26 + i * 53;
+  src.rowMaximum = 21360;
+  src.columnMaximum = 32000;
+  src.edgeBase = 100;
+  src.edgeSize = 150;
+  src.edgeGain = 110;
+  src.projectVendorId = kVendorBoe;
+  src.invertY = 0;
+  CHECK(calibrationValid(src));
+
+  PianoTouchAdtCal blob = {};
+  static const char kMagic[8] = {'P', 'T', 'C', 'H', 'C', 'A', 'L', '1'};
+  for (size_t i = 0; i < 8; ++i) blob.magic[i] = kMagic[i];
+  blob.version = 1;
+  blob.flags = 1;
+  for (int i = 0; i < 40; ++i) blob.rowMap[i] = src.rowMap[i];
+  for (int i = 0; i < 60; ++i) blob.columnMap[i] = src.columnMap[i];
+  blob.rowMaximum = src.rowMaximum;
+  blob.columnMaximum = src.columnMaximum;
+  blob.edgeBase = src.edgeBase;
+  blob.edgeSize = src.edgeSize;
+  blob.edgeGain = src.edgeGain;
+  blob.projectVendorId = src.projectVendorId;
+  blob.invertY = src.invertY;
+  blob.invertYOverride = 1;
+  blob.crc32 = adtCalCrc32(&blob, sizeof blob - sizeof blob.crc32);
+
+  Calibration parsed = {};
+  int32_t invOverride = -1;
+  CHECK(parseTouchAdtCal(&blob, sizeof blob, parsed, invOverride));
+  CHECK(parsed.present && parsed.projectVendorId == kVendorBoe && parsed.edgeSize == 150 && invOverride == 1);
+  CHECK(parsed.rowMap[0] == src.rowMap[0] && parsed.columnMap[59] == src.columnMap[59]);
+
+  // Truncated / flags=0 (default_touch_calibration) / wrong magic / corrupted CRC / non-monotonic axis all rejected without mutating parsed
+  Calibration sentinel = parsed;
+  int32_t invSentinel = 0;
+  CHECK(!parseTouchAdtCal(&blob, sizeof blob - 1, sentinel, invSentinel));
+  CHECK(invSentinel == 0);
+
+  PianoTouchAdtCal absentFlags = blob;
+  absentFlags.flags = 0;
+  absentFlags.crc32 = adtCalCrc32(&absentFlags, sizeof absentFlags - sizeof absentFlags.crc32);
+  CHECK(!parseTouchAdtCal(&absentFlags, sizeof absentFlags, sentinel, invSentinel));
+  CHECK(sentinel.present && sentinel.edgeSize == 150 && invSentinel == 0);
+
+  PianoTouchAdtCal badMagic = blob;
+  badMagic.magic[0] = 'X';
+  badMagic.crc32 = adtCalCrc32(&badMagic, sizeof badMagic - sizeof badMagic.crc32);
+  CHECK(!parseTouchAdtCal(&badMagic, sizeof badMagic, sentinel, invSentinel));
+
+  PianoTouchAdtCal badCrc = blob;
+  badCrc.columnMap[5] ^= 1;
+  CHECK(!parseTouchAdtCal(&badCrc, sizeof badCrc, sentinel, invSentinel));
+
+  PianoTouchAdtCal badAxis = blob;
+  badAxis.rowMap[10] = badAxis.rowMap[9];
+  badAxis.crc32 = adtCalCrc32(&badAxis, sizeof badAxis - sizeof badAxis.crc32);
+  CHECK(!parseTouchAdtCal(&badAxis, sizeof badAxis, sentinel, invSentinel));
+}
+
 int main(int argc, char **argv)
 {
   testParse();
@@ -2328,6 +2394,7 @@ int main(int argc, char **argv)
   testMatrix();
   testPacketBounds();
   testCalibration();
+  testAdtCalibration();
   testOrientation();
   testHid();
   testRotation();

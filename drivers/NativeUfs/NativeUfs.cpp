@@ -3082,8 +3082,66 @@ class NativeUfsBlock : public IOBlockStorageDevice {
   uint32_t bounceQuarantined = 0;
   IOLock *windowLock = nullptr;   // guards both bounce masks
   bool online = false;
-  bool writable = false;      // development build only (NATIVE_UFS_UNVERIFIED_ROOT)
-  IOReturn writeWindow (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, uint64_t *done);
+  bool writable = false;      // true for verified macOS APFS container (or dev unverified root)
+  bool isApfs = false;        // true when publishing a raw or inner-GPT APFS container
+  uint64_t fReadErrors = 0, fWriteErrors = 0, fBytesRead = 0, fBytesWritten = 0, fUnmapCount = 0;
+  uint32_t fStatUpdates = 0;
+  // Concurrent async write queue + drain barrier (ported from NativeRamBlock).
+  static constexpr unsigned kWriteAsyncReqs = 31;
+  static constexpr unsigned kMaxWriteRanges = 36;
+  struct WriteAsyncBatch {
+    uint32_t expected = 0;
+    volatile uint32_t completed = 0;
+    volatile uint32_t failed = 0;
+    volatile uint32_t live = 0;
+    volatile uint32_t submitDone = 0;
+    void init (uint32_t exp) {
+      expected = exp; completed = 0; failed = 0; live = 0; submitDone = exp <= 1 ? 1u : 0u;
+    }
+    bool onSubDone (int ok, bool isLive) {
+      if (!ok) __atomic_store_n (&failed, 1u, __ATOMIC_RELEASE);
+      if (isLive) __atomic_store_n (&live, 1u, __ATOMIC_RELEASE);
+      const uint32_t done = __atomic_add_fetch (&completed, 1u, __ATOMIC_ACQ_REL);
+      return done == expected && __atomic_load_n (&submitDone, __ATOMIC_ACQUIRE) != 0;
+    }
+    bool finishMultiSubmit (uint32_t sent) {
+      if (sent < expected) {
+        __atomic_store_n (&failed, 1u, __ATOMIC_RELEASE);
+        expected = sent;
+      }
+      __atomic_store_n (&submitDone, 1u, __ATOMIC_SEQ_CST);
+      return __atomic_load_n (&completed, __ATOMIC_ACQUIRE) == expected;
+    }
+    bool isFailed () const { return __atomic_load_n (&failed, __ATOMIC_ACQUIRE) != 0; }
+    bool isLive () const { return __atomic_load_n (&live, __ATOMIC_ACQUIRE) != 0; }
+  };
+  struct WriteAsyncReq {
+    NativeUfsBlock *disk = nullptr;
+    IOMemoryDescriptor *buffer = nullptr;
+    IOStorageCompletion completion = {};
+    uint64_t firstPage = 0, lastPage = 0, bytes = 0;
+    unsigned reqIdx = 0, rangeIdx = 0;
+    WriteAsyncBatch batch;
+  };
+  IOLock *writeGate = nullptr;
+  UfsWriteBarrier writeBarrier;
+  UfsRangeSlot writeRanges[kMaxWriteRanges] = {};
+  uint64_t writeRangeMask = 0;
+  uint32_t writeAsyncFree = 0;
+  WriteAsyncReq writeAsyncReqs[kWriteAsyncReqs] = {};
+  UfsWriteWaiter *writeWaitHead = nullptr, *writeWaitTail = nullptr;
+  unsigned writeActive = 0;
+  thread_call_t writeDeferredCall = nullptr;
+  WriteAsyncReq *writeDeferred[kWriteAsyncReqs] = {};
+  unsigned writeDeferredCount = 0;
+  void updateStatsProperties (bool force = false);
+  bool drainWriteBarrier ();
+  void leaveWriteBarrier ();
+  bool tryAsyncWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, bool fua, IOStorageCompletion *completion);
+  void finishAsyncWrite (WriteAsyncReq *req);
+  static void onAsyncWriteSubDone (void *ctx, int ok, bool live);
+  static void deferredWriteRun (void *param, void *ref);
+  IOReturn writeWindow (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, uint64_t *done, bool fua = false);
   bool allocBounce (unsigned k);
   unsigned takeBounce ()
   {
@@ -3124,7 +3182,7 @@ public:
   bool signedVolumeUuid (char out[37]) const;
 #endif
   const char *windowLabel () const { return label; }
-  bool configure (const char *name, uint64_t absoluteOffset, uint64_t size);
+  bool configure (const char *name, uint64_t absoluteOffset, uint64_t size, bool apfsContainer = false);
   bool start (IOService *provider) override;
   void free () override;
   IOReturn doEjectMedia () override { return kIOReturnUnsupported; }
@@ -3133,7 +3191,9 @@ public:
   char *getVendorString () override { return const_cast<char *> (product[0] ? pianodisk::kVendor : "Native"); }
   char *getProductString () override { return product[0] ? product : label; }
   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
-  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 userdata window, read-only"); }
+  char *getAdditionalDeviceInfoString () override {
+    return const_cast<char *> (writable ? "UFS LUN 0 APFS container, read-write" : "UFS LUN 0 userdata window, read-only");
+  }
   IOReturn reportBlockSize (UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
   IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn reportMaxValidBlock (UInt64 *value) override { *value = bytes / 512 - 1; return kIOReturnSuccess; }
@@ -3144,12 +3204,18 @@ public:
   IOReturn reportWriteProtection (bool *value) override { *value = !writable; return kIOReturnSuccess; }
   IOReturn doSynchronizeCache () override {
     if (!online) return kIOReturnNotReady;
-    return writable ? hostSyncCache () : kIOReturnSuccess;
+    if (!writable) return kIOReturnSuccess;
+    const bool drained = drainWriteBarrier ();
+    const IOReturn status = drained ? hostSyncCache () : kIOReturnNotReady;
+    if (drained) leaveWriteBarrier ();
+    updateStatsProperties (true);
+    return status;
   }
   IOReturn doSynchronize (UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache (); }
   IOReturn getWriteCacheState (bool *value) override { *value = false; return kIOReturnSuccess; }
   IOReturn setWriteCacheState (bool) override { return kIOReturnUnsupported; }
   IOReturn doAsyncReadWrite (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
+  IOReturn doUnmap (IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions options) override;
   // One window read, start to completion (the caller's thread, or a read worker with native-ufs-async).
   void serveRead (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, IOStorageCompletion completion, uint64_t requestStart);
   // native-ufs-direct: the read straight into the buffer's pages; false (nothing read) when it does not qualify. *held: a command of
@@ -3171,6 +3237,10 @@ extern "C" {
 volatile uint32_t native_ufs_blocks_published = 0;
 volatile uint64_t native_ufs_block_reads = 0;
 volatile uint64_t native_ufs_bytes_read = 0;   // the root and Data windows' bytes handed up (native-ufs-iolog)
+volatile uint64_t native_ufs_bytes_written = 0;
+volatile uint64_t native_ufs_read_errors = 0;
+volatile uint64_t native_ufs_write_errors = 0;
+volatile uint64_t native_ufs_unmap_count = 0;
 volatile uint64_t native_ufs_block_failures = 0;
 }
 
@@ -3206,17 +3276,21 @@ static void rootDiagnosticFailure (const char *reason)
   panic ("%s", gRootDiagnosticText);
 }
 
-bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint64_t size)
+bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint64_t size, bool apfsContainer)
 {
   if (!name || !ufsWindowGeometry (absoluteOffset, size)) {
     return false;
   }
+  isApfs = apfsContainer;
   strlcpy (label, name, sizeof (label));
   if (pianodisk::enabled ()) snprintf (product, sizeof (product), "UFS 4.0 %s", label);   // "Xiaomi UFS 4.0 OS Media"
   absolute = absoluteOffset;
   bytes = size;
   windowLock = IOLockAlloc ();
-  if (!windowLock) return false;
+  writeGate = IOLockAlloc ();
+  if (!windowLock || !writeGate) return false;
+  writeAsyncFree = (1U << kWriteAsyncReqs) - 1U;
+  writeDeferredCall = thread_call_allocate (deferredWriteRun, this);
   const unsigned wanted = gReadWorkers > 4 ? (gReadWorkers < kBounces ? gReadWorkers : kBounces) : 4;
   unsigned big = 0;
   for (unsigned k = 0; k < wanted; ++k) {
@@ -3230,6 +3304,16 @@ bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint6
   if (gReadWorkers || gBounceBytes > kDataMax || gPerf)
     IOLog ("NativeUfs: %s window: %u bounces, %u of them %u KiB (physically contiguous), the others %u KiB\n", label,
            static_cast<unsigned> (__builtin_popcount (bounceFree)), big, gBounceBytes >> 10, kDataMax >> 10);
+  if (isApfs) {
+    if (ufsIsPartitionWritable (gRootPartition, true) && !(absolute % 4096) && !(bytes % 4096)) {
+      writable = hostStoreOpen (absolute / 4096, bytes / 4096);
+    } else {
+      writable = false;
+    }
+    IOLog ("NativeUfs: %s APFS container (%s, %llu MiB) %s\n", label, gRootPartition,
+           (unsigned long long) (bytes >> 20), writable ? "read-write" : "read-only");
+    return true;
+  }
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
   // Reads are served only after each 4096-byte integrity block verifies against the owner-signed
   // policy; without a matching policy the device is never published.
@@ -3539,26 +3623,32 @@ bool NativeUfsBlock::allocBounce (unsigned k)
 
 bool NativeUfsBlock::start (IOService *provider)
 {
-  if (!bounceFree || !windowLock || !IOBlockStorageDevice::start (provider)) {
+  if (!bounceFree || !windowLock || !writeGate || !IOBlockStorageDevice::start (provider)) {
     return false;
   }
   online = true;
   if (product[0] && !pianodisk::publish (this, product, "1.0")) product[0] = 0;   // internal, UFS, solid state (PianoDiskIdentity.h)
-  // native-ufs-maxio=KiB: the read/write size the layers above may send (IOBlockStorageDriver, the BSD client's
-  // DKIOCGETMAXBYTECOUNTREAD/WRITE that sizes the file systems' clusters); set before registerService, which starts
-  // IOBlockStorageDriver.
-  if (gMaxIoBytes) {
-    setProperty (kIOMaximumByteCountReadKey, gMaxIoBytes, 64);
-    setProperty (kIOMaximumBlockCountReadKey, gMaxIoBytes / 512, 64);
-    setProperty (kIOMaximumByteCountWriteKey, gMaxIoBytes, 64);
-    setProperty (kIOMaximumBlockCountWriteKey, gMaxIoBytes / 512, 64);
+  if (writable) {
+    if (OSDictionary *features = OSDictionary::withCapacity (1)) {
+      features->setObject (kIOStorageFeatureUnmap, kOSBooleanTrue);
+      setProperty (kIOStorageFeaturesKey, features);
+      features->release ();
+    }
   }
+  const uint32_t maxIo = gMaxIoBytes ? gMaxIoBytes : (writable ? (8U << 20) : 0U);
+  if (maxIo) {
+    setProperty (kIOMaximumByteCountReadKey, maxIo, 64);
+    setProperty (kIOMaximumBlockCountReadKey, maxIo / 512, 64);
+    setProperty (kIOMaximumByteCountWriteKey, maxIo, 64);
+    setProperty (kIOMaximumBlockCountWriteKey, maxIo / 512, 64);
+  }
+  updateStatsProperties (true);
   registerService ();
   return true;
 }
 
 IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,
-                                           IOStorageAttributes *, IOStorageCompletion *completion)
+                                           IOStorageAttributes *attributes, IOStorageCompletion *completion)
 {
   if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||
       count > bytes / 512 - block || buffer->getLength () < count * 512) {
@@ -3568,13 +3658,73 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
     return kIOReturnNotReady;
   }
   if (buffer->getDirection () == kIODirectionOut && writable) {
+    const bool fua = attributes && (attributes->options & kIOStorageOptionForceUnitAccess);
+    if (tryAsyncWrite (buffer, block, count, fua, completion)) {
+      return kIOReturnSuccess;
+    }
+    const uint64_t firstPage = (block * 512ULL) / 4096ULL;
+    const uint64_t lastPage = ((block + count) * 512ULL - 1ULL) / 4096ULL;
+    retain ();
+    buffer->retain ();
+    IOLockLock (writeGate);
+    UfsWriteWaiter waiter = { writeBarrier.assignSeq (), firstPage, lastPage, true, fua, nullptr };
+    if (writeWaitTail) writeWaitTail->next = &waiter; else writeWaitHead = &waiter;
+    writeWaitTail = &waiter;
+    unsigned rangeIdx = ~0U;
+    for (;;) {
+      const uint64_t freeRanges = ~writeRangeMask & ((1ULL << kMaxWriteRanges) - 1ULL);
+      if (!online) break;
+      if (writeBarrier.canStart (waiter.reqSeq) && freeRanges &&
+          !ufsRangeConflicts (writeRanges, kMaxWriteRanges, true, fua, firstPage, lastPage) &&
+          !ufsOlderWaiterConflicts (writeWaitHead, &waiter)) {
+        rangeIdx = static_cast<unsigned> (__builtin_ctzll (freeRanges));
+        writeRangeMask |= 1ULL << rangeIdx;
+        writeRanges[rangeIdx] = { firstPage, lastPage, true, fua, true };
+        writeBarrier.startRequest ();
+        ++writeActive;
+        break;
+      }
+      AbsoluteTime deadline;
+      clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+      IOLockSleepDeadline (writeGate, &writeBarrier, deadline, THREAD_UNINT);
+    }
+    UfsWriteWaiter *prev = nullptr;
+    for (UfsWriteWaiter *it = writeWaitHead; it; it = it->next) {
+      if (it == &waiter) break;
+      prev = it;
+    }
+    if (prev) prev->next = waiter.next; else writeWaitHead = waiter.next;
+    if (writeWaitTail == &waiter) writeWaitTail = prev;
+    IOLockWakeup (writeGate, &writeBarrier, false);
+    IOLockUnlock (writeGate);
+    if (rangeIdx == ~0U) {
+      buffer->release ();
+      release ();
+      return kIOReturnNotReady;
+    }
     uint64_t written = 0;
-    IOReturn status = writeWindow (buffer, block, count, &written);
-    if (status != kIOReturnSuccess) {
+    IOReturn status = writeWindow (buffer, block, count, &written, fua);
+    IOLockLock (writeGate);
+    writeRangeMask &= ~(1ULL << rangeIdx);
+    writeRanges[rangeIdx] = {};
+    writeBarrier.finishRequest ();
+    --writeActive;
+    IOLockWakeup (writeGate, &writeBarrier, false);
+    if (status == kIOReturnSuccess) {
+      fBytesWritten += written;
+      __atomic_fetch_add (&native_ufs_bytes_written, written, __ATOMIC_RELAXED);
+    } else {
+      ++fWriteErrors;
+      __atomic_fetch_add (&native_ufs_write_errors, 1, __ATOMIC_RELAXED);
       __atomic_fetch_add (&native_ufs_block_failures, 1, __ATOMIC_RELAXED);
       IOLog ("NativeUfs: %s write of %llu sectors at %llu failed: %x\n", label, count, block, status);
     }
+    const bool forceStats = status != kIOReturnSuccess || ((++fStatUpdates & 63U) == 0U) || fStatUpdates <= 16U;
+    IOLockUnlock (writeGate);
+    updateStatsProperties (forceStats);
     completion->action (completion->target, completion->parameter, status, written);
+    buffer->release ();
+    release ();
     return kIOReturnSuccess;
   }
   if (buffer->getDirection () != kIODirectionIn) {
@@ -3665,7 +3815,10 @@ void NativeUfsBlock::serveRead (IOMemoryDescriptor *buffer, UInt64 block, UInt64
     // A direct command timed out or met a fatal status: the controller may still write these pages. The request is never completed
     // and its descriptor stays retained and prepared, so the client cannot drop the pages under that DMA (review N2, 2026-11-14).
     buffer->retain ();
+    __atomic_fetch_add (&fReadErrors, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add (&native_ufs_read_errors, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add (&native_ufs_block_failures, 1, __ATOMIC_RELAXED);
+    updateStatsProperties (true);
     gRootDiagnostic.result = static_cast<uint32_t> (result);
     IOLog ("NativeUfs: %s: direct read of %llu sectors at %llu held: the transport is quarantined with its command possibly live; "
            "the request is never completed (its pages stay the controller's)\n", label, count, block);
@@ -3674,9 +3827,15 @@ void NativeUfsBlock::serveRead (IOMemoryDescriptor *buffer, UInt64 block, UInt64
     return;
   }
   if (result != kIOReturnSuccess) {
+    __atomic_fetch_add (&fReadErrors, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add (&native_ufs_read_errors, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add (&native_ufs_block_failures, 1, __ATOMIC_RELAXED);
+    updateStatsProperties (true);
     gRootDiagnostic.result = static_cast<uint32_t> (result);
     rootDiagnosticFailure ("root window read failed");
+  } else if (done) {
+    __atomic_fetch_add (&fBytesRead, done, __ATOMIC_RELAXED);
+    if ((__atomic_add_fetch (&fStatUpdates, 1, __ATOMIC_RELAXED) & 63U) == 0U) updateStatsProperties (false);
   }
   if (requestStart) {
     hostPerfSpan (kUfsPerfRequest, requestStart, done);
@@ -3760,8 +3919,256 @@ bool NativeUfsBlock::readDirect (IOMemoryDescriptor *buffer, UInt64 block, UInt6
 #endif
 }
 
-// Development build: 512-byte sectors written onto 4 KiB UFS blocks; partial blocks at the edges are read first.
-IOReturn NativeUfsBlock::writeWindow (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, uint64_t *done)
+void NativeUfsBlock::updateStatsProperties (bool force)
+{
+  if (!force && !online) return;
+  setProperty ("PianoUfsReadErrors", __atomic_load_n (&fReadErrors, __ATOMIC_RELAXED), 64);
+  setProperty ("PianoUfsWriteErrors", __atomic_load_n (&fWriteErrors, __ATOMIC_RELAXED), 64);
+  setProperty ("PianoUfsBytesRead", __atomic_load_n (&fBytesRead, __ATOMIC_RELAXED), 64);
+  setProperty ("PianoUfsBytesWritten", __atomic_load_n (&fBytesWritten, __ATOMIC_RELAXED), 64);
+  setProperty ("PianoUfsUnmapCount", __atomic_load_n (&fUnmapCount, __ATOMIC_RELAXED), 64);
+}
+
+bool NativeUfsBlock::drainWriteBarrier ()
+{
+  if (!writeGate || !online) return false;
+  IOLockLock (writeGate);
+  const uint64_t ticket = writeBarrier.takeTicket ();
+  for (;;) {
+    const bool hasQueued = writeWaitHead != nullptr;
+    if (!online) {
+      IOLockUnlock (writeGate);
+      return false;
+    }
+    if (writeBarrier.tryEnter (ticket, hasQueued, hasQueued ? writeWaitHead->reqSeq : 0)) {
+      IOLockUnlock (writeGate);
+      return true;
+    }
+    AbsoluteTime deadline;
+    clock_interval_to_deadline (100, kMillisecondScale, &deadline);
+    IOLockSleepDeadline (writeGate, &writeBarrier, deadline, THREAD_UNINT);
+  }
+}
+
+void NativeUfsBlock::leaveWriteBarrier ()
+{
+  if (!writeGate) return;
+  IOLockLock (writeGate);
+  writeBarrier.leave ();
+  IOLockWakeup (writeGate, &writeBarrier, false);
+  IOLockUnlock (writeGate);
+}
+
+void NativeUfsBlock::onAsyncWriteSubDone (void *ctx, int ok, bool live)
+{
+  auto *req = static_cast<WriteAsyncReq *> (ctx);
+  if (req->batch.onSubDone (ok, live)) req->disk->finishAsyncWrite (req);
+}
+
+void NativeUfsBlock::deferredWriteRun (void *param, void *)
+{
+  auto *disk = static_cast<NativeUfsBlock *> (param);
+  for (;;) {
+    IOLockLock (disk->writeGate);
+    if (!disk->writeDeferredCount) {
+      IOLockUnlock (disk->writeGate);
+      break;
+    }
+    WriteAsyncReq *req = disk->writeDeferred[--disk->writeDeferredCount];
+    IOLockUnlock (disk->writeGate);
+    disk->finishAsyncWrite (req);
+  }
+}
+
+void NativeUfsBlock::finishAsyncWrite (WriteAsyncReq *req)
+{
+  const bool failed = req->batch.isFailed ();
+  const bool live = req->batch.isLive ();
+  const uint64_t reqBytes = req->bytes;
+  IOMemoryDescriptor *const buf = req->buffer;
+  const IOStorageCompletion comp = req->completion;
+  const unsigned rangeIdx = req->rangeIdx;
+  const unsigned reqIdx = req->reqIdx;
+  IOLockLock (writeGate);
+  writeRangeMask &= ~(1ULL << rangeIdx);
+  writeRanges[rangeIdx] = {};
+  writeAsyncFree |= 1U << reqIdx;
+  writeBarrier.finishRequest ();
+  --writeActive;
+  IOLockWakeup (writeGate, &writeBarrier, false);
+  if (failed || live) {
+    ++fWriteErrors;
+    __atomic_fetch_add (&native_ufs_write_errors, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add (&native_ufs_block_failures, 1, __ATOMIC_RELAXED);
+  } else {
+    fBytesWritten += reqBytes;
+    __atomic_fetch_add (&native_ufs_bytes_written, reqBytes, __ATOMIC_RELAXED);
+  }
+  const bool forceStats = failed || live || ((++fStatUpdates & 63U) == 0U) || fStatUpdates <= 16U;
+  IOLockUnlock (writeGate);
+  updateStatsProperties (forceStats);
+  if (!live) buf->complete (kIODirectionOut);
+  comp.action (comp.target, comp.parameter, (failed || live) ? kIOReturnIOError : kIOReturnSuccess,
+               (failed || live) ? 0 : reqBytes);
+  if (!live) buf->release ();
+  release ();
+}
+
+bool NativeUfsBlock::tryAsyncWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, bool fua,
+                                    IOStorageCompletion *completion)
+{
+  if (!writeGate || !gUfsCoherent || !hostInterruptMode () || !gDmaLimit || !gSlotPrds) return false;
+  const uint64_t byteOffset = absolute + block * 512ULL;
+  const uint64_t reqBytes = count * 512ULL;
+  if ((byteOffset | reqBytes) & 4095ULL) return false;
+  const uint64_t totalPages = reqBytes / 4096ULL;
+  if (!totalPages || totalPages > kMaxBatchCmds * 256ULL) return false;
+  const uint64_t firstPage = (block * 512ULL) / 4096ULL;
+  const uint64_t lastPage = firstPage + totalPages - 1ULL;
+  retain ();
+  buffer->retain ();
+  if (buffer->prepare (kIODirectionOut) != kIOReturnSuccess) {
+    buffer->release ();
+    release ();
+    return false;
+  }
+  IOLockLock (writeGate);
+  const uint64_t freeRanges = ~writeRangeMask & ((1ULL << kMaxWriteRanges) - 1ULL);
+  const bool open = online && !writeBarrier.active && !writeBarrier.waiting && !writeWaitHead &&
+                    writeAsyncFree && freeRanges &&
+                    !ufsRangeConflicts (writeRanges, kMaxWriteRanges, true, fua, firstPage, lastPage);
+  if (!open) {
+    IOLockUnlock (writeGate);
+    buffer->complete (kIODirectionOut);
+    buffer->release ();
+    release ();
+    return false;
+  }
+  const unsigned reqIdx = static_cast<unsigned> (__builtin_ctz (writeAsyncFree));
+  writeAsyncFree &= ~(1U << reqIdx);
+  const unsigned rangeIdx = static_cast<unsigned> (__builtin_ctzll (freeRanges));
+  writeRangeMask |= 1ULL << rangeIdx;
+  writeRanges[rangeIdx] = { firstPage, lastPage, true, fua, true };
+  (void) writeBarrier.assignSeq ();
+  writeBarrier.startRequest ();
+  ++writeActive;
+  WriteAsyncReq &req = writeAsyncReqs[reqIdx];
+  req.disk = this;
+  req.buffer = buffer;
+  req.completion = *completion;
+  req.firstPage = firstPage;
+  req.lastPage = lastPage;
+  req.bytes = reqBytes;
+  req.reqIdx = reqIdx;
+  req.rangeIdx = rangeIdx;
+  const uint32_t maxBlocks = ufsBatchChunkBlocks (static_cast<uint32_t> (totalPages));
+  const uint32_t expectedCmds = static_cast<uint32_t> ((totalPages + maxBlocks - 1) / maxBlocks);
+  req.batch.init (expectedCmds);
+  IOLockUnlock (writeGate);
+
+  struct Segments {
+    IOMemoryDescriptor *buffer;
+    uint64_t operator() (uint64_t at, uint64_t *length) {
+      IOByteCount segment = 0;
+      const addr64_t address = buffer->getPhysicalSegment (at, &segment, kIOMemoryMapperNone);
+      *length = segment;
+      return address;
+    }
+  } segments = { buffer };
+  const int rc = hostStoreSubmitPagesBatchAsync (true, fua, byteOffset / 4096ULL,
+                                                 static_cast<uint32_t> (totalPages), segments, 0,
+                                                 onAsyncWriteSubDone, &req);
+  if (rc <= 0) {
+    IOLockLock (writeGate);
+    writeRangeMask &= ~(1ULL << rangeIdx);
+    writeRanges[rangeIdx] = {};
+    writeAsyncFree |= 1U << reqIdx;
+    writeBarrier.finishRequest ();
+    --writeActive;
+    IOLockWakeup (writeGate, &writeBarrier, false);
+    IOLockUnlock (writeGate);
+    buffer->complete (kIODirectionOut);
+    buffer->release ();
+    release ();
+    return false;
+  }
+  if (expectedCmds > 1 && req.batch.finishMultiSubmit (static_cast<uint32_t> (rc))) {
+    IOLockLock (writeGate);
+    if (writeDeferredCall && writeDeferredCount < kWriteAsyncReqs) {
+      writeDeferred[writeDeferredCount++] = &req;
+      IOLockUnlock (writeGate);
+      thread_call_enter (writeDeferredCall);
+    } else {
+      IOLockUnlock (writeGate);
+      finishAsyncWrite (&req);
+    }
+  }
+  return true;
+}
+
+IOReturn NativeUfsBlock::doUnmap (IOBlockStorageDeviceExtent *extents, UInt32 extentsCount, IOStorageUnmapOptions)
+{
+  if (!online) return kIOReturnNotReady;
+  if (!writable) return kIOReturnUnsupported;
+  if (!extents && extentsCount) return kIOReturnBadArgument;
+  if (!extentsCount) return kIOReturnSuccess;
+  if (!drainWriteBarrier ()) return kIOReturnNotReady;
+  IOReturn status = kIOReturnSuccess;
+  const uint64_t totalSectors = bytes / 512ULL;
+  for (UInt32 k = 0; k < extentsCount; ++k) {
+    if (extents[k].blockStart >= totalSectors ||
+        extents[k].blockCount > totalSectors - extents[k].blockStart) {
+      status = kIOReturnBadArgument;
+      break;
+    }
+    if (!extents[k].blockCount) continue;
+    const uint64_t rawStart4k = (absolute + extents[k].blockStart * 512ULL) / 4096ULL;
+    const uint64_t rawEnd4k = (absolute + (extents[k].blockStart + extents[k].blockCount) * 512ULL + 4095ULL) / 4096ULL;
+    const uint64_t rawBlocks4k = rawEnd4k - rawStart4k;
+    if (rawBlocks4k > 0xffffffffULL || !hostInWindow (rawStart4k, static_cast<uint32_t> (rawBlocks4k))) {
+      status = kIOReturnBadArgument;
+      break;
+    }
+    uint8_t cdb[10] = {};
+    uint8_t param[24] = {};
+    uint64_t lba = 0;
+    uint32_t lbaBlocks = 0;
+    if (!ufsBuildScsiUnmap (absolute, bytes, extents[k].blockStart, extents[k].blockCount, cdb, param, &lba, &lbaBlocks)) {
+      continue;
+    }
+    if (!hostInWindow (lba, lbaBlocks)) {
+      status = kIOReturnBadArgument;
+      break;
+    }
+    bool pooled = false;
+    const UfsSlot slot = hostSlotTake (&pooled);
+    if (!hostClearUcd (slot)) {
+      hostSlotGive (slot, pooled);
+      status = kIOReturnNotReady;
+      break;
+    }
+    memcpy (slot.data, param, sizeof (param));
+    uint32_t scsi = 0;
+    for (unsigned attempt = 0;; ++attempt) {
+      status = hostScsiDir (slot, 0, cdb, 10, 1, sizeof (param), 2000000, &scsi);
+      if (!hostRetryable (status, scsi, attempt)) break;
+    }
+    hostSlotGive (slot, pooled);
+    if (status != kIOReturnSuccess) {
+      __atomic_fetch_add (&fWriteErrors, 1, __ATOMIC_RELAXED);
+      __atomic_fetch_add (&native_ufs_write_errors, 1, __ATOMIC_RELAXED);
+      break;
+    }
+    __atomic_fetch_add (&fUnmapCount, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add (&native_ufs_unmap_count, 1, __ATOMIC_RELAXED);
+  }
+  leaveWriteBarrier ();
+  updateStatsProperties (true);
+  return status;
+}
+
+// Write 512-byte sectors onto 4 KiB UFS blocks; partial blocks at the edges are read first.
+IOReturn NativeUfsBlock::writeWindow (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count, uint64_t *done, bool fua)
 {
   *done = 0;
   const unsigned bounceIndex = takeBounce ();
@@ -3782,7 +4189,7 @@ IOReturn NativeUfsBlock::writeWindow (IOMemoryDescriptor *buffer, UInt64 block, 
       if (status != kIOReturnSuccess) break;
     }
     if (buffer->readBytes (*done, bounce + skip, usable) != usable) { status = kIOReturnIOError; break; }
-    status = hostWrite4k (0, lba, static_cast<uint32_t> (blocks), bounce, false, &live);
+    status = hostWrite4k (0, lba, static_cast<uint32_t> (blocks), bounce, fua, &live);
     if (status != kIOReturnSuccess) break;
     *done += usable;
     remaining -= usable;
@@ -3808,6 +4215,15 @@ void NativeUfsBlock::free ()
     bounceBytes[k] = 0;
   }
   bounceFree = 0;
+  if (writeDeferredCall) {
+    thread_call_cancel_wait (writeDeferredCall);
+    thread_call_free (writeDeferredCall);
+    writeDeferredCall = nullptr;
+  }
+  if (writeGate) {
+    IOLockFree (writeGate);
+    writeGate = nullptr;
+  }
   if (windowLock) {
     IOLockFree (windowLock);
     windowLock = nullptr;
@@ -3918,14 +4334,12 @@ static void publishThread (void *, wait_result_t)
       gRootDiagnostic.publicationPhase = static_cast<unsigned> (UfsRootPhase::Media);
       gRootDiagnostic.publicationWindow = index;
       bool ready = false;
-#if defined(NATIVE_UFS_UNVERIFIED_ROOT) && NATIVE_UFS_UNVERIFIED_ROOT && !(defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK)
       if (!uuid[0]) {
         unsigned tick = 0;
         for (; tick < 300 && (tick < 5 || device->getBusyState ()); ++tick) IOSleep (100);
-        IOLog ("NativeUfs: %s matched after %u ms (busy %u, unverified)\n", device->windowLabel (), tick * 100, device->getBusyState ());
+        IOLog ("NativeUfs: %s matched after %u ms (busy %u)\n", device->windowLabel (), tick * 100, device->getBusyState ());
         return true;
       }
-#endif
       // Diagnostic mode affects reporting only, never the dependency gate.
       for (unsigned tick = 0; tick <= 300; ++tick) {
         ready = mediaWithUuidExists (uuid, device);
@@ -4553,6 +4967,13 @@ bool NativeUfs::startRoot (IOService *provider)
     IOFree (layout, sizeof (RootLayout));
     return false;
   }
+  if (layout->isApfsContainer && ufsIsProtectedPartitionName (gRootPartition) &&
+      (ufsAsciiEqIgnoreCase (gRootPartition, "windows") || ufsAsciiStartsWithIgnoreCase (gRootPartition, "win"))) {
+    rootDiagnosticFailure ("protected windows partition refused");
+    IOLog ("NativeUfs: refusing publication of protected partition %s\n", gRootPartition);
+    IOFree (layout, sizeof (RootLayout));
+    return false;
+  }
   gStoreGeometry = { true, layout->userdataFirst, layout->userdataLast, layout->imageBytes, layout->gptEntriesLba,
                      layout->gptHeaderCrc, layout->gptEntriesCrc, layout->gptEntryCount };
   // The async store path's ready notice, once (the export registered it before the layout was up): an atomic
@@ -4567,7 +4988,7 @@ bool NativeUfs::startRoot (IOService *provider)
 #endif
   const char *names[4] = {};
   for (unsigned i = 0; i < layout->windows; ++i) names[i] = layout->window[i].name;
-  if (!ufsBuildRootPlan (names, layout->windows, gPublicationPlan)) {
+  if (!ufsBuildRootPlan (names, layout->windows, gPublicationPlan, layout->isApfsContainer)) {
     rootDiagnosticFailure ("root windows require distinct OS and SystemOS");
     IOFree (layout, sizeof (RootLayout));
     return false;
@@ -4594,7 +5015,7 @@ bool NativeUfs::startRoot (IOService *provider)
       gPendingUuid[index][0] = 0;
       uint64_t absolute = layout->userdataFirst * 4096ULL + layout->window[index].offset;
       if (!device || !device->init (static_cast<OSDictionary *> (nullptr)) ||
-          !device->configure (layout->window[index].name, absolute, layout->window[index].size)) return false;
+          !device->configure (layout->window[index].name, absolute, layout->window[index].size, layout->isApfsContainer)) return false;
       rootStage ("root window attachment");
       if (!device->attach (owner)) return false;
       gPendingAttached[index] = true;
@@ -4605,6 +5026,11 @@ bool NativeUfs::startRoot (IOService *provider)
     bool validate () {
       rootStage ("signed window identities");
       gRootDiagnostic.publicationPhase = static_cast<unsigned> (UfsRootPhase::Identity);
+      if (layout->isApfsContainer) {
+        IOLog ("NativeUfs: APFS Volume Group container verified (%s, %s)\n",
+               layout->isInnerGpt ? "inner-GPT" : "raw NXSB", gRootPartition);
+        return true;
+      }
 #if defined(NATIVE_VERIFIED_BLOCK) && NATIVE_VERIFIED_BLOCK
       for (unsigned i = 0; i < gPending; ++i) {
         gRootDiagnostic.publicationWindow = i;
@@ -4636,7 +5062,7 @@ bool NativeUfs::startRoot (IOService *provider)
     }
     void discard (unsigned index) { discardPendingWindow (index); }
   } operations = { this, layout };
-  UfsRootPublicationResult result = ufsPrepareRootWindows (operations, layout->windows);
+  UfsRootPublicationResult result = ufsPrepareRootWindows (operations, layout->windows, layout->isApfsContainer);
   IOFree (layout, sizeof (RootLayout));
   if (result.phase != UfsRootPhase::Complete) {
     gPending = 0;

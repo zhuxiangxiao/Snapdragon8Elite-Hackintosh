@@ -15,6 +15,7 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include <PianoFirmware.h>
+#include <PianoEspFind.h>
 #include "PianoFirmwareCore.h"
 
 extern "C" {
@@ -26,7 +27,6 @@ extern unsigned long gPhysBase, gPhysSize;
 
 namespace {
 
-constexpr const char *kEsp = "esp";   // GPT partition 37 on LUN 0, FAT32 with 4096-byte sectors (docs/persistent-boot.md)
 enum : uint32_t {kFromEmbedded = 1, kFromAddon = 2, kFromEsp = 4};
 
 void *opAlloc(void *, size_t bytes) {return IOMallocData(bytes);}
@@ -95,25 +95,38 @@ bool bootAddon(const uint8_t **data, uint64_t *bytes)
   return *data != nullptr;
 }
 
-int fromEsp(const PianoFirmwarePin *pin, uint32_t waitS, const PianoFwOps *ops, uint8_t **data)
+int fromEspAny(const PianoFirmwarePin *pins, uint32_t count, uint32_t waitS, const PianoFwOps *ops,
+               uint8_t **data, uint32_t *matchedSize)
 {
-  uint32_t lun = 0;
-  uint64_t first = 0, blocks = 0;
-  for (uint32_t waited = 0; !native_ufs_part_find(kEsp, &lun, &first, &blocks); ++waited) {
-    if (waited >= waitS) return PIANO_FW_NO_ESP;
-    IOSleep(1000);
-  }
   Partition *part = IOMallocType(Partition);
   FatVolume *volume = IOMallocType(FatVolume);
-  int rc = PIANO_FW_NO_MEMORY;
-  if (part && volume) {
-    part->lun = lun;
-    part->first = first;
-    part->cached = ~0ull;
-    rc = fat_mount(volume, blocks * 4096, partitionRead, part) ? PIANO_FW_NO_ESP : pfw_from_fat(volume, pin, ops, data);
+  if (!part || !volume) {
+    if (part) IOFreeType(part, Partition);
+    if (volume) IOFreeType(volume, FatVolume);
+    return PIANO_FW_NO_MEMORY;
   }
-  if (part) IOFreeType(part, Partition);
-  if (volume) IOFreeType(volume, FatVolume);
+  uint32_t lun = 0;
+  uint64_t first = 0, blocks = 0;
+  for (uint32_t waited = 0; ; ++waited) {
+    if (piano_find_esp_partition(native_ufs_part_find, native_ufs_part_read, part->block,
+                                 &lun, &first, &blocks, nullptr)) {
+      break;
+    }
+    if (waited >= waitS) {
+      IOFreeType(part, Partition);
+      IOFreeType(volume, FatVolume);
+      return PIANO_FW_NO_ESP;
+    }
+    IOSleep(1000);
+  }
+  part->lun = lun;
+  part->first = first;
+  part->cached = ~0ull;
+  const int rc = fat_mount(volume, blocks * 4096, partitionRead, part)
+                     ? PIANO_FW_NO_ESP
+                     : pfw_from_fat_any(volume, pins, count, ops, data, matchedSize);
+  IOFreeType(part, Partition);
+  IOFreeType(volume, FatVolume);
   return rc;
 }
 
@@ -129,11 +142,13 @@ __attribute__((format(printf, 2, 3))) void trail(PianoFirmware *out, const char 
 
 }   // namespace
 
-extern "C" int piano_fw_load(const PianoFirmwarePin *pin, const uint8_t *embedded, uint64_t embeddedSize, uint32_t waitS, PianoFirmware *out)
+extern "C" int piano_fw_load_any(const PianoFirmwarePin *pins, uint32_t count, const uint8_t *embedded,
+                                 uint64_t embeddedSize, uint32_t waitS, PianoFirmware *out)
 {
+  if (!out) return PIANO_FW_BAD_PIN;
   bzero(out, sizeof *out);
-  if (!pfw_pin_ok(pin)) {
-    IOLog("PianoFirmware: a malformed pin\n");
+  if (!pfw_pins_ok(pins, count)) {
+    IOLog("PianoFirmware: malformed pin array (count=%u)\n", count);
     return PIANO_FW_BAD_PIN;
   }
   uint32_t sources = kFromEmbedded | kFromAddon | kFromEsp;
@@ -141,13 +156,16 @@ extern "C" int piano_fw_load(const PianoFirmwarePin *pin, const uint8_t *embedde
   PianoFwOps ops = {nullptr, opAlloc, opRelease, opSha256, pfw_zlib_inflate};
   ops.context = &ops;   // pfw_zlib_inflate allocates through the ops
   int last = PIANO_FW_NOT_FOUND;
+  uint32_t matchedSize = 0;
   auto keep = [&last](int rc) {if (rc != PIANO_FW_NOT_FOUND || last == PIANO_FW_NOT_FOUND) last = rc;};
-  if (embeddedSize && (sources & kFromEmbedded)) {
-    const int rc = pfw_check(pin, embedded, embeddedSize, &ops);
+  if (embedded && embeddedSize && (sources & kFromEmbedded)) {
+    uint32_t idx = 0;
+    const int rc = pfw_check_any(pins, count, embedded, embeddedSize, &ops, &idx);
     trail(out, "built in: %s", piano_fw_error(rc));
     if (!rc) {
       out->data = embedded;
       out->source = PIANO_FW_FROM_EMBEDDED;
+      matchedSize = pins[idx].size;
     }
     keep(rc);
   }
@@ -155,33 +173,44 @@ extern "C" int piano_fw_load(const PianoFirmwarePin *pin, const uint8_t *embedde
     const uint8_t *addon = nullptr;
     uint64_t bytes = 0;
     uint8_t *data = nullptr;
-    const int rc = bootAddon(&addon, &bytes) ? pfw_from_addon(addon, bytes, pin, &ops, &data) : PIANO_FW_NOT_FOUND;
+    uint32_t addonMatchedSize = 0;
+    const int rc = bootAddon(&addon, &bytes)
+                       ? pfw_from_addon_any(addon, bytes, pins, count, &ops, &data, &addonMatchedSize)
+                       : PIANO_FW_NOT_FOUND;
     trail(out, "%saddon: %s", out->trail[0] ? "; " : "", addon ? piano_fw_error(rc) : "none in this boot");
     if (!rc) {
       out->data = data;
       out->owned = 1;
       out->source = PIANO_FW_FROM_ADDON;
+      matchedSize = addonMatchedSize;
     }
     keep(rc);
   }
   if (!out->data && (sources & kFromEsp)) {
     uint8_t *data = nullptr;
-    const int rc = fromEsp(pin, waitS, &ops, &data);
+    uint32_t espMatchedSize = 0;
+    const int rc = fromEspAny(pins, count, waitS, &ops, &data, &espMatchedSize);
     trail(out, "%sesp: %s", out->trail[0] ? "; " : "", piano_fw_error(rc));
     if (!rc) {
       out->data = data;
       out->owned = 1;
       out->source = PIANO_FW_FROM_ESP;
+      matchedSize = espMatchedSize;
     }
     keep(rc);
   }
   if (out->data) {
-    out->size = pin->size;
+    out->size = matchedSize;
     last = PIANO_FW_OK;
   }
-  IOLog("PianoFirmware: %s/%.*s: %s, %u bytes (%s)\n", PIANO_FW_DIR, int(PIANO_FW_PATH_BYTES), pin->path,
+  IOLog("PianoFirmware: %s/%.*s: %s, %u bytes (%s)\n", PIANO_FW_DIR, int(PIANO_FW_PATH_BYTES), pins[0].path,
         out->data ? piano_fw_source(out->source) : piano_fw_error(last), out->size, out->trail[0] ? out->trail : "no source tried");
   return last;
+}
+
+extern "C" int piano_fw_load(const PianoFirmwarePin *pin, const uint8_t *embedded, uint64_t embeddedSize, uint32_t waitS, PianoFirmware *out)
+{
+  return piano_fw_load_any(pin, 1u, embedded, embeddedSize, waitS, out);
 }
 
 extern "C" void piano_fw_release(PianoFirmware *fw)

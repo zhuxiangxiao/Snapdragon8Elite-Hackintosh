@@ -47,6 +47,12 @@ ESP_DIR = 'EFI/UniXNU/firmware'
 PATH = re.compile(r'(?:[A-Za-z0-9._-]+/)*[A-Za-z0-9._-]+')
 ADDON_MAGIC = b'NGPUADD2'
 SLOT = 'GpuAddon'   # DarwinBoot's addon slot in /chosen/memory-map (named for its first use, the VM-era GPU plugin)
+EMPTY_SHA256 = hashlib.sha256(b'').hexdigest()
+ZERO_SHA256 = '0' * 64
+
+
+def sha256_valid(digest_hex):
+    return bool(re.fullmatch(r'[0-9a-f]{64}', digest_hex)) and digest_hex not in (EMPTY_SHA256, ZERO_SHA256)
 
 
 def path_ok(path):
@@ -62,26 +68,34 @@ def parse_pin(raw):
         text = text.decode('ascii')
     except UnicodeDecodeError:
         return None
-    if not path_ok(text) or rest.strip(b'\0') or not 0 < size <= MAX_BYTES or flags & ~1:
+    digest_hex = digest.hex()
+    if not path_ok(text) or rest.strip(b'\0') or not 0 < size <= MAX_BYTES or flags & ~1 or not sha256_valid(digest_hex):
         return None
-    return {'path': text, 'size': size, 'flags': flags, 'private': bool(flags & 1), 'sha256': digest.hex()}
+    return {'path': text, 'size': size, 'flags': flags, 'private': bool(flags & 1), 'sha256': digest_hex}
 
 
 def pins_in(data):
-    """The collection's pins, one per path. Raises SystemExit when two pins name one path with different contents."""
+    """The collection's pins, supporting multiple whitelisted (size, sha256) versions per path."""
     found, at = {}, data.find(MAGIC)
     while at >= 0:
         pin = parse_pin(data[at:at + PIN.size]) if at + PIN.size <= len(data) else None
         if pin:
-            other = found.get(pin['path'])
-            if other and (other['size'], other['sha256']) != (pin['size'], pin['sha256']):
-                raise SystemExit(f'two pins for {ESP_DIR}/{pin["path"]} with different contents: the kexts disagree')
+            key = (pin['path'], pin['size'], pin['sha256'])
+            other = found.get(key)
             if other:
                 other['private'] |= pin['private']
             else:
-                found[pin['path']] = pin
+                found[key] = pin
         at = data.find(MAGIC, at + 1)
-    return sorted(found.values(), key=lambda p: p['path'])
+    return sorted(found.values(), key=lambda p: (p['path'], p['size'], p['sha256']))
+
+
+def pins_by_path(pins):
+    """Group pin entries by path, preserving order."""
+    grouped = {}
+    for pin in pins:
+        grouped.setdefault(pin['path'], []).append(pin)
+    return grouped
 
 
 def kc_pins(kc):
@@ -89,20 +103,29 @@ def kc_pins(kc):
 
 
 def staged(pins, directory):
-    """(found [(pin, data)], problems [(pin, text)]) for the copies under DIRECTORY (out/firmware: DIRECTORY/<pin path>)."""
+    """(found [(pin, data)], problems [(pin, text)]) for the copies under DIRECTORY.
+    Multiple whitelisted pins sharing a path succeed when the file on disk matches any valid pin."""
     found, problems = [], []
-    for pin in pins:
-        path = Path(directory) / pin['path']
+    for rel_path, group in pins_by_path(pins).items():
+        path = Path(directory) / rel_path
         if not path.is_file():
-            problems.append((pin, f'missing ({path})'))
+            problems.append((group[0], f'missing ({path})'))
             continue
         data = path.read_bytes()
-        if len(data) != pin['size']:
-            problems.append((pin, f'{len(data)} bytes, the pin says {pin["size"]}'))
-        elif hashlib.sha256(data).hexdigest() != pin['sha256']:
-            problems.append((pin, 'another SHA-256 than the pin\'s'))
+        size_matches = [p for p in group if len(data) == p['size']]
+        if not size_matches:
+            if len(group) == 1:
+                problems.append((group[0], f'{len(data)} bytes, the pin says {group[0]["size"]}'))
+            else:
+                expected = ', '.join(str(s) for s in sorted({p['size'] for p in group}))
+                problems.append((group[0], f'{len(data)} bytes, expected one of [{expected}]'))
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        matched = next((p for p in size_matches if digest == p['sha256']), None)
+        if matched is None:
+            problems.append((size_matches[0], 'another SHA-256 than the pin\'s'))
         else:
-            found.append((pin, data))
+            found.append((matched, data))
     return found, problems
 
 
@@ -114,9 +137,10 @@ def describe(pin):
 def record(pins, found, problems):
     """For a build record (JSON): no hash of a private pin."""
     ok = {id(p) for p, _ in found}
+    problem_by_path = {q['path']: text for q, text in problems}
     return [{'path': f'{ESP_DIR}/{p["path"]}', 'bytes': p['size'], 'private': p['private'],
              'sha256': None if p['private'] else p['sha256'], 'placed': id(p) in ok,
-             'problem': next((text for q, text in problems if q is p), None)} for p in pins]
+             'problem': None if id(p) in ok else problem_by_path.get(p['path'])} for p in pins]
 
 
 def firmware_entries(found):
@@ -282,11 +306,15 @@ def stage(a):
             size, digest = int(size, 0), sha.lower()
             if not re.fullmatch(r'[0-9a-f]{64}', digest):
                 raise SystemExit(f'{spec}: FILE=BYTES:SHA256')
+            if not sha256_valid(digest):
+                raise SystemExit(f'{spec}: placeholder/empty SHA-256 refused')
         elif not source.is_file():
             raise SystemExit(f'{source}: missing (a file without BYTES:SHA256 is pinned as it is, so it must be there)')
         data = source.read_bytes() if source.is_file() else None
         if data is not None and not want:
             size, digest = len(data), hashlib.sha256(data).hexdigest()
+            if not sha256_valid(digest):
+                raise SystemExit(f'{source}: placeholder/empty SHA-256 refused')
         if data is not None and (len(data) != size or hashlib.sha256(data).hexdigest() != digest):
             raise SystemExit(f'{source} is not the pinned file ({size} bytes, sha256 {digest})')
         path = f'{a.kext}/{source.name}'

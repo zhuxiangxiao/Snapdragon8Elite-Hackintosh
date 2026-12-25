@@ -12,8 +12,10 @@
 extern "C" {
 #endif
 
+#define SL_PARTITION_MACOS "macos_esp"       /* Mode A dedicated macOS EFI System Partition */
 #define SL_PARTITION "esp"                   /* GPT partition 37 on LUN 0, FAT32 with 4096-byte sectors (persistent-boot.md) */
 #define SL_PARTITION_ALT "sunuefi_esp"       /* dual-boot EFI partition label on tablets using SunUEFI */
+#define SL_PARTITION_EFI_GUID "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 #define SL_PATH "EFI/UniXNU/piano-sensors.pack"   /* where tooling/persist/build-esp.py --sensor-pack puts it (a long name:
                                                 * FAT keeps its case) */
 #define SL_MAX_BYTES (4u << 20)              /* a pack is a few hundred KiB; more is refused */

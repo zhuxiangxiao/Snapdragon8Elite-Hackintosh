@@ -1,0 +1,214 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# PID 1 init for Xiaomi Pad 8 Pro (piano) installer.img.
+# Strictly read-only on stock UFS prior to explicit user confirmation.
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+log() {
+    printf '[piano-init] %s\n' "$*" >/dev/kmsg 2>/dev/null || true
+    printf '[piano-init] %s\n' "$*"
+}
+
+mount_early() {
+    mkdir -p /proc /sys /dev /dev/pts /sys/kernel/config /run /run/piano /mnt/esp /tmp /lib/firmware
+    mountpoint -q /proc || mount -t proc proc /proc
+    mountpoint -q /sys || mount -t sysfs sysfs /sys
+    mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+    mkdir -p /dev/pts /dev/disk/by-partlabel
+    mountpoint -q /dev/pts || mount -t devpts devpts /dev/pts
+    mountpoint -q /sys/kernel/config || mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+    mountpoint -q /run || mount -t tmpfs -o mode=0755 tmpfs /run
+    mkdir -p /run/piano
+    mountpoint -q /tmp || mount -t tmpfs -o mode=1777 tmpfs /tmp
+}
+
+wait_ufs_and_partlabels() {
+    i=0
+    while [ "$i" -lt 100 ]; do
+        [ -b /dev/sda ] && break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ -b /dev/sda ]; then
+        blockdev --setro /dev/sda 2>/dev/null || true
+        log "locked /dev/sda read-only"
+    else
+        log "WARN: /dev/sda not present after timeout"
+    fi
+
+    # Populate /dev/disk/by-partlabel/* from sysfs uevent PARTNAME
+    mkdir -p /dev/disk/by-partlabel
+    for uev in /sys/class/block/sd*/uevent; do
+        [ -f "$uev" ] || continue
+        bdir=${uev%/uevent}
+        bname=${bdir##*/}
+        partname=$(awk -F= '$1 == "PARTNAME" { print $2; exit }' "$uev" 2>/dev/null)
+        [ -n "$partname" ] || continue
+        [ -b "/dev/$bname" ] || continue
+        ln -sf "/dev/$bname" "/dev/disk/by-partlabel/$partname"
+    done
+}
+
+start_watchdog_kicker() {
+    # Gunyah watchdog requires periodic kicks <= 5s
+    (
+        while :; do
+            for wd in /dev/watchdog /dev/watchdog0; do
+                if [ -c "$wd" ]; then
+                    printf '1' >"$wd" 2>/dev/null || true
+                    break
+                fi
+            done
+            sleep 3
+        done
+    ) &
+    echo "$!" >/run/piano/watchdog.pid
+    log "started watchdog kicker (pid=$! interval=3s)"
+}
+
+wait_ucsi_partner() {
+    # Wait for UCSI partner ready before binding ConfigFS CDC-ACM to avoid Type-C re-enumeration
+    i=0
+    while [ "$i" -lt 50 ]; do
+        for p in /sys/class/typec/port*/partner; do
+            if [ -e "$p" ]; then
+                return 0
+            fi
+        done
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+setup_usb_acm() {
+    udc=""
+    i=0
+    while [ "$i" -lt 50 ]; do
+        for d in /sys/class/udc/*; do
+            if [ -e "$d" ]; then
+                udc=${d##*/}
+                break
+            fi
+        done
+        [ -n "$udc" ] && break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ -z "$udc" ]; then
+        log "WARN: no UDC found; skipping USB CDC-ACM gadget"
+        return 0
+    fi
+
+    wait_ucsi_partner || log "UCSI partner not reported yet; proceeding with gadget bind"
+
+    g=/sys/kernel/config/usb_gadget/piano
+    mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions/acm.gs0"
+    printf '0x18d1' >"$g/idVendor"
+    printf '0x4ee7' >"$g/idProduct"
+    printf '0x0200' >"$g/bcdUSB"
+    printf 'UniXNU' >"$g/strings/0x409/manufacturer"
+    printf 'Piano Installer ACM' >"$g/strings/0x409/product"
+    printf 'piano-installer' >"$g/strings/0x409/serialnumber"
+    printf 'CDC ACM' >"$g/configs/c.1/strings/0x409/configuration"
+    ln -sf "$g/functions/acm.gs0" "$g/configs/c.1/acm.gs0"
+    printf '%s' "$udc" >"$g/UDC"
+    log "bound ConfigFS CDC-ACM gadget to UDC $udc (/dev/ttyGS0)"
+
+    if [ -x /boot/installer/server ] && [ -c /dev/ttyGS0 ]; then
+        /boot/installer/server --device /dev/ttyGS0 &
+        echo "$!" >/run/piano/server.pid
+    elif command -v piano-server >/dev/null 2>&1 && [ -c /dev/ttyGS0 ]; then
+        piano-server --device /dev/ttyGS0 &
+        echo "$!" >/run/piano/server.pid
+    fi
+}
+
+load_modules() {
+    for mod in socinfo apfs; do
+        ko=$(find /lib/modules -name "${mod}.ko" 2>/dev/null | head -n 1)
+        if [ -n "$ko" ]; then
+            insmod "$ko" 2>/dev/null || modprobe "$mod" 2>/dev/null || log "WARN: failed to load $mod"
+        fi
+    done
+}
+
+extract_stock_assets() {
+    extractor=""
+    for cand in /boot/installer/extract-stock.py /usr/local/bin/extract-stock.py; do
+        if [ -x "$cand" ]; then
+            extractor=$cand
+            break
+        fi
+    done
+    if [ -n "$extractor" ]; then
+        python3 "$extractor" --out /run/piano --slot a || log "WARN: extract-stock.py returned $?"
+    else
+        log "WARN: extract-stock.py not found"
+    fi
+
+    if [ -d /run/piano/firmware/ath12k ]; then
+        mkdir -p /lib/firmware/ath12k
+        cp -a /run/piano/firmware/ath12k/* /lib/firmware/ath12k/ 2>/dev/null || true
+    fi
+    if [ -d /run/piano/firmware/PianoTouch ]; then
+        mkdir -p /lib/firmware/novatek/piano
+        cp -a /run/piano/firmware/PianoTouch/* /lib/firmware/novatek/piano/ 2>/dev/null || true
+    fi
+}
+
+start_touch_daemon() {
+    thp_bin=$(command -v piano-thp 2>/dev/null || true)
+    if [ -n "$thp_bin" ]; then
+        "$thp_bin" --calibration /run/piano/thp-calibration.json >/run/piano/piano-thp.log 2>&1 &
+        echo "$!" >/run/piano/piano-thp.pid
+        log "started piano-thp (pid=$!)"
+    else
+        log "WARN: piano-thp not found; relying on physical keys / USB HID"
+    fi
+}
+
+start_installer_ui() {
+    ui_bin=""
+    for cand in /usr/bin/piano-installer-ui /usr/local/bin/piano-installer-ui /boot/installer/ui/piano-installer-ui; do
+        if [ -x "$cand" ]; then
+            ui_bin=$cand
+            break
+        fi
+    done
+    setup_bin=$(command -v piano-setup 2>/dev/null || echo /usr/local/bin/piano-setup)
+    setup_args="--esp-mount /mnt/esp --lun0 /dev/sda --confirm-tablet"
+    if [ -d /run/piano/release ] && [ -x "$setup_bin" ]; then
+        if "$setup_bin" --help 2>&1 | grep -q -- '--release-dir'; then
+            setup_args="$setup_args --release-dir /run/piano/release"
+        fi
+    fi
+
+    if [ -n "$ui_bin" ]; then
+        if [ -x "$setup_bin" ]; then
+            "$ui_bin" --backend drm --ipc-cmd "$setup_bin $setup_args" || log "piano-installer-ui exited ($?)"
+        else
+            "$ui_bin" --backend drm || log "piano-installer-ui exited ($?)"
+        fi
+    elif [ -x "$setup_bin" ]; then
+        "$setup_bin" $setup_args || log "piano-setup exited ($?)"
+    fi
+}
+
+main() {
+    mount_early
+    wait_ufs_and_partlabels
+    start_watchdog_kicker
+    load_modules
+    setup_usb_acm
+    extract_stock_assets
+    start_touch_daemon
+    start_installer_ui
+
+    log "installer UI exited; dropping to recovery shell"
+    exec /bin/sh
+}
+
+main "$@"

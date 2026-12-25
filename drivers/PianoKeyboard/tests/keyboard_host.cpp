@@ -1817,6 +1817,24 @@ static void testMt2Trackpad()
   }
 }
 
+// Runtime firmware-decoupling & non-blocking read-only degradation when MCU_Upgrade.bin is absent.
+static void testRuntimeDegradation()
+{
+  uint32_t code = 123;
+  CHECK(imageCheck(nullptr, 0, &code) == -1 && code == 123);
+  const uint8_t tiny[16] = {};
+  CHECK(imageCheck(tiny, sizeof tiny, &code) == -1);
+  // Hall monitoring and poll-plan timing continue working cleanly when detached / degraded (no MCU firmware).
+  PollPlan poll;
+  CHECK(poll.mode(0, false, false) == PollMode::slow);
+  CHECK(poll.waitMs(PollMode::slow, false, false, false) == 200);
+  HallDebounce hall;
+  hall.reset(1);
+  CHECK(!hall.pending());
+  CHECK(!hall.sample(1, 0, true, 100) && hall.pending());
+  CHECK(hall.sample(1, 0, false, 100 + HallDebounce::kConfirmMs) && !hall.pending());
+}
+
 int main(int argc, char **argv)
 {
   bool noFirmware = false;
@@ -1827,6 +1845,7 @@ int main(int argc, char **argv)
   }
   testCommands();
   testImage(firmware ? firmware : "", noFirmware || !firmware);
+  testRuntimeDegradation();
   testFrames();
   testCaptured();
   testAttach();

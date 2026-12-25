@@ -1,0 +1,241 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# External dependency lockfile for Xiaomi Pad 8 Pro (piano) installer.img (M2).
+# Contains URLs, git refs/commits, Ubuntu 24.04 (noble) arm64 package names,
+# and SHA-256 digests ONLY — zero binaries are stored in Git.
+#
+# To populate/verify exact SHA-256 digests on the Linux build host (piano-debian):
+#   tools/installer-build --lock pins/installer.lock.toml --check-only
+
+[meta]
+schema = 1
+target = "piano"
+arch = "arm64"
+distro = "ubuntu"
+suite = "noble"
+ubuntu_mirror = "https://ports.ubuntu.com/ubuntu-ports"
+max_image_bytes = 100663296  # 96 MiB (boot_a partition limit)
+page_size = 4096
+header_version = 2
+
+[kernel.mainline]
+repo = "https://github.com/yzddmr6/xiaomipad-8pro-mainline.git"
+branch = "main"
+linux_version = "7.4"
+ref = "v1.6.7"
+commit = "804841bd64b24bd43413d79a8b53fa06c73eb6ca"
+boot_zip_url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/v1.6.7/piano-ubuntu-v1.6.7-boot.zip"
+boot_zip_sha256 = "1e14b0afbe35e693fcd7921c4de5e1f63a5232c2b692fc7fbe182a1931a9d679"
+image_path = "Image"
+image_sha256 = ""
+dtb_path = "boot/piano-boot.dtb"
+dtb_sha256 = ""
+headers_url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/v1.6.7/linux-headers-7.4-piano.tar.zst"
+headers_sha256 = ""
+modules = ["apfs.ko", "socinfo.ko"]
+
+[kernel.piano_thp]
+repo = "https://github.com/yzddmr6/xiaomipad-8pro-mainline.git"
+subdir = "device/piano-thp"
+binary = "piano-thp"
+url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/v1.6.7/piano-thp-arm64"
+sha256 = ""
+
+[kernel.modules.apfs]
+repo = "https://github.com/linux-apfs/linux-apfs-rw.git"
+commit = "9b5630a00531b96db73a3fee9dcae1011ed24ff6"
+module = "apfs.ko"
+built_against = "xiaomipad-8pro-mainline-7.4-headers"
+sha256 = ""
+
+[kernel.modules.socinfo]
+repo = "https://github.com/yzddmr6/xiaomipad-8pro-mainline.git"
+commit = "804841bd64b24bd43413d79a8b53fa06c73eb6ca"
+module = "socinfo.ko"
+built_against = "xiaomipad-8pro-mainline-7.4-headers"
+sha256 = ""
+
+[tools.ipsw]
+repo = "https://github.com/blacktop/ipsw.git"
+arch = "linux/arm64"
+version = "v3.1.763"
+url = "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_linux_arm64.tar.gz"
+binary = "ipsw"
+sha256 = "86565e70f600e0dd198ef7249896cf114259f2e6b8267f406356ec96fdd2124d"
+
+[tools.lzfse]
+repo = "https://github.com/lzfse/lzfse.git"
+commit = "e634ca58b4821f9f3d560cdc8df7f0277e17f700"
+arch = "linux/arm64"
+binary = "lzfse"
+sha256 = ""
+
+[tools.avbtool]
+repo = "https://android.googlesource.com/platform/external/avb"
+version = "1.3.0"
+url = "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT"
+binary = "avbtool.py"
+sha256 = "e5a664a38db623da00f080219bc0ee60a640a9dc4a872803616fae4938ac749b"
+
+[tools.apfsprogs]
+repo = "https://github.com/linux-apfs/apfsprogs.git"
+commit = "b9c4cb404f88ffab6c4f260bbab29a8fb4784907"
+arch = "linux/arm64"
+binaries = ["mkfs.apfs", "apfsck"]
+sha256 = ""
+
+[ubuntu.strip]
+python_drop_dirs = [
+    "test",
+    "tkinter",
+    "idlelib",
+    "unittest",
+    "ensurepip",
+    "turtledemo",
+    "__pycache__",
+]
+forbid_globs = [
+    "usr/bin/*gcc*",
+    "usr/bin/*g++*",
+    "usr/bin/*llvm*",
+    "usr/bin/*clang*",
+    "usr/lib/debug/*",
+    "*.debug",
+    "*.a",
+]
+
+[ubuntu.packages.busybox-static]
+package = "busybox-static"
+version = "1:1.36.1-6ubuntu3"
+suite = "noble"
+arch = "arm64"
+provides = ["busybox", "sh", "udhcpc", "losetup", "mount", "umount", "modprobe", "insmod"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/b/busybox/busybox-static_1.36.1-6ubuntu3_arm64.deb"
+sha256 = "1a8c03948f99dfbb90efd93d9214418b416ac0737ed4c90938ebbcd645f10682"
+
+[ubuntu.packages.gdisk]
+package = "gdisk"
+version = "1.0.10-1build1"
+suite = "noble"
+arch = "arm64"
+provides = ["sgdisk"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/gdisk/gdisk_1.0.10-1build1_arm64.deb"
+sha256 = "0298451721475c2974810516139cc49ef912c25099a546828ad5359a8cdf9b7f"
+
+[ubuntu.packages.e2fsprogs]
+package = "e2fsprogs"
+version = "1.47.0-2.4~exp1ubuntu4"
+suite = "noble"
+arch = "arm64"
+provides = ["mkfs.ext4", "e2fsck", "resize2fs"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/e/e2fsprogs/e2fsprogs_1.47.0-2.4~exp1ubuntu4_arm64.deb"
+sha256 = "6e1cdd65bf58fe77968f8ac45f1802586baf18bfb8541f4a88fe843ab85bef8b"
+
+[ubuntu.packages.dosfstools]
+package = "dosfstools"
+version = "4.2-1.1build1"
+suite = "noble"
+arch = "arm64"
+provides = ["mkfs.fat", "mkfs.vfat", "fsck.fat"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/d/dosfstools/dosfstools_4.2-1.1build1_arm64.deb"
+sha256 = "b2b4d1944e7c023f2d7edc0c5c83c26ab5cd3aee2a57e0d3f385ebf976ac21cc"
+
+[ubuntu.packages.util-linux]
+package = "util-linux"
+version = "2.39.3-9ubuntu6"
+suite = "noble"
+arch = "arm64"
+provides = ["blockdev", "partx", "blkid", "findmnt"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/u/util-linux/util-linux_2.39.3-9ubuntu6_arm64.deb"
+sha256 = "b85e47ddba4b3352a0b5715a74684bb4d70bab5dd6bd1506b3058f4f7dcc0748"
+
+[ubuntu.packages.device-tree-compiler]
+package = "device-tree-compiler"
+version = "1.7.0-2build1"
+suite = "noble"
+arch = "arm64"
+provides = ["dtc", "fdtput", "fdtget"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/d/device-tree-compiler/device-tree-compiler_1.7.0-2build1_arm64.deb"
+sha256 = "6932ba555cc6016b32229fd972430e4916e18e9b9a6cbfdaf08a9e09151322fb"
+
+[ubuntu.packages.wpasupplicant]
+package = "wpasupplicant"
+version = "2:2.10-21build4"
+suite = "noble"
+arch = "arm64"
+provides = ["wpa_supplicant", "wpa_cli"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/w/wpa/wpasupplicant_2.10-21build4_arm64.deb"
+sha256 = "aa64de1a5773a6417d48874398f77fb4999c521ed6bd25ccc80537fd4addbb1d"
+
+[ubuntu.packages.zstd]
+package = "zstd"
+version = "1.5.5+dfsg2-2build1"
+suite = "noble"
+arch = "arm64"
+provides = ["zstd", "unzstd"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/libz/libzstd/zstd_1.5.5+dfsg2-2build1_arm64.deb"
+sha256 = "e054f8bf2c8b3f1d82a1e87352c1cb6f62887aac22a88b55f7dd715567f74bfd"
+
+[ubuntu.packages.tar]
+package = "tar"
+version = "1.35+dfsg-3build1"
+suite = "noble"
+arch = "arm64"
+provides = ["tar"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/t/tar/tar_1.35+dfsg-3build1_arm64.deb"
+sha256 = "2df76253d79fd27b8e10b4b1426e2a229c1f374406a80607878eb66bdc1edcf6"
+
+[ubuntu.packages.cpio]
+package = "cpio"
+version = "2.15+dfsg-1ubuntu2"
+suite = "noble"
+arch = "arm64"
+provides = ["cpio"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/c/cpio/cpio_2.15+dfsg-1ubuntu2_arm64.deb"
+sha256 = "2acc611d795dbc4e8e25fb91d5fc2e491517da20cd901758ee916a46b3f2ee02"
+
+[ubuntu.packages.ca-certificates]
+package = "ca-certificates"
+version = "20240203"
+suite = "noble"
+arch = "arm64"
+provides = ["etc/ssl/certs/ca-certificates.crt"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/c/ca-certificates/ca-certificates_20240203_all.deb"
+sha256 = "641de77d8f142cfd62a1a6f964ba67b20754d3337c480efb529d086075a06c9a"
+
+[ubuntu.packages."python3.12-minimal"]
+package = "python3.12-minimal"
+version = "3.12.3-1"
+suite = "noble"
+arch = "arm64"
+provides = ["python3.12", "python3"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/python3.12-minimal_3.12.3-1_arm64.deb"
+sha256 = "c5ce70a0cc04dbe9e7e6a1bdf21c0989f7d7c69ef2fd53ff98a6d3ac00d02d5f"
+
+[ubuntu.packages."libpython3.12-minimal"]
+package = "libpython3.12-minimal"
+version = "3.12.3-1"
+suite = "noble"
+arch = "arm64"
+provides = ["usr/lib/python3.12"]
+strip_stdlib = true
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/libpython3.12-minimal_3.12.3-1_arm64.deb"
+sha256 = "905e0dfd142df77fe170c6a4b19512cc627d95ee1df98a7d919936a3aad265f6"
+
+[ubuntu.packages."libpython3.12-stdlib"]
+package = "libpython3.12-stdlib"
+version = "3.12.3-1"
+suite = "noble"
+arch = "arm64"
+provides = ["usr/lib/python3.12"]
+strip_stdlib = true
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/libpython3.12-stdlib_3.12.3-1_arm64.deb"
+sha256 = "f5669a5361bcb028bbbcf88d5811f83298278ae8247eff249164a5e0333c9a7e"
+
+[ubuntu.packages.python3-cryptography]
+package = "python3-cryptography"
+version = "41.0.7-4build3"
+suite = "noble"
+arch = "arm64"
+provides = ["cryptography"]
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python-cryptography/python3-cryptography_41.0.7-4build3_arm64.deb"
+sha256 = "78207327710aaa5fb246f04a9d860d6f97c0ec84e1062f58a3900b0f73a79db9"

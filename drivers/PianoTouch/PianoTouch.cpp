@@ -103,6 +103,8 @@
 #include <IOKit/IOLib.h>
 #include <PianoGpuBoost.h>   // boost342: each report handed to macOS asks PianoA830 for its input boost (50 ms apart)
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/hid/IOHIDDevice.h>
@@ -112,6 +114,7 @@
 #ifndef kIOClientPrivilegeConsoleUser
 #define kIOClientPrivilegeConsoleUser "console"   // xnu IOKitKeysPrivate.h: the caller's user has the session on the console
 #endif
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSBoolean.h>
@@ -120,6 +123,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include <PianoFirmware.h>
 #include "Nt36532.h"
 #include "TouchMatrix.h"
 #include "TouchTrack.h"
@@ -154,7 +158,7 @@ using namespace pianotouch;
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last step reached, negative when it failed there.
 volatile int32_t piano_touch_stage = 0;
-// The firmware images, from out/native-kexts/PianoTouch/gen/PianoTouchFirmware.c (size 0 when built without one).
+// Optional legacy embedded images from PianoTouchFirmware.c (size 0 in OSS runtime mode).
 extern const uint8_t piano_touch_firmware_boe[], piano_touch_firmware_csot[];
 extern const uint64_t piano_touch_firmware_boe_size, piano_touch_firmware_csot_size;
 extern const char piano_touch_firmware_boe_sha[], piano_touch_firmware_csot_sha[];
@@ -163,6 +167,18 @@ extern volatile uint32_t sm8750_gcc_vote_owner;
 }
 
 namespace {
+
+// Multi-version SHA-256 whitelist pins for runtime firmware loading (EFI/UniXNU/firmware/PianoTouch/novatek_nt36532_piano_fw_{boe,csot}.bin).
+static __attribute__((used, aligned(8))) const PianoFirmwarePin kTouchBoePins[] = {
+  {PIANO_FW_PIN_MAGIC_INIT, "PianoTouch/novatek_nt36532_piano_fw_boe.bin", 245760u, 0u,
+   {0xb7, 0x99, 0x93, 0x89, 0xd4, 0x9d, 0xec, 0xb1, 0x40, 0x19, 0xe2, 0x4c, 0xe6, 0x8c, 0x6f, 0xbb,
+    0x0a, 0x38, 0x8e, 0x26, 0x39, 0x1b, 0x9b, 0x0a, 0xb9, 0x13, 0xe2, 0x85, 0xc5, 0xe4, 0x4c, 0x6b}},
+};
+static __attribute__((used, aligned(8))) const PianoFirmwarePin kTouchCsotPins[] = {
+  {PIANO_FW_PIN_MAGIC_INIT, "PianoTouch/novatek_nt36532_piano_fw_csot.bin", 245760u, 0u,
+   {0x14, 0xb3, 0x0b, 0xb7, 0x79, 0x9d, 0x27, 0x3f, 0x6c, 0x5d, 0x96, 0x73, 0x76, 0x69, 0x4c, 0x2c,
+    0xbd, 0x30, 0x56, 0xf3, 0x93, 0x91, 0x35, 0xce, 0xda, 0x70, 0xeb, 0xec, 0x64, 0xab, 0xfa, 0x7a}},
+};
 
 struct Args {
   uint32_t level, stop, bus, khz, seirq, smmu, loopback, mode, baseline, stylus, threshold, flip, pollMs, trace, idleMs, irq, rotate;
@@ -635,9 +651,13 @@ class PianoTouch : public IOService {
   bool fPinsQup = false, fPinsGpio = false, fIrqArmed = false;
   Chip fChip;
   Image fImage;
+  PianoFirmware fFwStore = {};
   const uint8_t *fFw = nullptr;
   uint32_t fFwBytes = 0;
   const char *fFwName = "none";
+  Calibration fAdtCal = {};
+  bool fAdtCalPresent = false;
+  int32_t fAdtInvertYOverride = -1;
   uint8_t *fFrame = nullptr;
   Matrix *fMatrix = nullptr;
   // The contacts and their gestures (TouchTrack.h, TouchGesture.h); at level 2 the reports go to fHid.
@@ -723,6 +743,7 @@ class PianoTouch : public IOService {
   void latchIrq();
   void clearLatch();
   void armIrq();
+  void loadAdtCalibration();
   bool publish();
   bool publishMt();
   void sendMt(const MtFrameOut &f, uint64_t now);
@@ -769,10 +790,25 @@ namespace {
 void registerTouchSysctls(PianoTouch *t);
 }
 
+void PianoTouch::loadAdtCalibration()
+{
+  fAdtCal = {};
+  fAdtCalPresent = false;
+  fAdtInvertYOverride = -1;
+  IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+  if (!chosen) return;
+  OSData *data = OSDynamicCast(OSData, chosen->getProperty("piano-touch-calibration"));
+  if (data) {
+    fAdtCalPresent = parseTouchAdtCal(data->getBytesNoCopy(), data->getLength(), fAdtCal, fAdtInvertYOverride);
+  }
+  chosen->release();
+}
+
 IOService *PianoTouch::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
   if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  loadAdtCalibration();
   return IOService::probe(provider, score);
 }
 
@@ -818,8 +854,13 @@ bool PianoTouch::start(IOService *provider)
     note("rotation: following the display's (piano-touch-rotate=1): %s and the property %s taken (0/90/180/270); 0 until told",
          PAT_FUNCTION, PAT_PROPERTY);
   }
-  // The unit's calibration (built in from the private Ubuntu file; its arrays are never logged), checked again here.
-  if (kUnitCalibrationPresent && calibrationValid(kUnitCalibration))
+  // Calibration priority: ADT /chosen/piano-touch-calibration (PTCHCAL1) -> compile-time kUnitCalibration -> linear map.
+  if (fAdtCalPresent)
+    note("calibration: ADT /chosen/piano-touch-calibration (panel %s), electrode maps, edge %d px%s",
+         fAdtCal.projectVendorId == kVendorBoe ? "BOE" : fAdtCal.projectVendorId == kVendorCsot ? "CSOT" : "unknown",
+         fAdtCal.edgeSize / kUnits,
+         fAdtCal.invertY < 0 ? "" : fAdtCal.invertY ? ", invert_y true" : ", invert_y false");
+  else if (kUnitCalibrationPresent && calibrationValid(kUnitCalibration))
     note("calibration: unit file (panel %s, sha256 %s), electrode maps, edge %d px%s",
          kUnitCalibration.projectVendorId == kVendorBoe ? "BOE" : kUnitCalibration.projectVendorId == kVendorCsot ? "CSOT" : "unknown",
          kUnitCalibrationSha, kUnitCalibration.edgeSize / kUnits,
@@ -828,9 +869,13 @@ bool PianoTouch::start(IOService *provider)
     note("calibration: unit file (sha256 %s) INVALID: none (linear map)", kUnitCalibrationSha);
   else
     note("calibration: none (linear map)");
-  if (kUnitInvertYOverride >= 0)
-    note("orientation: this unit's Y %s by the build (PIANO_TOUCH_INVERT_Y=%d): piano-touch-flip=auto takes it; an explicit "
-         "piano-touch-flip still wins", kUnitInvertYOverride ? "reversed" : "as the processor gives it", kUnitInvertYOverride);
+  const int32_t effInvertOverride = fAdtCalPresent
+                                        ? (fAdtInvertYOverride >= 0 ? fAdtInvertYOverride : kUnitInvertYOverride)
+                                        : kUnitInvertYOverride;
+  if (effInvertOverride >= 0)
+    note("orientation: this unit's Y %s (%s=%d): piano-touch-flip=auto takes it; an explicit "
+         "piano-touch-flip still wins", effInvertOverride ? "reversed" : "as the processor gives it",
+         fAdtCalPresent && fAdtInvertYOverride >= 0 ? "ADT invert_y_override" : "PIANO_TOUCH_INVERT_Y", effInvertOverride);
   if (!step(1, "survey (read only): pins, SE2 clocks and registers, SMMU stream 0xa3, firmware images")) return true;
   survey();
   // Step 2 here, on the matching thread: the SMMU's stream-match registers are not safe to touch later from another thread
@@ -957,11 +1002,13 @@ void PianoTouch::survey()
     const uint8_t *data;
     const uint64_t *size;
     const char *sha;
-  } kImages[2] = {{"CSOT", piano_touch_firmware_csot, &piano_touch_firmware_csot_size, piano_touch_firmware_csot_sha},
-                  {"BOE", piano_touch_firmware_boe, &piano_touch_firmware_boe_size, piano_touch_firmware_boe_sha}};
+    const char *pinPath;
+  } kImages[2] = {
+      {"CSOT", piano_touch_firmware_csot, &piano_touch_firmware_csot_size, piano_touch_firmware_csot_sha, kTouchCsotPins[0].path},
+      {"BOE", piano_touch_firmware_boe, &piano_touch_firmware_boe_size, piano_touch_firmware_boe_sha, kTouchBoePins[0].path}};
   for (const auto &i : kImages) {
     if (!*i.size) {
-      note("firmware %s: not built in", i.name);
+      note("firmware %s: runtime (%s/%s; not embedded in kext)", i.name, PIANO_FW_DIR, i.pinPath);
       continue;
     }
     Image im;
@@ -1339,12 +1386,32 @@ bool PianoTouch::firmware()
     }
     fPanel = panel == 1 ? kPanelBoe : panel == 0 ? kPanelCsot : kPanelUnknown;
     const bool boe = panel == 1;
-    fFw = boe ? piano_touch_firmware_boe : piano_touch_firmware_csot;
-    fFwBytes = uint32_t(boe ? piano_touch_firmware_boe_size : piano_touch_firmware_csot_size);
+    const PianoFirmwarePin *pins = boe ? kTouchBoePins : kTouchCsotPins;
+    const uint32_t pinCount = uint32_t(boe ? (sizeof kTouchBoePins / sizeof kTouchBoePins[0])
+                                           : (sizeof kTouchCsotPins / sizeof kTouchCsotPins[0]));
+    const uint8_t *embedded = boe ? piano_touch_firmware_boe : piano_touch_firmware_csot;
+    const uint64_t embeddedSize = boe ? piano_touch_firmware_boe_size : piano_touch_firmware_csot_size;
     fFwName = boe ? "BOE" : "CSOT";
-    note("firmware: lcd-id gpio100 = %d: %s panel, image %u bytes%s", panel, fFwName, fFwBytes, panel < 0 ? " (pin did not map: CSOT)" : "");
-    if (!fFwBytes || parseImage(fFw, fFwBytes, fImage)) {
-      stage(-5, "firmware: no usable image for this panel (built without it? tooling/k27/build-native-piano-touch.sh)");
+    piano_fw_release(&fFwStore);
+    const int fwRc = piano_fw_load_any(pins, pinCount, embedded, embeddedSize, 120, &fFwStore);
+    if (fwRc != PIANO_FW_OK) {
+      note("firmware: lcd-id gpio100 = %d (%s%s): %s/%s: %s (%s)", panel, fFwName,
+           panel < 0 ? ", pin did not map: CSOT" : "", PIANO_FW_DIR, pins[0].path, piano_fw_error(fwRc),
+           fFwStore.trail[0] ? fFwStore.trail : "no source tried");
+      piano_fw_release(&fFwStore);
+      stage(-5, "firmware: no usable image for this panel (check EFI/UniXNU/firmware/PianoTouch)");
+      return false;
+    }
+    fFw = fFwStore.data;
+    fFwBytes = fFwStore.size;
+    note("firmware: lcd-id gpio100 = %d: %s panel, %u bytes from %s (%s)%s", panel, fFwName, fFwBytes,
+         piano_fw_source(fFwStore.source), fFwStore.trail[0] ? fFwStore.trail : "ok",
+         panel < 0 ? " (pin did not map: CSOT)" : "");
+    if (parseImage(fFw, fFwBytes, fImage)) {
+      piano_fw_release(&fFwStore);
+      fFw = nullptr;
+      fFwBytes = 0;
+      stage(-5, "firmware: image failed NT36532 parse");
       return false;
     }
   }
@@ -2261,9 +2328,14 @@ void PianoTouch::serve()
 {
   MatrixConfig mc;
   mc.threshold = int32_t(gArgs.threshold);
-  const Calibration *cal = kUnitCalibrationPresent && calibrationValid(kUnitCalibration) ? &kUnitCalibration : nullptr;
+  const Calibration *cal = fAdtCalPresent
+                               ? &fAdtCal
+                               : (kUnitCalibrationPresent && calibrationValid(kUnitCalibration) ? &kUnitCalibration : nullptr);
   mc.cal = cal;
-  const Orientation o = chooseOrientation(fPanel, cal, gArgs.flip, kUnitInvertYOverride);
+  const int32_t invertYOverride = fAdtCalPresent
+                                      ? (fAdtInvertYOverride >= 0 ? fAdtInvertYOverride : kUnitInvertYOverride)
+                                      : kUnitInvertYOverride;
+  const Orientation o = chooseOrientation(fPanel, cal, gArgs.flip, invertYOverride);
   mc.flipX = o.flipX;
   mc.flipY = o.flipY;
   if (o.mismatch)
@@ -2271,7 +2343,8 @@ void PianoTouch::serve()
          "the firmware image gpio100", panelName(fPanel), cal->projectVendorId, panelName(o.calibrationPanel));
   note("orientation: flip X %u, Y %u (%s; panel %s by %s), position %s", o.flipX, o.flipY, o.why, panelName(o.panel),
        o.calibrationPanel != kPanelUnknown ? "the calibration" : fPanel != kPanelUnknown ? "gpio100" : "default",
-       cal ? "from the unit's electrode maps and edge mapping" : "linear over the matrix");
+       cal ? (fAdtCalPresent ? "from ADT /chosen/piano-touch-calibration" : "from the unit's electrode maps and edge mapping")
+           : "linear over the matrix");
   matrixReset(*fMatrix, mc);
   trackerReset(fTracker, trackConfig());
   gestureReset(fGesture, gestureConfig());

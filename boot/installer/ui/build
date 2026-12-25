@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Build & host-test script for piano-installer-ui (LVGL + cJSON).
+
+Supports:
+  --host               Compile native host binary into out/installer-ui/host/
+                       and run the headless UI screenshot & JSON IPC regression suite.
+  --arch arm64         Cross-compile static aarch64-linux-gnu binary into
+                       out/installer-ui/arm64/piano-installer-ui.
+  --cache-dir <dir>    Override download cache (default: out/installer-ui-cache).
+  --out-dir <dir>      Override build output directory.
+  --build-only         Compile without running the --host regression suite.
+  --skip-font          Do not download/use NotoSansCJKsc-Regular.otf (Montserrat fallback).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import urllib.request
+import zlib
+from pathlib import Path
+
+UI_DIR = Path(__file__).resolve().parent
+REPO_ROOT = UI_DIR.parents[2]
+LOCK_PATH = REPO_ROOT / "pins" / "installer-ui.lock.toml"
+
+
+def load_lock(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
+    try:
+        import tomllib
+        return tomllib.loads(text)
+    except ImportError:
+        pass
+    data: dict = {"package": {}, "asset": {}}
+    section = None
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        m = re.match(r"^\[([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)\]$", line)
+        if m:
+            grp, key = m.group(1), m.group(2)
+            section = data.setdefault(grp, {}).setdefault(key, {})
+            continue
+        kv = re.match(r'^([A-Za-z0-9_]+)\s*=\s*"([^"]*)"$', line)
+        if kv and section is not None:
+            section[kv.group(1)] = kv.group(2)
+    return data
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_cached(spec: dict, cache_dir: Path, required: bool = True) -> Path | None:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    fname = spec["filename"]
+    dest = cache_dir / fname
+    expected = spec["sha256"].lower()
+    if dest.is_file() and sha256_file(dest) == expected:
+        return dest
+
+    url = spec["url"]
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    print(f"[fetch] {fname} <- {url}")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "piano-installer-ui-build/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out_f:
+            shutil.copyfileobj(resp, out_f)
+    except Exception as exc:
+        if tmp.exists():
+            tmp.unlink()
+        if not required:
+            print(f"[warn] optional asset {fname} unavailable ({exc}); using Montserrat fallback")
+            return None
+        raise SystemExit(f"ERROR: failed to download {fname} from {url}: {exc}") from exc
+
+    got = sha256_file(tmp)
+    if got != expected:
+        tmp.unlink()
+        raise SystemExit(f"ERROR: SHA-256 mismatch for {fname}: expected {expected}, got {got}")
+    tmp.replace(dest)
+    return dest
+
+
+def ensure_extracted(archive: Path, spec: dict, src_root: Path) -> Path:
+    subdir = src_root / spec["archive_subdir"]
+    stamp = subdir / ".piano_pin_sha256"
+    if subdir.is_dir() and stamp.is_file() and stamp.read_text().strip() == spec["sha256"]:
+        return subdir
+    if subdir.exists():
+        shutil.rmtree(subdir)
+    src_root.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, "r:gz") as tf:
+        try:
+            tf.extractall(src_root, filter="data")
+        except TypeError:
+            tf.extractall(src_root)
+    stamp.write_text(spec["sha256"] + "\n")
+    return subdir
+
+
+def collect_lvgl_sources(lvgl_dir: Path) -> list[Path]:
+    src = lvgl_dir / "src"
+    files = [src / "lv_init.c"]
+    include_dirs = [
+        "core", "display", "draw", "font", "indev", "layouts",
+        "misc", "osal", "others", "stdlib", "themes", "tick", "widgets",
+        "libs/bin_decoder", "libs/tiny_ttf",
+    ]
+    for sub in include_dirs:
+        p = src / sub
+        if p.is_dir():
+            files.extend(sorted(p.rglob("*.c")))
+    return files
+
+
+def compile_sources(
+    cc: str,
+    ar: str,
+    cflags: list[str],
+    ldflags: list[str],
+    lvgl_dir: Path,
+    cjson_dir: Path,
+    out_dir: Path,
+) -> Path:
+    obj_dir = out_dir / "obj"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    sig_file = obj_dir / ".cflags"
+    sig = json.dumps({"cc": cc, "cflags": cflags, "lvgl": str(lvgl_dir)})
+    force_all = not sig_file.is_file() or sig_file.read_text() != sig
+    if force_all:
+        sig_file.write_text(sig)
+
+    lvgl_srcs = collect_lvgl_sources(lvgl_dir)
+    lvgl_objs: list[Path] = []
+    header_deps = [UI_DIR / "lv_conf.h", UI_DIR / "ui.h"]
+    newest_hdr = max(h.stat().st_mtime for h in header_deps)
+
+    for src in lvgl_srcs:
+        rel = src.relative_to(lvgl_dir)
+        obj = obj_dir / "lvgl" / rel.with_suffix(".o")
+        obj.parent.mkdir(parents=True, exist_ok=True)
+        lvgl_objs.append(obj)
+        if not force_all and obj.is_file():
+            ot = obj.stat().st_mtime
+            if ot >= src.stat().st_mtime and ot >= newest_hdr:
+                continue
+        cmd = [cc, *cflags, "-Wno-unused-parameter", "-Wno-sign-compare", "-c", str(src), "-o", str(obj)]
+        subprocess.run(cmd, check=True)
+
+    liblvgl = out_dir / "liblvgl.a"
+    if force_all or not liblvgl.is_file() or any(o.stat().st_mtime > liblvgl.stat().st_mtime for o in lvgl_objs):
+        if liblvgl.exists():
+            liblvgl.unlink()
+        subprocess.run([ar, "rcs", str(liblvgl), *[str(o) for o in lvgl_objs]], check=True)
+
+    app_srcs = [cjson_dir / "cJSON.c", UI_DIR / "ui.c", UI_DIR / "main.c"]
+    app_objs: list[Path] = []
+    for src in app_srcs:
+        obj = obj_dir / f"{src.stem}.o"
+        app_objs.append(obj)
+        if not force_all and obj.is_file():
+            ot = obj.stat().st_mtime
+            if ot >= src.stat().st_mtime and ot >= newest_hdr:
+                continue
+        extra = ["-Wall", "-Wextra", "-Werror"] if src.parent == UI_DIR else []
+        cmd = [cc, *cflags, *extra, "-c", str(src), "-o", str(obj)]
+        subprocess.run(cmd, check=True)
+
+    bin_path = out_dir / "piano-installer-ui"
+    link_cmd = [cc, *[str(o) for o in app_objs], str(liblvgl), *ldflags, "-lm", "-o", str(bin_path)]
+    subprocess.run(link_cmd, check=True)
+    return bin_path
+
+
+def verify_nonblank_png(path: Path) -> None:
+    raw = path.read_bytes()
+    if raw[:8] != b"\x89PNG\r\n\x1a\n":
+        raise AssertionError(f"{path} is not a PNG")
+    pos = 8
+    w = h = 0
+    idat = bytearray()
+    while pos + 8 <= len(raw):
+        length = struct.unpack(">I", raw[pos:pos + 4])[0]
+        ctype = raw[pos + 4:pos + 8]
+        chunk = raw[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            w, h = struct.unpack(">II", chunk[:8])
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    if w <= 0 or h <= 0:
+        raise AssertionError(f"{path}: invalid PNG dimensions {w}x{h}")
+    pixels = zlib.decompress(bytes(idat))
+    unique_samples = set()
+    step = max(1, len(pixels) // 4096)
+    for i in range(0, len(pixels), step):
+        unique_samples.add(pixels[i])
+    if len(unique_samples) < 4:
+        raise AssertionError(f"{path}: screenshot appears blank ({len(unique_samples)} sampled byte values)")
+
+
+def run_host_regression(bin_path: Path, out_dir: Path, font_path: Path | None) -> None:
+    reg_dir = out_dir / "regression"
+    shot_dir = reg_dir / "screenshots"
+    if reg_dir.exists():
+        shutil.rmtree(reg_dir)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    mock_py = reg_dir / "mock_setup.py"
+    ipc_log = reg_dir / "ipc_received.jsonl"
+    mock_py.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+log_path = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    with open(log_path, "a") as lf:
+        lf.write(line + "\\n")
+    msg = json.loads(line)
+    cmd = msg.get("cmd")
+    if cmd == "probe":
+        print(json.dumps({
+            "event": "state",
+            "battery_pct": 85,
+            "ac_online": True,
+            "unlocked": True,
+            "slot": "a",
+            "has_windows": True,
+            "windows_gib": 150,
+            "android_gib": 128,
+            "userdata_free_gib": 220,
+            "macos_min_gib": 40,
+            "macos_max_gib": 180,
+            "macos_gib": 64,
+            "acm_ready": True,
+            "acm_port": "/dev/ttyGS0"
+        }), flush=True)
+    elif cmd == "wifi_scan":
+        print(json.dumps({
+            "event": "wifi_list",
+            "networks": [
+                {"ssid": "Lab-WiFi-5G", "rssi": -42, "secured": True},
+                {"ssid": "Guest-Open", "rssi": -68, "secured": False}
+            ]
+        }), flush=True)
+    elif cmd == "wifi_connect":
+        print(json.dumps({
+            "event": "wifi_status",
+            "connected": True,
+            "ssid": msg.get("ssid", ""),
+            "ip": "192.0.2.42",
+            "proxy": msg.get("proxy", ""),
+            "clock_synced": True,
+            "date": "2026-12-25T12:00:00Z"
+        }), flush=True)
+    elif cmd == "plan_preview":
+        print(json.dumps({
+            "event": "plan",
+            "summary": "Mode A Clean Install (windows #37 150 GiB protected)",
+            "actions": ["Create macos_esp (1 GiB FAT32)", "Create macos (64 GiB APFS)"],
+            "backup_target": "EFI/piano-installer/backup/"
+        }), flush=True)
+    elif cmd == "install":
+        print(json.dumps({
+            "event": "progress",
+            "stage": "Download",
+            "stage_index": 3,
+            "pct": 55,
+            "speed_mbps": 48.5,
+            "eta_s": 90,
+            "message": "Downloading OS.dmg.aea..."
+        }), flush=True)
+""",
+        encoding="utf-8",
+    )
+
+    actions = [
+        {"action": "wait_ipc", "event": "state", "timeout_ms": 2000},
+        {"action": "screenshot", "name": "01_welcome_zh.png"},
+        {"action": "click", "target": "btn_lang"},
+        {"action": "assert_state", "lang": "en"},
+        {"action": "screenshot", "name": "02_welcome_en.png"},
+        {"action": "click", "target": "btn_next"},
+        {"action": "assert_state", "screen": "layout"},
+        {"action": "set_slider", "value": 16},
+        {"action": "assert_state", "macos_gib": 40},
+        {"action": "select_preset", "preset": "macos_hyperos_linux"},
+        {"action": "screenshot", "name": "03_layout.png"},
+        {"action": "click", "target": "btn_next"},
+        {"action": "assert_state", "screen": "network"},
+        {"action": "click", "target": "btn_scan"},
+        {"action": "wait_ipc", "event": "wifi_list", "timeout_ms": 2000},
+        {"action": "set_wifi", "ssid": "Lab-WiFi-5G", "password": "example_pass", "proxy": "127.0.0.1:8080"},
+        {"action": "click", "target": "btn_connect"},
+        {"action": "wait_ipc", "event": "wifi_status", "timeout_ms": 2000},
+        {"action": "screenshot", "name": "04_network.png"},
+        {"action": "click", "target": "btn_next"},
+        {"action": "wait_ipc", "event": "plan", "timeout_ms": 2000},
+        {"action": "click", "target": "btn_confirm_step2", "expect_fail": True},
+        {"action": "assert_state", "install_emitted": False},
+        {"action": "click", "target": "btn_confirm_step1"},
+        {"action": "screenshot", "name": "05_confirm_modal.png"},
+        {"action": "click", "target": "btn_confirm_step2"},
+        {"action": "wait_ipc", "event": "progress", "timeout_ms": 2000},
+        {"action": "assert_state", "screen": "progress", "install_emitted": True},
+        {"action": "screenshot", "name": "06_progress.png"},
+    ]
+    script_path = reg_dir / "actions.jsonl"
+    script_path.write_text("\n".join(json.dumps(a) for a in actions) + "\n", encoding="utf-8")
+
+    cmd = [
+        str(bin_path),
+        "--host",
+        "--backend", "headless",
+        "--lang", "zh",
+        "--headless-script", str(script_path),
+        "--screenshot-dir", str(shot_dir),
+        "--ipc-cmd", f"{sys.executable} {mock_py} {ipc_log}",
+    ]
+    if font_path and font_path.is_file():
+        cmd.extend(["--font", str(font_path)])
+
+    subprocess.run(cmd, check=True)
+
+    shots = sorted(shot_dir.glob("*.png"))
+    assert len(shots) == 6, f"Expected 6 screenshots, got {len(shots)}"
+    for sp in shots:
+        verify_nonblank_png(sp)
+
+    cmds = [json.loads(ln) for ln in ipc_log.read_text().splitlines() if ln.strip()]
+    cmd_names = [c["cmd"] for c in cmds]
+    assert "probe" in cmd_names
+    assert "wifi_connect" in cmd_names
+    assert "install" in cmd_names
+    print(f"PASS: host regression ({len(shots)} non-blank screenshots, {len(cmds)} IPC messages)")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--host", action="store_true", help="Build native host binary and run headless regression")
+    ap.add_argument("--arch", choices=["host", "arm64"], default=None, help="Target architecture")
+    ap.add_argument("--cache-dir", type=Path, default=REPO_ROOT / "out" / "installer-ui-cache")
+    ap.add_argument("--out-dir", type=Path, default=None)
+    ap.add_argument("--build-only", action="store_true", help="Skip post-build --host regression suite")
+    ap.add_argument("--skip-font", action="store_true", help="Skip downloading NotoSansCJKsc-Regular.otf")
+    args = ap.parse_args()
+
+    target = "arm64" if args.arch == "arm64" else "host"
+    if not args.host and args.arch is None:
+        target = "host"
+        args.host = True
+
+    out_dir = args.out_dir or (REPO_ROOT / "out" / "installer-ui" / target)
+    lock = load_lock(LOCK_PATH)
+
+    lvgl_arc = ensure_cached(lock["package"]["lvgl"], args.cache_dir, required=True)
+    cjson_arc = ensure_cached(lock["package"]["cjson"], args.cache_dir, required=True)
+    font_path = None
+    if not args.skip_font:
+        font_path = ensure_cached(lock["asset"]["noto_cjk_sc"], args.cache_dir, required=(target == "arm64"))
+
+    src_root = args.cache_dir / "src"
+    lvgl_dir = ensure_extracted(lvgl_arc, lock["package"]["lvgl"], src_root)
+    cjson_dir = ensure_extracted(cjson_arc, lock["package"]["cjson"], src_root)
+
+    if target == "host":
+        cc = os.environ.get("CC") or shutil.which("clang") or shutil.which("cc") or "cc"
+        ar = os.environ.get("AR") or shutil.which("ar") or "ar"
+        cflags = [
+            "-std=c11", "-O2",
+            "-DLV_CONF_INCLUDE_SIMPLE",
+            f"-I{UI_DIR}",
+            f"-I{lvgl_dir}",
+            f"-I{cjson_dir}",
+        ]
+        ldflags: list[str] = []
+    else:
+        cc = os.environ.get("CC") or shutil.which("aarch64-linux-gnu-gcc")
+        ar = os.environ.get("AR") or shutil.which("aarch64-linux-gnu-ar") or "aarch64-linux-gnu-ar"
+        if not cc:
+            raise SystemExit("ERROR: aarch64-linux-gnu-gcc not found for --arch arm64")
+        cflags = [
+            "-std=c11", "-O2",
+            "-DLV_CONF_INCLUDE_SIMPLE",
+            f"-I{UI_DIR}",
+            f"-I{lvgl_dir}",
+            f"-I{cjson_dir}",
+        ]
+        ldflags = ["-static"]
+
+    bin_path = compile_sources(cc, ar, cflags, ldflags, lvgl_dir, cjson_dir, out_dir)
+    print(f"Built {target} binary: {bin_path}")
+
+    if target == "arm64" and font_path and font_path.is_file():
+        shutil.copy2(font_path, out_dir / font_path.name)
+
+    if target == "host" and not args.build_only:
+        run_host_regression(bin_path, out_dir, font_path)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

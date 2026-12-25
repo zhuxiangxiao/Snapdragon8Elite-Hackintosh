@@ -36,6 +36,42 @@ IOReturn NativeAdrenoFirmware::validate(const uint8_t *image,uint64_t length,
     memcpy(view->sha256,digest,32);
     return kIOReturnSuccess;
 }
+
+IOReturn NativeAdrenoFirmware::validateAny(const uint8_t *image,uint64_t length,
+    const NativeAdrenoFirmwareRules *entries,size_t count,NativeAdrenoFirmwareView *view,
+    size_t *matched_index)
+{
+    if(matched_index)*matched_index=0;
+    if(!view)return kIOReturnBadArgument;
+    *view={};
+    if(!entries || !count || !image || !length || length>uint64_t(SIZE_MAX))
+        return kIOReturnBadArgument;
+    static const uint8_t zeroHash[32]={};
+    static const uint8_t emptyHash[32]={
+        0xe3,0xb0,0xc4,0x42,0x98,0xfc,0x1c,0x14,0x9a,0xfb,0xf4,0xc8,0x99,0x6f,0xb9,0x24,
+        0x27,0xae,0x41,0xe4,0x64,0x9b,0x93,0x4c,0xa4,0x95,0x99,0x1b,0x78,0x52,0xb8,0x55};
+    bool lengthMatched=false;
+    bool hashed=false;
+    uint8_t digest[32]={};
+    for(size_t i=0;i<count;++i) {
+        if(!entries[i].bytes || entries[i].bytes!=length)continue;
+        if(!memcmp(entries[i].sha256,zeroHash,32) || !memcmp(entries[i].sha256,emptyHash,32))
+            continue;
+        lengthMatched=true;
+        if(!hashed) {
+            NativeAdrenoSha256::hash(image,size_t(length),digest);
+            hashed=true;
+        }
+        if(!memcmp(digest,entries[i].sha256,32)) {
+            view->bytes=image;
+            view->length=size_t(length);
+            memcpy(view->sha256,digest,32);
+            if(matched_index)*matched_index=i;
+            return kIOReturnSuccess;
+        }
+    }
+    return lengthMatched?kIOReturnIOError:kIOReturnBadArgument;
+}
 const NativeAdrenoFirmwarePin *NativeAdrenoFirmware::pin(unsigned image)
 {
     return image<NativeAdrenoFirmwareCount?&pins[image]:nullptr;

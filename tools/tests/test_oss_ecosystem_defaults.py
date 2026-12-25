@@ -105,13 +105,17 @@ class EcosystemK27ArgsAndProfile(unittest.TestCase):
             self.assertNotIn('com.apple.identityservicesd', token)
             self.assertNotIn('com.apple.bluetoothd', token)
 
-    def test_profile_sets_safe_volatile_reserve(self):
+    def test_profile_retires_ramblock_args(self):
         args = self.profile_values['args']
-        self.assertIn('data-volatile-reserve-mib=512', args)
+        arg_keys = {a.split('=', 1)[0] for a in args}
+        for retired in ('data-persist', 'data-store-lba', 'data-volatile-mib',
+                        'data-volatile-reserve-mib', 'data-store-concurrent',
+                        'data-store-write-back'):
+            self.assertNotIn(retired, arg_keys)
+        # Keep NativeRamBlock reference source intact in-tree even after retirement from KC.
         src = (ROOT / 'drivers/NativeRamBlock/NativeRamBlock.cpp').read_text()
         body = src.split('static uint64_t volatileReservePages(', 1)[1].split('\n  }\n', 1)[0]
         self.assertIn('if (pages > 131072) pages = 131072;', body)
-        self.assertNotIn('524288', body)
 
     def test_default_build_points_at_the_public_profile(self):
         source = (ROOT / 'tooling/bootimg/build-ram-images.py').read_text()
@@ -128,31 +132,31 @@ class EcosystemK27ArgsAndProfile(unittest.TestCase):
 
 
 class ProfileLbaScoping(unittest.TestCase):
-    """load_profile demands PIANO_DATA_STORE_LBA only for a persistent macos-root image."""
+    """load_profile no longer emits data-persist= / data-store-lba= and rejects retired NativeRamBlock args."""
 
     def setUp(self):
         self.helper = load_module('profile_args_lba_test', ROOT / 'tooling/adt/profile_args.py')
         self.profile = ROOT / 'configs/profiles/piano-120hz-v2.toml'
 
-    def test_volatile_persist_needs_no_lba(self):
-        args = self.helper.load_profile(self.profile, {'PIANO_DATA_PERSIST': '0'})
+    def test_profile_loads_without_lba(self):
+        args = self.helper.load_profile(self.profile, {})
         self.assertIn('piano-dpu-modes=120', args)
-        self.assertFalse(any(x.startswith('data-store-lba=') for x in args))
+        self.assertFalse(any(x.startswith(('data-store-lba=', 'data-persist=')) for x in args))
 
-    def test_extra_root_override_needs_no_lba(self):
-        args = self.helper.load_profile(
-            self.profile, {'PIANO_EXTRA_ARGS': 'native-ufs-root-part=linux_data'})
-        self.assertFalse(any(x.startswith('data-store-lba=') for x in args))
+    def test_ram_tier_scaling_via_env(self):
+        args8 = self.helper.load_profile(self.profile, {'PIANO_RAM_GB': '8'})
+        self.assertIn('piano-gpu-mem-proc-cap-mib=2048', args8)
+        self.assertIn('vm_compression_limit=786432', args8)
+        args12 = self.helper.load_profile(self.profile, {'PIANO_RAM_GB': '12'})
+        self.assertIn('piano-gpu-mem-proc-cap-mib=3072', args12)
+        self.assertIn('vm_compression_limit=1048576', args12)
 
-    def test_persistent_macos_image_fails_closed_without_lba(self):
-        with self.assertRaises(ValueError):
-            self.helper.load_profile(self.profile, {})
-        with self.assertRaises(ValueError):
-            self.helper.load_profile(self.profile, {'PIANO_DATA_PERSIST': '2'})
-
-    def test_persistent_macos_image_takes_the_lba(self):
-        args = self.helper.load_profile(self.profile, {'PIANO_DATA_STORE_LBA': '130000000'})
-        self.assertIn('data-store-lba=130000000', args)
+    def test_retired_ramblock_arg_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / 'bad.toml'
+            bad.write_text('refresh_hz = 120\nargs = ["piano-dpu-modes=120", "data-persist=2"]\n')
+            with self.assertRaises(ValueError):
+                self.helper.load_profile(bad, {})
 
 
 class SyncRuntimeStandalone(unittest.TestCase):
