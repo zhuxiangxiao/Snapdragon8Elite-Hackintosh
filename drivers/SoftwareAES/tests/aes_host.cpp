@@ -115,24 +115,35 @@ void testDerivedSelectorsAndFairPlayDiag()
 
   for (uint32_t sel : derivedSels) {
     assert(aes.isKeySupported(sel));
-    for (uint32_t bits : {128u, 192u, 256u}) {
+    // 128-bit UID-derived selectors succeed and leave caller IOAESKeyData intact.
+    {
       IOAESKeyData k{};
-      k.bits = bits;
+      k.bits = 128u;
       k.selector = sel;
       IOAESIV iv{};
       for (unsigned i = 0; i < 16; ++i) iv.bytes[i] = static_cast<unsigned char>(i + 1);
       std::vector<uint8_t> ct(sizeof(plain), 0), rt(sizeof(plain), 0);
       assert(aes.performAES(plain, ct.data(), kernel_task, sizeof(plain), &iv, IOAESEncrypt, &k, nullptr, nullptr) ==
              kIOReturnSuccess);
-      // Key struct passed by caller must remain unscathed (selector preserved, key.bytes still zero).
       assert(k.selector == sel);
       for (unsigned char b : k.bytes) assert(b == 0);
-      if (bits == 256u) ciphertexts.push_back(ct);
+      ciphertexts.push_back(ct);
 
       for (unsigned i = 0; i < 16; ++i) iv.bytes[i] = static_cast<unsigned char>(i + 1);
       assert(aes.performAES(ct.data(), rt.data(), kernel_task, sizeof(plain), &iv, IOAESDecrypt, &k, nullptr, nullptr) ==
              kIOReturnSuccess);
       assert(std::memcmp(rt.data(), plain, sizeof(plain)) == 0);
+    }
+    // 192-bit and 256-bit requests on 128-bit UID-derived selectors are rejected with kIOReturnUnsupported.
+    for (uint32_t badBits : {192u, 256u}) {
+      IOAESKeyData k{};
+      k.bits = badBits;
+      k.selector = sel;
+      IOAESIV iv{};
+      uint8_t out[16]{};
+      assert(aes.performAES(plain, out, kernel_task, 16, &iv, IOAESEncrypt, &k, nullptr, nullptr) ==
+             kIOReturnUnsupported);
+      assert(native_aes_last_unsupported_selector == sel);
     }
   }
 
@@ -146,7 +157,7 @@ void testDerivedSelectorsAndFairPlayDiag()
   setChipId(0xfedcba9876543210ULL);
   {
     IOAESKeyData k{};
-    k.bits = 256;
+    k.bits = 128u;
     k.selector = 0x899u;
     IOAESIV iv{};
     for (unsigned i = 0; i < 16; ++i) iv.bytes[i] = static_cast<unsigned char>(i + 1);
@@ -192,19 +203,19 @@ void testDerivedSelectorsAndFairPlayDiag()
            kIOReturnUnsupported);
   }
 
-  assert(native_aes_fp_0x899_uses == 7);
-  assert(native_aes_fp_0x89c_uses == 6);
-  assert(native_aes_fp_0x89d_uses == 6);
-  assert(native_aes_fairplay_key_uses == 19);
-  assert(native_aes_nonce_key_uses == 6);
-  assert(native_aes_completed == baseCompleted + 25);
+  assert(native_aes_fp_0x899_uses == 3);
+  assert(native_aes_fp_0x89c_uses == 2);
+  assert(native_aes_fp_0x89d_uses == 2);
+  assert(native_aes_fairplay_key_uses == 7);
+  assert(native_aes_nonce_key_uses == 2);
+  assert(native_aes_completed == baseCompleted + 9);
 
   sysctl_req req;
   assert(gRegisteredSysctlOid->oid_handler(gRegisteredSysctlOid, nullptr, 0, &req) == 0);
   assert(req.out.find("aes_reg=1") != std::string::npos);
-  assert(req.out.find("fp_0x899=7") != std::string::npos);
-  assert(req.out.find("fp_total=19") != std::string::npos);
-  assert(req.out.find("nonce_0x8a4=6") != std::string::npos);
+  assert(req.out.find("fp_0x899=3") != std::string::npos);
+  assert(req.out.find("fp_total=7") != std::string::npos);
+  assert(req.out.find("nonce_0x8a4=2") != std::string::npos);
   assert(req.out.find("last_unsup=0x80000899") != std::string::npos);
 }
 

@@ -183,6 +183,8 @@ struct sysctl_oid {
   sysctl_oid_list *oid_parent;
   int oid_number;
   int oid_kind;
+  void *oid_arg1;
+  int oid_arg2;
   const char *oid_name;
   int (*oid_handler)(sysctl_oid *, void *, int, sysctl_req *);
   const char *oid_fmt;
@@ -190,6 +192,7 @@ struct sysctl_oid {
   int oid_version;
 };
 
+#define SYSCTL_HANDLER_ARGS (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 #define SYSCTL_DECL(name) extern sysctl_oid_list sysctl_##name##_children
 inline sysctl_oid_list sysctl__machdep_children{};
 constexpr int OID_AUTO = -1;
