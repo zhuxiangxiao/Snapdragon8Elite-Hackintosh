@@ -23,6 +23,13 @@
 #include <time.h>
 #include <unistd.h>
 
+static void sleep_us(unsigned int us) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(us / 1000000U);
+    ts.tv_nsec = (long)((us % 1000000U) * 1000U);
+    nanosleep(&ts, NULL);
+}
+
 #ifdef __linux__
 #include <dirent.h>
 #include <drm/drm.h>
@@ -183,7 +190,7 @@ static int save_screenshot_png(const char *path, const uint32_t *xrgb, int w, in
 }
 
 static int save_screenshot(const char *dir, const char *name, const uint32_t *xrgb, int w, int h) {
-    char path[512];
+    char path[4096];
     snprintf(path, sizeof(path), "%s/%s", dir, name);
     size_t n = strlen(name);
     if (n >= 4 && strcmp(name + n - 4, ".ppm") == 0) {
@@ -238,8 +245,10 @@ static void ipc_send_cb(const char *json_line, void *user) {
     ipc_proc_t *p = (ipc_proc_t *)user;
     if (!p || p->fd_to_child < 0 || !json_line) return;
     size_t len = strlen(json_line);
-    (void)write(p->fd_to_child, json_line, len);
-    (void)write(p->fd_to_child, "\n", 1);
+    ssize_t w1 = write(p->fd_to_child, json_line, len);
+    ssize_t w2 = write(p->fd_to_child, "\n", 1);
+    (void)w1;
+    (void)w2;
 }
 
 static int ipc_poll(ipc_proc_t *p, ui_ctx_t *ctx) {
@@ -514,7 +523,7 @@ static void linux_evdev_init(disp_drv_t *d) {
     struct dirent *de;
     while ((de = readdir(dir)) != NULL && d->ev_cnt < 16) {
         if (strncmp(de->d_name, "event", 5) != 0) continue;
-        char path[256];
+        char path[512];
         snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
@@ -584,7 +593,7 @@ static void pump_lvgl(ui_ctx_t *ctx, ipc_proc_t *ipc, int ms) {
         lv_tick_inc(16);
         lv_timer_handler();
         elapsed += 16;
-        usleep(1000);
+        sleep_us(1000);
     }
 }
 
@@ -632,7 +641,7 @@ static int run_headless_script(ui_ctx_t *ctx, disp_drv_t *drv, ipc_proc_t *ipc,
                 lv_tick_inc(16);
                 lv_timer_handler();
                 if (strcmp(ui_get_state(ctx)->last_ipc_event, want) == 0) break;
-                usleep(5000);
+                sleep_us(5000);
                 waited += 5;
             }
             if (strcmp(ui_get_state(ctx)->last_ipc_event, want) != 0) {
@@ -1000,7 +1009,7 @@ int main(int argc, char **argv) {
             ipc_poll(&ipc, ctx);
             lv_tick_inc(16);
             lv_timer_handler();
-            usleep(16000);
+            sleep_us(16000);
         }
 #endif
     }

@@ -357,15 +357,15 @@ class TestApfsTools(unittest.TestCase):
 
     def test_apfs_init_data_apsb_allocates_distinct_trees_and_patch_hygiene(self):
         apfsck_patch = (ROOT / "tooling/apfs-tools/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch").read_text()
-        self.assertIn("APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE\t0x00000010ULL", apfsck_patch)
-        self.assertIn("~(APFS_SUPPORTED_FEATURES_MASK | APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE)", apfsck_patch)
-        self.assertNotIn("!(features & APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE)", apfsck_patch)
+        self.assertIn("report_weird", apfsck_patch)
+        self.assertIn("apfs_compress_open", apfsck_patch)
+        root_owner_patch = (ROOT / "tooling/apfs-tools/patches/apfsprogs/0002-mkapfs-root-owner.patch").read_text()
+        self.assertIn("mkapfs/dir.c", root_owner_patch)
+        self.assertIn("cpu_to_le32(0)", root_owner_patch)
 
-        abi_patch = (ROOT / "tooling/apfs-tools/patches/linux-apfs-rw/0001-linux-7.4-abi-compat.patch").read_text()
-        self.assertIn("MODULE_DESCRIPTION", abi_patch)
-        self.assertNotIn("APFS_HAVE_NOP_MNT_IDMAP", abi_patch)
-        vg_patch = (ROOT / "tooling/apfs-tools/patches/linux-apfs-rw/0002-apfs-volume-group-flags-and-block-accounting.patch").read_text()
-        self.assertIn("APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE\t0x00000010ULL", vg_patch)
+        counter_patch = (ROOT / "tooling/apfs-tools/patches/linux-apfs-rw/0001-user-data-block-counters.patch").read_text()
+        self.assertIn("apfs_total_blocks_alloced", counter_patch)
+        self.assertIn("apfs_fs_alloc_count", counter_patch)
 
         av = load_module("apfs_add_volumes_init", ROOT / "tooling/apfs-tools/apfs-add-volumes.py")
         self.assertEqual(av.APFS_FEATURE_VOLGRP_SYSTEM_INO_SPACE, 0x10)

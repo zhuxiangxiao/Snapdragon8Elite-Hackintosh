@@ -34,7 +34,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld libssl-dev mtools zlib1g-dev ffmpeg device-tree-compiler
+            clang lld libssl-dev mtools zlib1g-dev ffmpeg device-tree-compiler zstd
 
       - name: Repository Python unit tests & hygiene gates
         run: |
@@ -103,15 +103,18 @@ jobs:
           bash tooling/apfs-tools/build-apfsprogs.sh --src "$RUNNER_TEMP/apfsprogs-src" --out "$RUNNER_TEMP/apfsprogs-arm64" --cross-compile aarch64-linux-gnu-
           file "$RUNNER_TEMP/apfsprogs-arm64/bin/mkapfs" "$RUNNER_TEMP/apfsprogs-arm64/bin/apfsck"
 
-          # Verify offline APFS Volume Group creation + container growth + apfsck on sparse raw image
+          # Verify offline APFS Volume Group creation + container growth + apfsck on 1 GiB -> 2 GiB image
           RAW_IMG="$RUNNER_TEMP/vg-test.img"
-          truncate -s 256M "$RAW_IMG"
-          "$RUNNER_TEMP/apfsprogs-host/bin/mkapfs" "$RAW_IMG"
-          python3 tooling/apfs-tools/apfs-add-volumes.py \
+          truncate -s 1G "$RAW_IMG"
+          "$RUNNER_TEMP/apfsprogs-host/bin/mkapfs" -L PianoSystem "$RAW_IMG"
+          python3 tooling/apfs-tools/apfs-add-volumes.py add "$RAW_IMG" \
             --mkapfs "$RUNNER_TEMP/apfsprogs-host/bin/mkapfs" \
-            add "$RAW_IMG" PianoSystem:S Data:D --group-with 0
-          truncate -s 512M "$RAW_IMG"
-          python3 tooling/apfs-tools/grow-data-store.py grow "$RAW_IMG"
+            --apfsck "$RUNNER_TEMP/apfsprogs-host/bin/apfsck" \
+            --group-with 0 Data:D
+          python3 tooling/apfs-tools/apfs-add-volumes.py info "$RAW_IMG"
+          truncate -s 2G "$RAW_IMG"
+          python3 tooling/apfs-tools/grow-data-store.py grow "$RAW_IMG" \
+            --apfsck "$RUNNER_TEMP/apfsprogs-host/bin/apfsck"
           "$RUNNER_TEMP/apfsprogs-host/bin/apfsck" -u "$RAW_IMG"
 
           # Verify linux-apfs-rw patches apply cleanly against pinned commit
@@ -147,7 +150,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            zstd cpio unzip curl dpkg python3
+            zstd cpio unzip curl dpkg python3 \
+            bc bison flex libssl-dev libelf-dev dwarves kmod nlohmann-json3-dev \
+            llvm-18 libclang1-18 clang-18
 
       - name: Download apfsprogs-arm64 artifact
         uses: actions/download-artifact@v4
@@ -224,13 +229,15 @@ jobs:
           (temp / "maint-ramdisk.bin").write_bytes(ramdisk)
           PY
 
-          # Cross-compile lzfse arm64
+          # Cross-compile lzfse arm64 (static)
           LZFSE_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/installer.lock.toml","rb"))["tools"]["lzfse"]["commit"])')
           git init -q "$RUNNER_TEMP/lzfse-src"
           git -C "$RUNNER_TEMP/lzfse-src" remote add origin https://github.com/lzfse/lzfse.git
           git -C "$RUNNER_TEMP/lzfse-src" fetch -q --depth 1 origin "$LZFSE_COMMIT"
           git -C "$RUNNER_TEMP/lzfse-src" checkout -q --detach FETCH_HEAD
-          make -C "$RUNNER_TEMP/lzfse-src" CC=aarch64-linux-gnu-gcc LDFLAGS="-static"
+          make -C "$RUNNER_TEMP/lzfse-src" \
+            CC=aarch64-linux-gnu-gcc LD=aarch64-linux-gnu-ld AR=aarch64-linux-gnu-ar \
+            CFLAGS="-Os -DNDEBUG -D_POSIX_C_SOURCE -std=c99 -fvisibility=hidden -static"
           install -D -m 0755 "$RUNNER_TEMP/lzfse-src/build/bin/lzfse" "$RUNNER_TEMP/rootfs/usr/local/bin/lzfse"
 
           # Stage apfsprogs-arm64
@@ -238,7 +245,14 @@ jobs:
           ln -sf mkapfs "$RUNNER_TEMP/rootfs/usr/sbin/mkfs.apfs"
           install -D -m 0755 "$RUNNER_TEMP/apfsprogs-arm64/bin/apfsck" "$RUNNER_TEMP/rootfs/usr/sbin/apfsck"
 
-          # Extract piano-thp / apfs.ko from maintenance ramdisk if present, or build piano-thp from pinned mainline tag
+          # Clone xiaomipad-8pro-mainline at pinned v1.6.7 commit for piano-thp & kernel/source.json
+          MAINLINE_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/installer.lock.toml","rb"))["kernel"]["mainline"]["commit"])')
+          git init -q "$RUNNER_TEMP/mainline-src"
+          git -C "$RUNNER_TEMP/mainline-src" remote add origin https://github.com/yzddmr6/xiaomipad-8pro-mainline.git
+          git -C "$RUNNER_TEMP/mainline-src" fetch -q --depth 1 origin "$MAINLINE_COMMIT"
+          git -C "$RUNNER_TEMP/mainline-src" checkout -q --detach FETCH_HEAD
+
+          # Stage piano-thp from maintenance ramdisk or cross-compile statically from pinned v1.6.7 source
           mkdir -p "$RUNNER_TEMP/maint-extract"
           if zstd -dc "$RUNNER_TEMP/maint-ramdisk.bin" 2>/dev/null | (cd "$RUNNER_TEMP/maint-extract" && cpio -idmu --quiet 2>/dev/null) || \
              gzip -dc "$RUNNER_TEMP/maint-ramdisk.bin" 2>/dev/null | (cd "$RUNNER_TEMP/maint-extract" && cpio -idmu --quiet 2>/dev/null); then
@@ -249,22 +263,145 @@ jobs:
           elif [ -f "$RUNNER_TEMP/maint-extract/usr/local/bin/piano-thp" ]; then
             install -D -m 0755 "$RUNNER_TEMP/maint-extract/usr/local/bin/piano-thp" "$RUNNER_TEMP/rootfs/usr/local/bin/piano-thp"
           else
-            MAINLINE_COMMIT=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/installer.lock.toml","rb"))["kernel"]["mainline"]["commit"])')
-            git init -q "$RUNNER_TEMP/mainline-src"
-            git -C "$RUNNER_TEMP/mainline-src" remote add origin https://github.com/yzddmr6/xiaomipad-8pro-mainline.git
-            git -C "$RUNNER_TEMP/mainline-src" fetch -q --depth 1 origin "$MAINLINE_COMMIT"
-            git -C "$RUNNER_TEMP/mainline-src" checkout -q --detach FETCH_HEAD
-            if [ -d "$RUNNER_TEMP/mainline-src/device/piano-thp" ]; then
-              make -C "$RUNNER_TEMP/mainline-src/device/piano-thp" CXX=aarch64-linux-gnu-g++ CC=aarch64-linux-gnu-gcc LDFLAGS="-static" || true
-              THP_BIN=$(find "$RUNNER_TEMP/mainline-src/device/piano-thp" -type f -executable -name 'piano-thp' | head -n1 || true)
-              [ -n "$THP_BIN" ] && install -D -m 0755 "$THP_BIN" "$RUNNER_TEMP/rootfs/usr/local/bin/piano-thp"
-            fi
+            # Build static arm64 piano-thp without libsystemd DBus dependency (no DBus daemon in initramfs)
+            THP_DIR="$RUNNER_TEMP/mainline-src/device/piano-thp"
+            THP_WORK="$RUNNER_TEMP/thp-build"
+            mkdir -p "$THP_WORK"
+            cat >"$THP_WORK/pen_connection_nodbus.cpp" <<'CPP'
+          #include "pen_connection.hpp"
+          namespace nvt {
+          PenConnection::PenConnection() = default;
+          PenConnection::~PenConnection() = default;
+          int PenConnection::fd() const { return -1; }
+          bool PenConnection::process() { return false; }
+          bool PenConnection::connected(const std::string &) const { return false; }
+          }
+          CPP
+            THP_SRCS=()
+            for f in "$THP_DIR"/src/*.cpp; do
+              bn=$(basename "$f")
+              case "$bn" in
+                replay.cpp|pen_connection.cpp) continue ;;
+                *) THP_SRCS+=("$f") ;;
+              esac
+            done
+            aarch64-linux-gnu-g++ -O2 -std=c++20 -static \
+              -I"$THP_DIR/src" -I/usr/include \
+              "${THP_SRCS[@]}" "$THP_WORK/pen_connection_nodbus.cpp" \
+              -o "$RUNNER_TEMP/piano-thp"
+            aarch64-linux-gnu-strip --strip-unneeded "$RUNNER_TEMP/piano-thp"
+            install -D -m 0755 "$RUNNER_TEMP/piano-thp" "$RUNNER_TEMP/rootfs/usr/local/bin/piano-thp"
           fi
+
+          # Compile genuine ARM64 Linux 7.4 apfs.ko & socinfo.ko matching v1.6.7 Image IKCONFIG & release
           MOD_KO=$(find "$RUNNER_TEMP/maint-extract" -name 'apfs.ko' -type f | head -n1 || true)
-          if [ -n "$MOD_KO" ]; then
+          SOC_KO=$(find "$RUNNER_TEMP/maint-extract" -name 'socinfo.ko' -type f | head -n1 || true)
+          if [ -n "$MOD_KO" ] && [ -n "$SOC_KO" ]; then
             install -D -m 0644 "$MOD_KO" "$RUNNER_TEMP/rootfs/lib/modules/7.4.0-piano/extra/apfs.ko"
+            install -D -m 0644 "$SOC_KO" "$RUNNER_TEMP/rootfs/lib/modules/7.4.0-piano/extra/socinfo.ko"
           else
-            echo "::warning::apfs.ko not found in v1.6.7 maintenance ramdisk; installer-build probe requires compiled Linux 7.4 apfs.ko"
+            python3 - <<'PY'
+          import gzip, hashlib, json, os, re, shutil, subprocess, tarfile, urllib.request
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          mainline = temp / "mainline-src"
+          kmeta = json.loads((mainline / "kernel/source.json").read_text())
+          kurl = kmeta["url"]
+          kcommit = kmeta["commit"]
+
+          image = (temp / "Image").read_bytes()
+          start = image.index(b"IKCFG_ST") + 8
+          ikconfig = gzip.decompress(image[start:image.index(b"IKCFG_ED", start)])
+          krel = re.search(rb"Linux version (\S+)", image).group(1).decode()
+          local_m = re.search(rb'^CONFIG_LOCALVERSION="([^"]*)"', ikconfig, re.M)
+          local_cfg = local_m.group(1).decode() if local_m else ""
+          base_ver = krel[:krel.index(local_cfg)] if local_cfg and local_cfg in krel else krel.split("-", 1)[0]
+          extra_local = krel[len(base_ver) + len(local_cfg):] if local_cfg and local_cfg in krel else ""
+          print(f"Target Image release={krel!r}, base={base_ver!r}, CONFIG_LOCALVERSION={local_cfg!r}, extra={extra_local!r}")
+
+          env = dict(os.environ)
+          if b"CONFIG_RUST=y\n" in ikconfig and (mainline / "kernel/rust-toolchain.json").is_file():
+              rt = json.loads((mainline / "kernel/rust-toolchain.json").read_text())
+              rdir = temp / "rust-tools"
+              rdir.mkdir(parents=True, exist_ok=True)
+              for arc in rt.get("archives", []):
+                  fname = arc["file"]
+                  if not (fname.startswith(("rustc-", "rust-std-", "rust-src-", "bindgen-cli-"))):
+                      continue
+                  dst = temp / "downloads" / fname
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  if not dst.is_file():
+                      with urllib.request.urlopen(arc["url"], timeout=120) as r, dst.open("wb") as f:
+                          shutil.copyfileobj(r, f)
+                  assert hashlib.sha256(dst.read_bytes()).hexdigest() == arc["sha256"], f"sha256 mismatch: {fname}"
+                  with tarfile.open(dst, "r:xz") as tf:
+                      extract_tmp = temp / "rust-extract"
+                      shutil.rmtree(extract_tmp, ignore_errors=True)
+                      tf.extractall(extract_tmp)
+                      entries = list(extract_tmp.iterdir())
+                      top = entries[0]
+                      if (top / "components").is_file():
+                          for comp in (top / "components").read_text().split():
+                              shutil.copytree(top / comp, rdir, symlinks=True, dirs_exist_ok=True)
+                      elif (top / "bindgen").is_file():
+                          (rdir / "bin").mkdir(parents=True, exist_ok=True)
+                          shutil.copy2(top / "bindgen", rdir / "bin/bindgen")
+                      elif (top / "lib/rustlib/src/rust").is_dir():
+                          shutil.copytree(top / "lib/rustlib/src/rust", rdir / "lib/rustlib/src/rust", symlinks=True, dirs_exist_ok=True)
+              env["PATH"] = f"{rdir}/bin:" + env["PATH"]
+              env["LIBCLANG_PATH"] = "/usr/lib/llvm-18/lib"
+
+          ksrc = temp / "linux-sm8750-src"
+          kobj = temp / "kobj"
+          kobj.mkdir(parents=True, exist_ok=True)
+          subprocess.run(["git", "init", "-q", str(ksrc)], check=True)
+          subprocess.run(["git", "-C", str(ksrc), "remote", "add", "origin", kurl], check=True)
+          subprocess.run(["git", "-C", str(ksrc), "fetch", "-q", "--depth", "1", "origin", kcommit], check=True)
+          subprocess.run(["git", "-C", str(ksrc), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+          (kobj / ".config").write_bytes(ikconfig)
+
+          make_base = [
+              "make", "-s", "-C", str(ksrc), f"O={kobj}",
+              "ARCH=arm64", "CROSS_COMPILE=aarch64-linux-gnu-",
+              f"LOCALVERSION={extra_local}", f"-j{os.cpu_count() or 4}",
+          ]
+          subprocess.run([*make_base, "olddefconfig"], check=True, env=env)
+          subprocess.run([*make_base, "modules_prepare"], check=True, env=env)
+          built_rel = (kobj / "include/config/kernel.release").read_text().strip()
+          assert built_rel == krel, f"kernel release mismatch: built {built_rel!r} != Image {krel!r}"
+
+          subprocess.run([*make_base, "KBUILD_BUILTIN=", "KBUILD_MODPOST_WARN=1", "drivers/soc/qcom/socinfo.ko"], check=True, env=env)
+
+          # Build out-of-tree linux-apfs-rw apfs.ko via tooling/apfs-tools/build-linux-apfs-rw.sh
+          import tomllib
+          lock = tomllib.loads(Path("pins/installer.lock.toml").read_text())
+          apfs_commit = lock["kernel"]["modules"]["apfs"]["commit"]
+          apfs_src = temp / "linux-apfs-rw-src"
+          subprocess.run(["git", "init", "-q", str(apfs_src)], check=True)
+          subprocess.run(["git", "-C", str(apfs_src), "remote", "add", "origin", "https://github.com/linux-apfs/linux-apfs-rw.git"], check=True)
+          subprocess.run(["git", "-C", str(apfs_src), "fetch", "-q", "--depth", "1", "origin", apfs_commit], check=True)
+          subprocess.run(["git", "-C", str(apfs_src), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+
+          apfs_out = temp / "apfs-mod"
+          subprocess.run([
+              "bash", "tooling/apfs-tools/build-linux-apfs-rw.sh",
+              "--kdir", str(kobj),
+              "--src", str(apfs_src),
+              "--out", str(apfs_out),
+              "--arch", "arm64",
+              "--cross-compile", "aarch64-linux-gnu-",
+          ], check=True, env=env)
+
+          mod_dest = temp / "rootfs/lib/modules" / built_rel / "extra"
+          mod_dest.mkdir(parents=True, exist_ok=True)
+          for ko_src, ko_name in ((apfs_out / "apfs.ko", "apfs.ko"), (kobj / "drivers/soc/qcom/socinfo.ko", "socinfo.ko")):
+              dst = mod_dest / ko_name
+              shutil.copy2(ko_src, dst)
+              subprocess.run(["aarch64-linux-gnu-strip", "--strip-debug", str(dst)], check=True)
+              info_out = subprocess.check_output(["modinfo", str(dst)], text=True)
+              print(f"=== modinfo {ko_name} ===\n{info_out.strip()}")
+          PY
           fi
 
       - name: Pack and verify installer.img (<= 96 MiB + binary probe gate)
@@ -331,10 +468,11 @@ jobs:
 
           # 3. UEFI FD + selector.bin
           bash tooling/firmware/build-fd.sh
-          make -C firmware/selector
+          LLVM_BIN="${LLVM_BIN:-/opt/unixnu-linux/llvm/bin}"
+          make -C firmware/selector LLVM="$LLVM_BIN"
 
           # 4. 29 decoupled native kexts (zero NativeRamBlock, runtime firmware mode)
-          PIANO_CI_NO_FIRMWARE=1 bash tooling/ci/build-kexts.sh
+          PIANO_KEXT_PROFILE=usbhost-a2 PIANO_CI_NO_FIRMWARE=1 bash tooling/ci/build-kexts.sh
 
       - name: Build precompiled 4K-signed OSS userland (Metal V2, Status, Camera, CDSP/NPU, BT/DI)
         run: |
@@ -395,7 +533,7 @@ jobs:
             --metal-bundle metal-v2/build-bundle/NativeAdrenoMetalV2.bundle \
             --uefi-fd out/fd/piano-uefi-A-bundled.fd \
             --uefi-boot out/persistent/boot-piano-macos-persistent-v4.img \
-            --selector firmware/selector/selector.bin \
+            --selector out/selector/selector.bin \
             --status-app out/piano-status/PianoStatus.app \
             --cdsp-npu-dir out/cdsp-npu \
             --camera-pkg out/camera-linux \
@@ -406,8 +544,8 @@ jobs:
           python3 tools/installer-pack --check-only --out-dir "$RUNNER_TEMP/release/bundle"
           python3 tools/check-kc-gates.py --oss-mode --kc-log out/k27/build-kc.log --expect-bundle-cdhash "$(cat metal-v2/build-bundle/NativeAdrenoMetalV2.cdhash)" --firmware-dir out/firmware || true
 
-          # Compliance guard: refuse any Apple KC, IPSW, seed, firmware, or key in upload dir
-          if [ -n "$(find "$RUNNER_TEMP/release" -type f \( -name '*.ipsw' -o -name '*.img' -o -name '*.mbn' -o -name '*.fw' -o -name '*kc273*' -o -name '*.pem' \) -print -quit)" ]; then
+          # Compliance guard: refuse any Apple KC, IPSW, seed, firmware, or key in upload dir (UEFI_BOOT.img allowed)
+          if [ -n "$(find "$RUNNER_TEMP/release" -type f \( -name '*.ipsw' -o \( -name '*.img' ! -name 'UEFI_BOOT.img' \) -o -name '*.mbn' -o -name '*.fw' -o -name '*kc273*' -o -name '*.pem' \) -print -quit)" ]; then
             echo "ERROR: proprietary file detected in release upload dir" >&2
             exit 1
           fi

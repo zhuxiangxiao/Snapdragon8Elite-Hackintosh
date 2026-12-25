@@ -18,7 +18,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "feabfcccec902d0a4d3cfdfed3ab5119af5a067d7ba50464499a49061ae0a841",
+      "new_sha256": "13a0bab6e3b13e51a54c16ee5bc04b75f0402d0e3225894f5ac45c4d177820c6",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1378,6 +1378,94 @@
       "status": "untracked",
       "check": "debian",
       "debian_path": "~/piano-macos-build/native-metal-v2/f1-stage-c-work/unixnu-nativemetal/rust/backend-xnu-adreno/src/a830_ffi.rs"
+    },
+    {
+      "path": "boot/installer/init",
+      "old_sha256": null,
+      "new_sha256": "fc3a49d734f72152f441a8ca62a1882a7f3970a43a6d96629c004484dcb295d2",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "boot/installer/ui/main.c",
+      "old_sha256": null,
+      "new_sha256": "cd91841b28f4d10dce96d0344679604ee89043427344982b4803719533eb8f40",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/apfs-tools/apfs-add-volumes.py",
+      "old_sha256": null,
+      "new_sha256": "4bd34a3462fc9ca059417d20c1d1a8091c0288500d6cfd1cec11abe634cf5e53",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/apfs-tools/build-apfsprogs.sh",
+      "old_sha256": null,
+      "new_sha256": "3222378995e7c0fced2374dd689dcd428a8aa48a7b2ffe1d5d1dd866e0aaa079",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/apfs-tools/build-linux-apfs-rw.sh",
+      "old_sha256": null,
+      "new_sha256": "a817483a5421a4686b9083bc7a33e70c1ab1459e7085b3eb7e1690e7fd8633c9",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/apfs-tools/grow-data-store.py",
+      "old_sha256": null,
+      "new_sha256": "64d3882a19e8f3fb73617ea7769ccd3c5450eea19b2e4d2efd7a146c0bb3790e",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/apfs-tools/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch",
+      "old_sha256": null,
+      "new_sha256": "8b05e52228a5e0dbacd5a3a9771c4b28294aaa4f37a4d156ce7e62b8f1b72072",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/apfs-tools/patches/apfsprogs/0002-mkapfs-root-owner.patch",
+      "old_sha256": null,
+      "new_sha256": "7bd5119e94fda2dc9525a48df9ffa892993d79e2e1406c18cebcf2458b78af50",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/apfs-tools/patches/linux-apfs-rw/0001-user-data-block-counters.patch",
+      "old_sha256": null,
+      "new_sha256": "ee27dd9df90a22920d68b1d94d90465978e4537100561fa0e7f2ff28c95774da",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tools/installer-build",
+      "old_sha256": null,
+      "new_sha256": "487e8683af24845c034d369b87f7210fe750282b25afda7ebb31a2f9a658b7ff",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tools/tests/test_installer_m1_apfs.py",
+      "old_sha256": null,
+      "new_sha256": "355e4d7c7d609ee4ed3a48fff53cb69f6b2af390409b0c9a779d8b2bd3289dae",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
     }
   ],
   "bootargs": {
@@ -1574,7 +1662,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "feabfcccec902d0a4d3cfdfed3ab5119af5a067d7ba50464499a49061ae0a841",
+      "new_sha256": "13a0bab6e3b13e51a54c16ee5bc04b75f0402d0e3225894f5ac45c4d177820c6",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1630,7 +1718,7 @@
     {
       "path": "boot/installer/init",
       "old_sha256": null,
-      "new_sha256": "4429801748e22a072150699a2166aa9683e9c81a4647968799decc78eed459c5",
+      "new_sha256": "fc3a49d734f72152f441a8ca62a1882a7f3970a43a6d96629c004484dcb295d2",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1686,7 +1774,7 @@
     {
       "path": "boot/installer/ui/main.c",
       "old_sha256": null,
-      "new_sha256": "1705fdabd32b320446ce172ad4e81a81727613e5316ed9c8a46f8a65621bd9b0",
+      "new_sha256": "cd91841b28f4d10dce96d0344679604ee89043427344982b4803719533eb8f40",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -2646,7 +2734,7 @@
     {
       "path": "tooling/apfs-tools/apfs-add-volumes.py",
       "old_sha256": null,
-      "new_sha256": "35a84b310c2c4395f97d94c700872d4cb2c16d39fa36755ac4918be5a731de02",
+      "new_sha256": "4bd34a3462fc9ca059417d20c1d1a8091c0288500d6cfd1cec11abe634cf5e53",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -2654,7 +2742,7 @@
     {
       "path": "tooling/apfs-tools/build-apfsprogs.sh",
       "old_sha256": null,
-      "new_sha256": "ea3fba537418a4349da56698e87c2c126c0d8b3b0e19062a28c9efac6122a068",
+      "new_sha256": "3222378995e7c0fced2374dd689dcd428a8aa48a7b2ffe1d5d1dd866e0aaa079",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -2662,7 +2750,7 @@
     {
       "path": "tooling/apfs-tools/build-linux-apfs-rw.sh",
       "old_sha256": null,
-      "new_sha256": "4e8bc5f191bf43bbe4cdc3c3fee44522572617c4193e60184e11adefc46c108b",
+      "new_sha256": "a817483a5421a4686b9083bc7a33e70c1ab1459e7085b3eb7e1690e7fd8633c9",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -2670,7 +2758,7 @@
     {
       "path": "tooling/apfs-tools/grow-data-store.py",
       "old_sha256": null,
-      "new_sha256": "c50dc7fd9d187fc6d06db2467556bf992e4f04d62e47ba079575246e4d94b5ed",
+      "new_sha256": "64d3882a19e8f3fb73617ea7769ccd3c5450eea19b2e4d2efd7a146c0bb3790e",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -2678,23 +2766,23 @@
     {
       "path": "tooling/apfs-tools/patches/apfsprogs/0001-apfsck-weird-compressed-metadata.patch",
       "old_sha256": null,
-      "new_sha256": "c5c3cef3e9d46068b0a2b4875629d158967bf83790b0068ef3302f18222e15c4",
+      "new_sha256": "8b05e52228a5e0dbacd5a3a9771c4b28294aaa4f37a4d156ce7e62b8f1b72072",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
     },
     {
-      "path": "tooling/apfs-tools/patches/linux-apfs-rw/0001-linux-7.4-abi-compat.patch",
+      "path": "tooling/apfs-tools/patches/apfsprogs/0002-mkapfs-root-owner.patch",
       "old_sha256": null,
-      "new_sha256": "c91ec00267f0ae20ce67d703fe96864f6bad2bcbcbef56f58a2a375d522575f7",
+      "new_sha256": "7bd5119e94fda2dc9525a48df9ffa892993d79e2e1406c18cebcf2458b78af50",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
     },
     {
-      "path": "tooling/apfs-tools/patches/linux-apfs-rw/0002-apfs-volume-group-flags-and-block-accounting.patch",
+      "path": "tooling/apfs-tools/patches/linux-apfs-rw/0001-user-data-block-counters.patch",
       "old_sha256": null,
-      "new_sha256": "8a16d4c64f476ef3deb097bcce52c2f098e0d58d7240714befb431d2e8769414",
+      "new_sha256": "ee27dd9df90a22920d68b1d94d90465978e4537100561fa0e7f2ff28c95774da",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -3654,7 +3742,7 @@
     {
       "path": "tools/installer-build",
       "old_sha256": null,
-      "new_sha256": "ca9f3babdc07519c707fad5f693d32faa87beed407cd0119636ccd97a0a72bf6",
+      "new_sha256": "487e8683af24845c034d369b87f7210fe750282b25afda7ebb31a2f9a658b7ff",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -3758,7 +3846,7 @@
     {
       "path": "tools/tests/test_installer_m1_apfs.py",
       "old_sha256": null,
-      "new_sha256": "e15832032818d5e47869f36c0d6adbcbd53329c3544efbea2d5e4e40b2e83058",
+      "new_sha256": "355e4d7c7d609ee4ed3a48fff53cb69f6b2af390409b0c9a779d8b2bd3289dae",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"

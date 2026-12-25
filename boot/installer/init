@@ -161,12 +161,19 @@ extract_stock_assets() {
 
 start_touch_daemon() {
     thp_bin=$(command -v piano-thp 2>/dev/null || true)
-    if [ -n "$thp_bin" ]; then
-        "$thp_bin" --calibration /run/piano/thp-calibration.json >/run/piano/piano-thp.log 2>&1 &
+    thp_dev=""
+    for d in /dev/nvt-thp*; do
+        if [ -c "$d" ]; then
+            thp_dev=$d
+            break
+        fi
+    done
+    if [ -n "$thp_bin" ] && [ -n "$thp_dev" ] && [ -f /run/piano/thp-calibration.json ]; then
+        "$thp_bin" /run/piano/thp-calibration.json "$thp_dev" >/run/piano/piano-thp.log 2>&1 &
         echo "$!" >/run/piano/piano-thp.pid
-        log "started piano-thp (pid=$!)"
+        log "started piano-thp (pid=$! dev=$thp_dev)"
     else
-        log "WARN: piano-thp not found; relying on physical keys / USB HID"
+        log "WARN: piano-thp/thp device/calibration unavailable (bin=$thp_bin dev=$thp_dev); relying on physical keys / USB HID"
     fi
 }
 

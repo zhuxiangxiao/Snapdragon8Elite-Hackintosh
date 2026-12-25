@@ -62,7 +62,13 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     for p in "${PATCHES[@]}"; do
         echo "[dry-run] apply patch: $(basename "$p")"
     done
-    run_cmd make -C "${SRC_DIR}" ${CROSS_COMPILE:+CROSS_COMPILE="${CROSS_COMPILE}"} mkapfs apfsck
+    CC_BIN="${CROSS_COMPILE:+${CROSS_COMPILE}gcc}"
+    CC_BIN="${CC_BIN:-${CC:-gcc}}"
+    AR_BIN="${CROSS_COMPILE:+${CROSS_COMPILE}ar}"
+    AR_BIN="${AR_BIN:-${AR:-ar}}"
+    EXTRA_LDFLAGS="${CROSS_COMPILE:+-static}"
+    run_cmd make -C "${SRC_DIR}/mkapfs" CC="${CC_BIN}" AR="${AR_BIN}" LDFLAGS="${EXTRA_LDFLAGS}"
+    run_cmd make -C "${SRC_DIR}/apfsck" CC="${CC_BIN}" AR="${AR_BIN}" LDFLAGS="${EXTRA_LDFLAGS}"
     run_cmd install -d "${OUT_DIR}/bin"
     run_cmd install -m 0755 "${SRC_DIR}/mkapfs/mkapfs" "${OUT_DIR}/bin/mkapfs"
     run_cmd install -m 0755 "${SRC_DIR}/apfsck/apfsck" "${OUT_DIR}/bin/apfsck"
@@ -82,7 +88,13 @@ for p in "${PATCHES[@]}"; do
 done
 
 JOBS="$(nproc 2>/dev/null || echo 4)"
-make -C "${WORK_SRC}" -j"${JOBS}" ${CROSS_COMPILE:+CROSS_COMPILE="${CROSS_COMPILE}"} mkapfs apfsck
+CC_BIN="${CROSS_COMPILE:+${CROSS_COMPILE}gcc}"
+CC_BIN="${CC_BIN:-${CC:-gcc}}"
+AR_BIN="${CROSS_COMPILE:+${CROSS_COMPILE}ar}"
+AR_BIN="${AR_BIN:-${AR:-ar}}"
+EXTRA_LDFLAGS="${CROSS_COMPILE:+-static}"
+make -C "${WORK_SRC}/mkapfs" -j"${JOBS}" CC="${CC_BIN}" AR="${AR_BIN}" LDFLAGS="${EXTRA_LDFLAGS}"
+make -C "${WORK_SRC}/apfsck" -j"${JOBS}" CC="${CC_BIN}" AR="${AR_BIN}" LDFLAGS="${EXTRA_LDFLAGS}"
 install -d "${OUT_DIR}/bin"
 install -m 0755 "${WORK_SRC}/mkapfs/mkapfs" "${OUT_DIR}/bin/mkapfs"
 install -m 0755 "${WORK_SRC}/apfsck/apfsck" "${OUT_DIR}/bin/apfsck"

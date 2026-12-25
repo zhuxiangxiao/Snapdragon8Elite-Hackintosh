@@ -88,8 +88,19 @@ for p in "${PATCHES[@]}"; do
     fi
 done
 
+if [[ -x "${WORK_SRC}/genver.sh" ]]; then
+    (cd "${WORK_SRC}" && ./genver.sh)
+fi
+if [[ ! -f "${WORK_SRC}/version.h" ]]; then
+    printf '#define GIT_COMMIT "pinned"\n' > "${WORK_SRC}/version.h"
+fi
+
 JOBS="$(nproc 2>/dev/null || echo 4)"
-make -C "${KDIR}" -j"${JOBS}" M="${WORK_SRC}" ARCH="${ARCH}" ${CROSS_COMPILE:+CROSS_COMPILE="${CROSS_COMPILE}"} modules
+MODPOST_OPT=""
+if [[ ! -f "${KDIR}/Module.symvers" ]]; then
+    MODPOST_OPT="KBUILD_MODPOST_WARN=1"
+fi
+make -C "${KDIR}" -j"${JOBS}" M="${WORK_SRC}" ARCH="${ARCH}" ${CROSS_COMPILE:+CROSS_COMPILE="${CROSS_COMPILE}"} ${MODPOST_OPT} modules
 install -d "${OUT_DIR}"
 install -m 0644 "${WORK_SRC}/apfs.ko" "${OUT_DIR}/apfs.ko"
 echo "Built out-of-tree apfs.ko at ${OUT_DIR}/apfs.ko"

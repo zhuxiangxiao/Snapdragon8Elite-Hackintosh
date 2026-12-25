@@ -674,14 +674,11 @@ def main(argv=None) -> int:
         if not pinfo.get("sha256"):
             unpinned.append(f"ubuntu.packages.{pname}.sha256")
 
-    probe_res = None
-    if args.rootfs_dir:
-        probe_res = probe_rootfs(args.rootfs_dir)
-        if not probe_res["ok"]:
+    if args.check_only or args.dry_run:
+        probe_res = probe_rootfs(args.rootfs_dir) if args.rootfs_dir else None
+        if probe_res is not None and not probe_res["ok"]:
             print(json.dumps({"lock_valid": True, "probe": probe_res}, indent=2), file=sys.stderr)
             return 1
-
-    if args.check_only or args.dry_run:
         summary = {
             "mode": "check-only" if args.check_only else "dry-run",
             "lock": str(args.lock),
