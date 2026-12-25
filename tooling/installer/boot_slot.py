@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import hmac
+import io
 import json
 import mmap
 import os
@@ -389,15 +390,14 @@ def _open_direct_or_fallback(path: Path) -> tuple[int, bool]:
 def _aligned_pread(fd: int, offset: int, size: int) -> bytes:
     buf = mmap.mmap(-1, size)
     try:
-        with memoryview(buf) as mv:
+        with memoryview(buf) as mv, io.FileIO(fd, "rb", closefd=False) as raw:
             os.lseek(fd, offset, os.SEEK_SET)
             got = 0
             while got < size:
-                chunk = os.read(fd, size - got)
-                if not chunk:
+                n = raw.readinto(mv[got:])
+                if not n:
                     raise BootSlotError(f"short aligned read at offset {offset} ({got} < {size})")
-                mv[got:got + len(chunk)] = chunk
-                got += len(chunk)
+                got += n
         return bytes(buf)
     finally:
         buf.close()

@@ -18,7 +18,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "5cc65d2783ae7f9aab00be780883d6c7d790c956eddf09cfd8518ed35e18f2ba",
+      "new_sha256": "2549a2bd573b681bc70af5384d4ed52a5753852ef1deb98f60148fa7592796f1",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1662,7 +1662,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "5cc65d2783ae7f9aab00be780883d6c7d790c956eddf09cfd8518ed35e18f2ba",
+      "new_sha256": "2549a2bd573b681bc70af5384d4ed52a5753852ef1deb98f60148fa7592796f1",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1782,7 +1782,7 @@
     {
       "path": "boot/installer/ui/ui.c",
       "old_sha256": null,
-      "new_sha256": "7727fec8e75559f0bfb274b080c02272146ab15cc05028b68b40a45f1c33cf44",
+      "new_sha256": "426109ed7bbba7eca0187faee0e8de7240fcce82aed0d1cae849d128938295f7",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -2854,7 +2854,7 @@
     {
       "path": "tooling/installer/boot_slot.py",
       "old_sha256": null,
-      "new_sha256": "69a24af3664217bd51c960d93dec9a5412345050802a0b74746b101ad4cff224",
+      "new_sha256": "2e572f762eef62f443fd0a1792e6bc86d270cd8148730dc9fc7f9d8e13f68cef",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"

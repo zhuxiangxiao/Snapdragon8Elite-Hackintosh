@@ -1008,7 +1008,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `.agents/skills/piano-linux-build/SKILL.md` | `8585c7bb30b475476b08c0fb36dc27f9d4ca21633f8ee3c166d82998fcc3896d` | `7fcedfdff7977b29a6d75303e1839febc1a3f92dda4080fbf1abc0fcfd20f9f8` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `.github/workflows/build-artifacts.yml` | `a4ede25ee0008d6bb18e5db686987c7ad1f682cd706181b07bacd0728105e1f6` | `f9d6419cf42d79a4659a9a384682876cb21f59221c80fe8a4a03b8e8c7972338` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
 | `.github/workflows/build-container.yml` | `null` (new) | `2ba237de218a06066c1b6f1fb1290488fb5195ccc5606fb6b193bf9924bbdbc4` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
-| `.github/workflows/build-installer.yml` | `null` (new) | `5cc65d2783ae7f9aab00be780883d6c7d790c956eddf09cfd8518ed35e18f2ba` | `installer_img_feasibility` | A | committed |
+| `.github/workflows/build-installer.yml` | `null` (new) | `2549a2bd573b681bc70af5384d4ed52a5753852ef1deb98f60148fa7592796f1` | `installer_img_feasibility` | A | committed |
 | `AGENTS.md` | `e413b908f3e41983254e8817c244c14a661e8e3752d502a51b5e3e85de99eef0` | `2b97b16c6d83ba8732a1d95c734f182a1c111ce4d8dea563f1acf37174f585d9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `ARCHITECTURE.md` | `ad4d38084990bed9f4b9e388d6242ab40de7aaeb928f0d8f7caf058cf6aba2fd` | `ec25cb521022cfcd6b0090af93b4e1b35671d58338c6f9e39513e3151214a1a9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `CLAUDE.md` | `75089cbe47759eb35cc730db7adf9c7c4385ff8b1a60b8a429f8f547d735d39f` | `c83fdb02f0fb9c4de0bed9ea5d35ec72be2893cbf5d0ff816db9c500c6deadc3` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
@@ -1023,7 +1023,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `boot/installer/ui/build` | `null` (new) | `d1cd285cde593f617e9f1d2fb9ffb58ca3e5d21e017442e4ab80fbc86899bcf9` | `installer_img_feasibility` | A | committed |
 | `boot/installer/ui/lv_conf.h` | `null` (new) | `7c857db361e85d2b2912fb4da8015bb55610d4ff56672ffbbb3f7c8681bb31c4` | `installer_img_feasibility` | A | committed |
 | `boot/installer/ui/main.c` | `null` (new) | `cd91841b28f4d10dce96d0344679604ee89043427344982b4803719533eb8f40` | `installer_img_feasibility` | A | committed |
-| `boot/installer/ui/ui.c` | `null` (new) | `7727fec8e75559f0bfb274b080c02272146ab15cc05028b68b40a45f1c33cf44` | `installer_img_feasibility` | A | committed |
+| `boot/installer/ui/ui.c` | `null` (new) | `426109ed7bbba7eca0187faee0e8de7240fcce82aed0d1cae849d128938295f7` | `installer_img_feasibility` | A | committed |
 | `boot/installer/ui/ui.h` | `null` (new) | `b215b8e43105b80521695507c80a974cccffc0936dc7dab7ae5f492951472bc4` | `installer_img_feasibility` | A | committed |
 | `configs/k27-adt.toml` | `cdeb5fe6caadffcd42a0ee710e2db2c233d7916cf4d07aab3f0c5ed9dce2ba56` | `fddbcf3ee36b2f66e081f1a6aa12f510348aaf8b4e911cbe72c642ad739661e8` | `public-main` | A | committed |
 | `configs/k27-identity/piano.toml` | `7c6d6cb4ab167ceb6d0712145e792369a4b25f45dd73df640ecb0d493c01eff5` | `e509567b175fb197ee39d6c531bcf31f1791b2edfeb3d4dbb0bda00e7f7c5f46` | `public-main` | A | committed |
@@ -1157,7 +1157,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `tooling/firmware/setup-mu.sh` | `8a06ef04f9a08f2477ca05a30756e87287e73c0d8a7a9b4d876f300610f9dfa3` | `ed0a9738517b2210661007ee4bf4b264aec948bc006c969a0d0372f59b3f73ba` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `tooling/installer/__init__.py` | `null` (new) | `ff8f0c90ccc2a4b979abb7a7ae594ffea9b5b36da5ef36c409d65db6492ba8dd` | `installer_img_feasibility` | A | committed |
 | `tooling/installer/avbtool.py` | `null` (new) | `64ba8f190a6d382cca7d9e32fb894ef9c61e33769965c410f0c04c8c823cb532` | `installer_img_feasibility` | A | committed |
-| `tooling/installer/boot_slot.py` | `null` (new) | `69a24af3664217bd51c960d93dec9a5412345050802a0b74746b101ad4cff224` | `installer_img_feasibility` | A | committed |
+| `tooling/installer/boot_slot.py` | `null` (new) | `2e572f762eef62f443fd0a1792e6bc86d270cd8148730dc9fc7f9d8e13f68cef` | `installer_img_feasibility` | A | committed |
 | `tooling/installer/identity.py` | `null` (new) | `588e391c91ba80f39622d5a445bc0a2e1033c8e25ea9ee9fe18f3b33b2bc3002` | `installer_img_feasibility` | A | committed |
 | `tooling/installer/layout.py` | `null` (new) | `2ff53dbddd0fec2c5edf038fa8f5efa684f7f80cadc6d932e580a704ff62a05c` | `installer_img_feasibility` | A | committed |
 | `tooling/installer/main.py` | `null` (new) | `c524df516e8f7eb0bd5f3f3ce5b11ce60c08e28ee30b4f4ceb7bfbbaf313dde3` | `installer_img_feasibility` | A | committed |

@@ -21,6 +21,7 @@ jobs:
     env:
       CC: clang
       CXX: clang++
+      PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,7 +46,7 @@ jobs:
           EOF
           if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
             cat "$LOG"
-            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            python3 -c 'import pathlib,re,sys; ls=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines(); hits=[l for l in ls if re.search(r"ERROR:|FAIL:|FAILED|Traceback|Error:",l)][:30]; out=hits+(["--- TAIL ---"]+ls[-20:] if hits else ls[-35:]); print("::error::"+"\n".join(out).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
             exit 1
           fi
           cat "$LOG"
@@ -58,7 +59,7 @@ jobs:
           EOF
           if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
             cat "$LOG"
-            python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines()[-35:]; print("::error::"+"\n".join(p).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
+            python3 -c 'import pathlib,re,sys; ls=pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines(); hits=[l for l in ls if re.search(r"ERROR:|FAIL:|FAILED|Traceback|Error:",l)][:30]; out=hits+(["--- TAIL ---"]+ls[-20:] if hits else ls[-35:]); print("::error::"+"\n".join(out).replace("%","%25").replace("\r","%0D").replace("\n","%0A"))' "$LOG"
             exit 1
           fi
           cat "$LOG"
@@ -608,9 +609,14 @@ jobs:
           LOG="$RUNNER_TEMP/oss-uefi-fd.log"
           cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           python3 scripts/fetch-pins.py --only UniXNU,UniXNU-sm8750-common,Mu-Silicium,Device-Binaries,piano-uefi,uefi-sheng,DarwinBoot
-          bash tooling/firmware/build-fd.sh
-          LLVM_BIN="${LLVM_BIN:-/opt/unixnu-linux/llvm/bin}"
-          make -C firmware/selector LLVM="$LLVM_BIN"
+          HOST_PATH="/usr/lib/llvm-20/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/unixnu-linux/bin"
+          if ! env PATH="$HOST_PATH" bash tooling/firmware/build-fd.sh; then
+            for lf in "$UNIXNU_RESEARCH"/UniXNU/out/piano/*/piano_macos/logs/basetools.log out/fd/build-A-bundled.log; do
+              [ -f "$lf" ] && { echo "=== $lf ==="; tail -n 50 "$lf"; }
+            done
+            exit 1
+          fi
+          make -C firmware/selector LLVM="/usr/lib/llvm-20/bin"
           EOF
           if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
             cat "$LOG"
@@ -636,6 +642,11 @@ jobs:
         run: |
           LOG="$RUNNER_TEMP/oss-userland.log"
           cat >"$RUNNER_TEMP/step.sh" <<'EOF'
+          export PATH="/usr/lib/llvm-20/bin:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/unixnu-linux/bin"
+          export HOST_CC=/usr/bin/cc
+          export LLVM_BIN=/usr/lib/llvm-20/bin
+          export LLD_BIN=/usr/lib/llvm-20/bin
+          export HEXAGON_BIN=/usr/lib/llvm-20/bin
           bash metal-v2/build-bundle-f1-a830-debian.sh
           bash tooling/native/piano-status/build-piano-status.sh
           bash tooling/cdsp-npu/build.sh out/cdsp-npu

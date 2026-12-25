@@ -302,7 +302,7 @@ static void wifi_list_item_cb(lv_event_t *e) {
 static void rebuild_wifi_list(ui_ctx_t *ctx) {
     lv_obj_clean(ctx->list_wifi);
     for (int i = 0; i < ctx->state.wifi_net_count; i++) {
-        char item_txt[96];
+        char item_txt[128];
         snprintf(item_txt, sizeof(item_txt), "%s (%d dBm)%s",
                  ctx->state.wifi_nets[i].ssid,
                  ctx->state.wifi_nets[i].rssi,
@@ -319,7 +319,7 @@ static void rebuild_wifi_list(ui_ctx_t *ctx) {
 void ui_refresh_texts(ui_ctx_t *ctx) {
     if (!ctx) return;
     ui_state_t *s = &ctx->state;
-    char buf[1024];
+    char buf[2048];
 
     /* Header */
     lv_label_set_text(ctx->lbl_title, T(ctx, "Xiaomi Pad 8 Pro · macOS 27.3 安装器",
