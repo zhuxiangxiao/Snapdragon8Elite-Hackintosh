@@ -123,7 +123,7 @@
       "category": "kernel",
       "path": "out/native-kexts/PianoA830/NativeAdrenoSubmit.o (fix14 build, 2026-12-18)",
       "sha256": "b5448d34e35b31cc0a30345d1f1d1b154ee9a0f95de",
-      "origin": "compiled from 02f05be9… cpp on Debian; .o overwritten by Round-2 rebuild (2026-12-20)",
+      "origin": "compiled from 02f05be9\u2026 cpp on Debian; .o overwritten by Round-2 rebuild (2026-12-20)",
       "class": "A",
       "status": "backup-only",
       "note": "fix14 .o not retained separately; today's rebuild has different hashes (see today.NativeAdrenoSubmit.o)",
@@ -371,7 +371,7 @@
       "id": "nativeufs.cpp.current",
       "category": "kext.NativeUfs",
       "path": "drivers/NativeUfs/NativeUfs.cpp",
-      "sha256": "dae6d956b0d0b8ec0ad033fc54d653b8dac0333fedfdb58f2f930ea05a253a52",
+      "sha256": "3b8d0e9da64cb7f0e4a6a0e70e9acea40ac342bbd21655d5de97f509925f9de7",
       "origin": "upstream lenzhang/UniXNU-xiaomipad8pro@5ba8df86 (absorbed into first-party tree); different revision from fix14-era (see gap)",
       "class": "A",
       "status": "committed",
@@ -461,7 +461,7 @@
       "category": "bundle.F1",
       "path": "native-metal-v2/f1-stage-c-work/.fix14-artifacts-keep/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2",
       "sha256": "b580e735ecee488ded2de383b3da1c3aa3510f2eafe9aa9be6f49fd3f488147e",
-      "origin": "fix14 bundle; CDHash ae520765…",
+      "origin": "fix14 bundle; CDHash ae520765\u2026",
       "class": "A",
       "status": "generated",
       "check": "manual"
@@ -526,7 +526,7 @@
       "category": "today",
       "path": "bo-lifetime-validation/candidate-r2/kernel.macho.trustcache (Debian)",
       "sha256": "f42a11ee4533cedc233cb0b99df3f6289e50f1b577bdeb45d47d2b23b8693fd3",
-      "origin": "base c5b6ebad… + new bundle CDHash f92c9d32… (18,895 total)",
+      "origin": "base c5b6ebad\u2026 + new bundle CDHash f92c9d32\u2026 (18,895 total)",
       "class": "A",
       "status": "generated",
       "check": "debian",
@@ -568,7 +568,7 @@
       "category": "firmware",
       "path": "unit-fw/qcom/gen80000_sqe.fw",
       "sha256": "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5",
-      "origin": "Qualcomm GPU firmware (device/OTA-extracted); pin in piano-gpu-firmware.json is stale (30ee3301…, 111,476 B vs actual 111,892 B)",
+      "origin": "Qualcomm GPU firmware (device/OTA-extracted); pin in piano-gpu-firmware.json is stale (30ee3301\u2026, 111,476 B vs actual 111,892 B)",
       "class": "B",
       "status": "untracked",
       "check": "debian",
@@ -590,7 +590,7 @@
       "category": "firmware",
       "path": "unit-fw/qcom/gen80000_aqe.fw",
       "sha256": "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20",
-      "origin": "Qualcomm firmware; pin 67562ad5… in piano-gpu-firmware.json (re-verify in phase 1)",
+      "origin": "Qualcomm firmware; pin 67562ad5\u2026 in piano-gpu-firmware.json (re-verify in phase 1)",
       "class": "B",
       "status": "untracked",
       "check": "debian",
@@ -1009,18 +1009,18 @@
     {
       "id": "switch.layout.initial-2026-11-11",
       "category": "switch.layout",
-      "path": "docs/persistent-boot.md §1 (LUN 0, 4096-byte LBAs, 124552192 blocks)",
+      "path": "docs/persistent-boot.md \u00a71 (LUN 0, 4096-byte LBAs, 124552192 blocks)",
       "sha256": null,
-      "origin": "UPSTREAM lenzhang 512 GB reference unit only (docs/persistent-boot.md §1) — NOT the user device",
+      "origin": "UPSTREAM lenzhang 512 GB reference unit only (docs/persistent-boot.md \u00a71) \u2014 NOT the user device",
       "class": "A",
       "status": "untracked"
     },
     {
       "id": "switch.layout.current-13.8",
       "category": "switch.layout",
-      "path": "docs/persistent-boot.md §13.8 / docs/data-store.md §1",
+      "path": "docs/persistent-boot.md \u00a713.8 / docs/data-store.md \u00a71",
       "sha256": null,
-      "origin": "UPSTREAM lenzhang reference unit only (docs/persistent-boot.md §13.8) — NOT the user device",
+      "origin": "UPSTREAM lenzhang reference unit only (docs/persistent-boot.md \u00a713.8) \u2014 NOT the user device",
       "class": "A",
       "status": "untracked"
     },
@@ -1056,7 +1056,7 @@
       "category": "switch.debian",
       "path": "out/inputs/piano-boot.dtb",
       "sha256": null,
-      "origin": "Ubuntu vendor_boot_a DTB, used by ABL pairing (hash in persistent-boot.md: 50f70e36… vendor_boot_a)",
+      "origin": "Ubuntu vendor_boot_a DTB, used by ABL pairing (hash in persistent-boot.md: 50f70e36\u2026 vendor_boot_a)",
       "class": "B",
       "status": "untracked"
     },
@@ -1065,7 +1065,7 @@
       "category": "switch.bootflag",
       "path": "firmware/selector/bootflag.h + selector.c (tooling/firmware/selector/)",
       "sha256": null,
-      "origin": "SDAM 0x71:0x49 boot flag (ONCE_ANDROID/ONCE_MACOS/DEFAULT_ANDROID; ONCE_LINUX/ONCE_FASTBOOT missing in frozen 5ba8df86 — see PIANO-8PRO-BOOT-IMAGE-BUILD-DIFF.md)",
+      "origin": "SDAM 0x71:0x49 boot flag (ONCE_ANDROID/ONCE_MACOS/DEFAULT_ANDROID; ONCE_LINUX/ONCE_FASTBOOT missing in frozen 5ba8df86 \u2014 see PIANO-8PRO-BOOT-IMAGE-BUILD-DIFF.md)",
       "class": "A",
       "status": "committed"
     },
@@ -1391,13 +1391,13 @@
     "PIANO_DATA_PERSIST": "2",
     "PIANO_INSTALLED_SEED": "8ce07faaa6b6f7c5345dbca91708f6748a06d1fad0f068b6080dd36945c8f967",
     "PIANO_SEED": "out/base/8ce07faaa6b6f7c5/scratch-data.img (pinned base)",
-    "PIANO_TRUST": "fix14: base + bundle CDHash module (0c8fc418…); candidate-r2: f42a11ee…",
+    "PIANO_TRUST": "fix14: base + bundle CDHash module (0c8fc418\u2026); candidate-r2: f42a11ee\u2026",
     "PIANO_DATA_STORE_RELAYOUT": "not used by fix14-21g; candidate-r2 set it but macos branch ignores it",
     "PIANO_FW_ADDON": "1",
-    "PIANO_SENSOR_PACK": "out/sensors/piano-sensors.pack (6c441219…)",
+    "PIANO_SENSOR_PACK": "out/sensors/piano-sensors.pack (6c441219\u2026)",
     "PIANO_K27_TREE": "out/k273/k27-tree (Debian)",
     "UNIXNU_RESEARCH": "unixnu-research",
-    "PIANO_MKBOOTIMG": "tools/mkbootimg.py (37d84b3d…)"
+    "PIANO_MKBOOTIMG": "tools/mkbootimg.py (37d84b3d\u2026)"
   },
   "check_roots": {
     "local_default": ".",
@@ -1618,8 +1618,8 @@
     },
     {
       "path": "drivers/PianoKeyboard/tests/keyboard_host.cpp",
-      "old_sha256": "4896bdc3d1cb819991ccc1a8fca57072b4bc8b8cd951e507829e22f538916be8",
-      "new_sha256": "6e3d34773df6f71d0acba639debf1fda4fe615e11195180e6299c63c99effbd7",
+      "old_sha256": "6e3d34773df6f71d0acba639debf1fda4fe615e11195180e6299c63c99effbd7",
+      "new_sha256": "6f416e3aa407712ee76acf90e91f915233e9d9c7da6a29c438e0a8ad494e775d",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
@@ -3306,8 +3306,8 @@
     },
     {
       "path": "docs/reproducible-build/INPUT-INVENTORY.md",
-      "old_sha256": "51719eb39db45bf68ce4a647f1238b5c9c138600a73c0cc5fe6acb8d495de1ed",
-      "new_sha256": "b5a70e1a809352c439cb398d1a262c84b41885e9bdd992706e8a6848a1c54b97",
+      "old_sha256": "b5a70e1a809352c439cb398d1a262c84b41885e9bdd992706e8a6848a1c54b97",
+      "new_sha256": "07bbbec03f628cff2e8ba4cbb2daa39558cfd7e93e145585a7cbc59133868c51",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3354,16 +3354,16 @@
     },
     {
       "path": "drivers/NativeUfs/NativeUfs.cpp",
-      "old_sha256": "e269513c8aab95f63c892d295fce189fb45395e08c3d11fcd92aee05e678235d",
-      "new_sha256": "dae6d956b0d0b8ec0ad033fc54d653b8dac0333fedfdb58f2f930ea05a253a52",
+      "old_sha256": "dae6d956b0d0b8ec0ad033fc54d653b8dac0333fedfdb58f2f930ea05a253a52",
+      "new_sha256": "3b8d0e9da64cb7f0e4a6a0e70e9acea40ac342bbd21655d5de97f509925f9de7",
       "source": "public-main",
       "class": "A",
       "status": "committed"
     },
     {
       "path": "drivers/NativeUfs/RootCommands.h",
-      "old_sha256": "daf3973efe305225ea5f3dba464f91e78ea0a1f6208ee7fe9597f9e350121e5f",
-      "new_sha256": "d0a029047610f1f2d27a183d64456b1594cbb435658cccfb8dd9aae9b0c0d7e1",
+      "old_sha256": "d0a029047610f1f2d27a183d64456b1594cbb435658cccfb8dd9aae9b0c0d7e1",
+      "new_sha256": "fa50217131e1dc94893a1d1be10db311b70699935e1e681bc988ec86358b1b60",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3378,16 +3378,16 @@
     },
     {
       "path": "drivers/NativeUfs/tests/RootCommands.cpp",
-      "old_sha256": "127912407ac7165ccf8105a20ca282b4c85e31f49f9188fd349e08f1864222b8",
-      "new_sha256": "7e2d189dcdc85fbdd983633fb3bb109c8d10d3dcb2c68bce4c6c85e1bc25c49c",
+      "old_sha256": "7e2d189dcdc85fbdd983633fb3bb109c8d10d3dcb2c68bce4c6c85e1bc25c49c",
+      "new_sha256": "d6a15448ccb4ac05ee805f99a1e8772608c755c10efac403971206fb0528017a",
       "source": "public-main",
       "class": "A",
       "status": "committed"
     },
     {
       "path": "drivers/NativeUfs/tests/UfsModel.h",
-      "old_sha256": "60b6c5b988b7bb6abe06fa8550154fc23df8af9c6313867fb8499000f74ee80f",
-      "new_sha256": "74d828ca4187622691a9c108e141660647b01885c838a64404e15ed8e9fae449",
+      "old_sha256": "74d828ca4187622691a9c108e141660647b01885c838a64404e15ed8e9fae449",
+      "new_sha256": "b81b275cf43d82cf84cc75a49c793cef78906e91dc2b870a48cccb81fa197cc2",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3554,16 +3554,16 @@
     },
     {
       "path": "drivers/PianoKeyboard/PianoKeyboard.cpp",
-      "old_sha256": "d8aad954fdb1c73f50111619e9d299221f880613fbf3e8af1e0d81ba9d2ff23e",
-      "new_sha256": "0e3c91d7e7c2032656d4985413c85e074f209ea74b729cc319e4b09f40e65d5b",
+      "old_sha256": "0e3c91d7e7c2032656d4985413c85e074f209ea74b729cc319e4b09f40e65d5b",
+      "new_sha256": "d325efc6be204c97dc942b15643cc1284b06dbd2659b3f2547c2d5a32331cd7f",
       "source": "public-main",
       "class": "A",
       "status": "committed"
     },
     {
       "path": "drivers/PianoKeyboard/PianoMt2.h",
-      "old_sha256": "b5056ebebf319010436a587515debe6b2f5e7281d2bf30274c17d6e49c618c43",
-      "new_sha256": "18df41c2dbf19fecb0384c533391acbd4f6d6a80dc1815dc8b41fb6fe0c1d67f",
+      "old_sha256": "18df41c2dbf19fecb0384c533391acbd4f6d6a80dc1815dc8b41fb6fe0c1d67f",
+      "new_sha256": "3d7324fbba54717ed0ae162fb7c9dfdb3cc1c28be0403ba7e4e98c608e4f9aac",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3738,16 +3738,16 @@
     },
     {
       "path": "drivers/PianoVideo/PianoVideo.cpp",
-      "old_sha256": "4881206f6c47bca8d77d05e1f55f9199d7c7d608781621811e089cdadbae547a",
-      "new_sha256": "ad8828262f0af3738e1d38e8dfbfecad53ac1081ecba1617d3d86b34d788ed7f",
+      "old_sha256": "ad8828262f0af3738e1d38e8dfbfecad53ac1081ecba1617d3d86b34d788ed7f",
+      "new_sha256": "ba53eeae2a9eb086496dd740f7977b9255784afe44e719f0a13bbaf94475ac25",
       "source": "public-main",
       "class": "A",
       "status": "committed"
     },
     {
       "path": "drivers/PianoVideo/tests/enc_host.cpp",
-      "old_sha256": "9eb48d0cf7f13b730fc2a8480817be0469957593e7b509f50af9c6e37f042399",
-      "new_sha256": "fd607b7049373f00d9486b61849eb38be08a29dcbe0f937ebeac0589f807549e",
+      "old_sha256": "fd607b7049373f00d9486b61849eb38be08a29dcbe0f937ebeac0589f807549e",
+      "new_sha256": "38d2eca622b9f8e20732f68b1d509810dcd0452f05a915f6bd211e0bf7726e45",
       "source": "public-main",
       "class": "A",
       "status": "committed"
@@ -3932,6 +3932,46 @@
       "path": "k27/patches/k273/0030-k273-dt-platform-preserve-nvram-options.patch",
       "old_sha256": null,
       "new_sha256": "992a25c2c20e7488278509e0b46d668c96cf0089a9cc67a2bac0c9726f0ddba9",
+      "source": "fix/keystore-info-qtee-devauth",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/NativeUfs/UfsAsyncQueue.h",
+      "old_sha256": "5657426e9c47ac9a34ff7a4d05e914cb65e278ac6b373a9616e240fe13b74ebe",
+      "new_sha256": "9aada7216a1b319e7ca594043172a84738c89761b28e97725eae4742e0e09a1e",
+      "source": "fix/keystore-info-qtee-devauth",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/NativeUfs/tests/async_queue.cpp",
+      "old_sha256": "3644e1bca1f508bc4663929810f209dcede3f90807885e998c3efa50a298e9aa",
+      "new_sha256": "fe47e794957b010c4e9479e6e8fb7d813dc21003a5a1f2f6e6ff64585a4f468b",
+      "source": "fix/keystore-info-qtee-devauth",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoKeyboard/PianoClickpad.h",
+      "old_sha256": "8eaeca53941d5f9f5548e22e698f0135eecbbf9678fc8c9894948ae48d344a62",
+      "new_sha256": "2d153417205984afad665b435452e8c3c77550b30ed86f2ba7624eee22ac1544",
+      "source": "fix/keystore-info-qtee-devauth",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoVideo/VideoEncGeometry.h",
+      "old_sha256": "ec165d487ba36320b8dc4dd1d45c95b7c0c21d23057a3e4ca3bb7bc68efbed4d",
+      "new_sha256": "182bb870232f20cf01f82ef283a9f1cf5e7d330c1bc36187057d35d2150cdb83",
+      "source": "fix/keystore-info-qtee-devauth",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "drivers/PianoVideo/VideoEncSession.h",
+      "old_sha256": "e3e04df415a0a8fac0cc147a788bfc086865e68b9889ab1cf6d81e8b7af45123",
+      "new_sha256": "33ef2c190896d6784c370c2166529bf71ea12225061497f2ded787d9df612700",
       "source": "fix/keystore-info-qtee-devauth",
       "class": "A",
       "status": "committed"

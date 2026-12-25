@@ -912,7 +912,7 @@ bool PianoKeyboard::start(IOService *provider)
   pc.tapTravel = gArgs.tapTravel;
   if (gArgs.tapVeto) pc.tapVeto = screenVeto;
   fPointer.configure(pc);
-  fMtEncoder.configure((gArgs.invert & 1) != 0, (gArgs.invert & 2) != 0, gArgs.mt2Scale);
+  fMtEncoder.configure((gArgs.invert & 1) != 0, (gArgs.invert & 2) != 0, gArgs.mt2Scale, gArgs.resting != 0);
   fMtPacer.configure(gArgs.intervalUs);
   fHalfBit.configure(gArgs.halfUs, pianokeyboard::mt2::kHalfBitFallbackUs);
   setProperty(kIOHIDBuiltInKey, kOSBooleanTrue);
@@ -1511,10 +1511,11 @@ void PianoKeyboard::publishMt2Telemetry()
     setProperty("piano-keyboard-mt-gets", uint64_t(__atomic_load_n(&hid->fFeatureGets, __ATOMIC_RELAXED)), 32);
     setProperty("piano-keyboard-mt-sets", uint64_t(__atomic_load_n(&hid->fFeatureSets, __ATOMIC_RELAXED)), 32);
     setProperty("piano-keyboard-mt-fails", uint64_t(__atomic_load_n(&hid->fFeatureFailures, __ATOMIC_RELAXED)), 32);
-    setProperty("piano-keyboard-mt-dups", 0ull, 32);
+    setProperty("piano-keyboard-mt-dups", uint64_t(st.duplicateIds), 32);
     setProperty("piano-keyboard-mt-bumped", uint64_t(st.timestampBumps), 32);
     setProperty("piano-keyboard-mt-coalesced", 0ull, 32);
     setProperty("piano-keyboard-mt-jumps", uint64_t(st.jumps), 32);
+    setProperty("piano-keyboard-mt-resting", uint64_t(st.restingSuppressed), 32);
     setProperty("piano-keyboard-mt-ticks", uint64_t(st.tickFrames), 32);
     setProperty("piano-keyboard-mt-oor", uint64_t(st.oorDropped), 32);
     setProperty("piano-keyboard-mt-last-ts", uint64_t(fMtEncoder.lastTs21()), 64);
@@ -1632,7 +1633,7 @@ void PianoKeyboard::deliverMt2Batch(const pianokeyboard::mt2::TpFrame *frames, u
       const uint32_t phys = frames[i].buttons & 3u;
       if (phys && !fClickpad.pressed()) ++fClickpadRawPresses;
       const bool enabled = __atomic_load_n(&gClickpadMode, __ATOMIC_ACQUIRE) != 0u;
-      const uint32_t confident = pianokeyboard::clickpad::countConfidentFingers(frames[i], gArgs.resting != 0u);
+      const uint32_t confident = pianokeyboard::clickpad::countConfidentFingers(frames[i], fMtEncoder);
       const uint32_t prevPtr = fClickpad.stats().pointerDispatches;
       bool companionFailed = false;
       const uint32_t mtMask = fClickpad.frame(phys, confident, enabled, [this, &companionFailed](uint32_t mask) {

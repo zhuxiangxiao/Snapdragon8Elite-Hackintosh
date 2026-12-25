@@ -296,6 +296,24 @@ int main ()
     assert (hostRead4k (0, 1, 1, out.data ()) == kIOReturnSuccess);
     gRpmbState = 0;
   }
+  // Error handler control commands (NOP OUT, QUERY, TEST UNIT READY) run on the reserved recovery slot
+  // (kRegionSlots - 1) via raw polling without clobbering a taken-back business descriptor in slot 0.
+  {
+    reset ();
+    gTestIrqMode = true;
+    m.recoverOwner = true;
+    uint8_t *slot0Ucd = memory + ufsSlotUcdOffset (0);
+    memset (slot0Ucd, 0xa7, 64);
+    assert (hostNop () == kIOReturnSuccess && m.lastSlot == kRegionSlots - 1);
+    uint32_t pwr = 0;
+    assert (hostQueryRead (3, 2, &pwr) == kIOReturnSuccess && pwr == 0x11 && m.lastSlot == kRegionSlots - 1);
+    const uint8_t tur[6] = {};
+    uint32_t scsiSt = 0xffff;
+    assert (hostScsi (0, tur, 6, false, 0, 200000, &scsiSt) == kIOReturnSuccess && scsiSt == 0 && m.lastSlot == kRegionSlots - 1);
+    for (unsigned i = 0; i < 64; ++i) assert (slot0Ucd[i] == 0xa7);
+    m.recoverOwner = false;
+    gTestIrqMode = false;
+  }
   puts ("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
   puts ("PASS: command/queue path; malformed responses, bounds, short reads, sense, quarantine, queue refusal, MCQ guard, the SM8750 "
         "link (auto-hibernate off, Hibern8 exit and its faults, aggregation off): unchanged with the hold and Hibern8 enter compiled in");

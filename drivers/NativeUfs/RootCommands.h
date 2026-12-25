@@ -327,7 +327,7 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
   const uint64_t deviceStart = hostPerfNow ();
   UfsRootDiagnostics &diag = poison ? gRootDiagnostic : gRpmbDiagnostic;
   bool asyncDone = false;
-  if (poison && hostInterruptMode ()) {
+  if (poison && !hostRecoverOwner () && hostInterruptMode ()) {
     // The engine's direct-wait completion: the interrupt woke this thread (or the engine's failure verdict
     // arrived); the cache maintenance below runs here, in the waiting thread, never in the interrupt.
     IOReturn asyncResult = kIOReturnIOError;
@@ -437,10 +437,14 @@ static IOReturn hostResponseHeader (const UfsSlot &slot, uint8_t type, uint8_t l
   return kIOReturnSuccess;
 }
 
-// Bring-up commands (NOP, query, the wake-up SCSI commands) run on slot 0 before any other command can start.
+// Bring-up commands (NOP, query, the wake-up SCSI commands) run on slot 0 before any other command can start;
+// the error handler's own commands run on the reserved slot (gSlotCount - 1) so taken-back business descriptors
+// in slots 0..gSlotCount-2 stay untouched for prepareRequeue.
+static UfsSlot hostControlSlot (void);
+
 static IOReturn hostNop (void)
 {
-  const UfsSlot slot = ufsSlot (0);
+  const UfsSlot slot = hostControlSlot ();
   if (!hostClearUcd (slot)) return kIOReturnNotReady;
   slot.ucd[3] = 1;
   uint32_t ocs = 15;
@@ -529,10 +533,10 @@ static IOReturn hostScsi (uint8_t lun, const uint8_t *cdb, unsigned cdbLength, b
                           uint32_t timeoutUs, uint32_t *scsiStatus)
 {
   if (dataBytes && !toHost) { *scsiStatus = 0xffff; return kIOReturnBadArgument; }
-  return hostScsiDir (ufsSlot (0), lun, cdb, cdbLength, dataBytes ? 2U : 0U, dataBytes, timeoutUs, scsiStatus);
+  return hostScsiDir (hostControlSlot (), lun, cdb, cdbLength, dataBytes ? 2U : 0U, dataBytes, timeoutUs, scsiStatus);
 }
 
-// Query request on slot 0 (bring-up only, nothing else in flight). Opcodes 0x03 READ ATTRIBUTE / 0x05 READ FLAG as a standard
+// Query request on slot 0 at bring-up (or the reserved recovery slot for hostRecoverOwner). Opcodes 0x03 READ ATTRIBUTE / 0x05 READ FLAG as a standard
 // read request (function 0x01); UniXNU-piano 2026-11-25: 0x06 SET FLAG / 0x07 CLEAR FLAG as a standard write request (function
 // 0x81, as Linux ufshcd_query_flag) and the index field (RootDevice.h). Returns the value field (a flag: its value byte). A
 // response code other than 0 (an IDN the device does not have, a flag it refuses) is kIOReturnError and leaves the transport as
@@ -541,7 +545,7 @@ static IOReturn hostQuery (uint8_t opcode, uint8_t idn, uint8_t index, uint32_t 
 {
   const bool write = opcode == 6 || opcode == 7;
   if (!value || (opcode != 3 && opcode != 5 && !write)) return kIOReturnBadArgument;
-  const UfsSlot slot = ufsSlot (0);
+  const UfsSlot slot = hostControlSlot ();
   if (!hostClearUcd (slot)) return kIOReturnNotReady;
   uint8_t *ucd = slot.ucd;
   ucd[0] = 0x16;                      // QUERY REQUEST
@@ -581,6 +585,10 @@ static IOReturn hostQueryRead (uint8_t opcode, uint8_t idn, uint32_t *value)
 static unsigned gSlotCount = 1;
 static uint32_t gSlotFree = 1;
 static IOLock *gSlotLock = nullptr;
+static UfsSlot hostControlSlot (void)
+{
+  return (gSlotCount > 1 && hostRecoverOwner ()) ? ufsSlot (gSlotCount - 1) : ufsSlot (0);
+}
 // Pool statistics (under gSlotLock): slots taken now, the most taken at once, takes that had to wait for a slot.
 static uint32_t gSlotsBusy = 0, gSlotsPeak = 0;
 static uint64_t gSlotWaits = 0;

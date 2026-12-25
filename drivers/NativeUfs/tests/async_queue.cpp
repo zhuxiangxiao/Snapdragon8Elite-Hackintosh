@@ -310,5 +310,145 @@ int main ()
     assert (port.wakes.size () == 1 && port.wakes[0] == 5 && port.wakeStatus[0] == kUfsAsyncOk);
   }
 
+  // ---- Per-slot UfsStoreAsync callback race: slot reuse inside releaseSlot must not clobber done/ctx -------
+  {
+    engine.reset (32);
+    mmio.regs[0x58 / 4] = 0; mmio.regs[0x20 / 4] = 0;
+    UfsSlotPool pool;
+    pool.init (32);
+    UfsStoreAsync storeSlots[kUfsMaxSlots] = {};
+
+    struct ReqState {
+      unsigned id = 0;
+      unsigned deliveries = 0;
+      int lastOk = -1;
+      bool lastLive = false;
+    };
+    auto onStoreDone = [] (void *ctx, int ok, bool live) {
+      auto *r = static_cast<ReqState *> (ctx);
+      ++r->deliveries;
+      r->lastOk = ok;
+      r->lastLive = live;
+    };
+
+    // Saturate all 31 data slots so the freed slot is deterministically the only slot available for immediate reuse.
+    ReqState initialReqs[31] = {};
+    for (unsigned s = 0; s < 31; ++s) {
+      const int taken = pool.tryAlloc ();
+      assert (taken == int (s));
+      initialReqs[s].id = s;
+      port.ocs[s] = 0;
+      storeSlots[s].slot = s;
+      storeSlots[s].done = onStoreDone;
+      storeSlots[s].ctx = &initialReqs[s];
+      assert (engine.submit (s, s, port.clock + 1000,
+                             [] (void *ref, int status, uint32_t, bool live) {
+                               auto *sa = static_cast<UfsStoreAsync *> (ref);
+                               // Driven by the harness hook below.
+                               (void) sa; (void) status; (void) live;
+                             },
+                             &storeSlots[s]));
+    }
+    assert (pool.freeCount () == 0);
+
+    // Re-bind slot 7 with a real delivery handler that simulates another CPU immediately taking slot 7 inside
+    // releaseSlot() and overwriting storeSlots[7] with replacementReq before the completion callback runs.
+    mmio.regs[0x58 / 4] &= ~(1U << 7);
+    mmio.regs[0x20 / 4] |= kUfsIrqUtrcs;
+    assert (engine.handleInterrupt () == 1);
+    assert (engine.drainCompletions () == 1);
+
+    static UfsSlotPool *gRacePool = nullptr;
+    static UfsStoreAsync *gRaceSlots = nullptr;
+    static ReqState *gReplacementReq = nullptr;
+    static void (*gOnStoreDone) (void *, int, bool) = nullptr;
+
+    ReqState oldReq { 100, 0, -1, false };
+    ReqState replacementReq { 200, 0, -1, false };
+    gRacePool = &pool;
+    gRaceSlots = storeSlots;
+    gReplacementReq = &replacementReq;
+    gOnStoreDone = onStoreDone;
+
+    auto raceEngineCb = +[] (void *ref, int status, uint32_t, bool live) {
+      auto *sa = static_cast<UfsStoreAsync *> (ref);
+      const unsigned s = sa->slot;
+      const int ok = (status == kUfsAsyncOk) ? 1 : 0;
+      ufsStoreReleaseAndDeliver (*sa, ok, live, [&] () {
+        assert (gRacePool->free (s));
+        // Another core immediately takes the freed slot and overwrites gStoreAsync[s] before done() fires!
+        if (gReplacementReq) {
+          ReqState *next = gReplacementReq;
+          gReplacementReq = nullptr;
+          const int retaken = gRacePool->tryAlloc ();
+          assert (retaken == int (s));
+          gRaceSlots[s].slot = s;
+          gRaceSlots[s].done = gOnStoreDone;
+          gRaceSlots[s].ctx = next;
+          assert (engine.submit (s, s, port.clock + 2000,
+                                 +[] (void *r2, int st2, uint32_t, bool lv2) {
+                                   auto *sa2 = static_cast<UfsStoreAsync *> (r2);
+                                   const unsigned s2 = sa2->slot;
+                                   ufsStoreReleaseAndDeliver (*sa2, st2 == kUfsAsyncOk ? 1 : 0, lv2, [&] () {
+                                     assert (gRacePool->free (s2));
+                                   });
+                                 },
+                                 &gRaceSlots[s]));
+        }
+      });
+    };
+
+    storeSlots[7].slot = 7;
+    storeSlots[7].done = onStoreDone;
+    storeSlots[7].ctx = &oldReq;
+    assert (engine.submit (7, 7, port.clock + 1000, raceEngineCb, &storeSlots[7]));
+    mmio.regs[0x58 / 4] &= ~(1U << 7);
+    mmio.regs[0x20 / 4] |= kUfsIrqUtrcs;
+    assert (engine.handleInterrupt () == 1);
+    assert (engine.drainCompletions () == 1);
+
+    // oldReq MUST receive its completion once; replacementReq MUST still be in flight (0 premature deliveries).
+    assert (oldReq.deliveries == 1 && oldReq.lastOk == 1 && !oldReq.lastLive);
+    assert (replacementReq.deliveries == 0);
+    assert ((engine.outstandingMask () & (1U << 7)) != 0);
+
+    // Complete replacementReq on slot 7 and confirm it delivers independently to replacementReq.
+    mmio.regs[0x58 / 4] &= ~(1U << 7);
+    mmio.regs[0x20 / 4] |= kUfsIrqUtrcs;
+    assert (engine.handleInterrupt () == 1);
+    assert (engine.drainCompletions () == 1);
+    assert (oldReq.deliveries == 1);
+    assert (replacementReq.deliveries == 1 && replacementReq.lastOk == 1);
+
+    // Also verify the requeue-abort failure path under immediate slot overwrite.
+    ReqState abortedReq { 300, 0, -1, false };
+    ReqState afterAbortReq { 400, 0, -1, false };
+    assert (pool.tryAlloc () == 7);
+    storeSlots[7].slot = 7;
+    storeSlots[7].done = onStoreDone;
+    storeSlots[7].ctx = &abortedReq;
+    ufsStoreReleaseAndDeliver (storeSlots[7], 0, false, [&] () {
+      assert (pool.free (7));
+      assert (pool.tryAlloc () == 7);
+      storeSlots[7].slot = 7;
+      storeSlots[7].done = onStoreDone;
+      storeSlots[7].ctx = &afterAbortReq;
+    });
+    assert (abortedReq.deliveries == 1 && abortedReq.lastOk == 0);
+    assert (afterAbortReq.deliveries == 0 && storeSlots[7].ctx == &afterAbortReq);
+    assert (pool.free (7));
+
+    // Drain remaining 30 saturated slots cleanly.
+    for (unsigned s = 0; s < 31; ++s) {
+      if (s == 7) continue;
+      mmio.regs[0x58 / 4] &= ~(1U << s);
+      mmio.regs[0x20 / 4] |= kUfsIrqUtrcs;
+      assert (engine.handleInterrupt () == 1);
+      assert (engine.drainCompletions () == 1);
+      assert (pool.free (s));
+    }
+    assert (pool.isIdle () && engine.outstandingMask () == 0);
+  }
+
   return 0;
 }

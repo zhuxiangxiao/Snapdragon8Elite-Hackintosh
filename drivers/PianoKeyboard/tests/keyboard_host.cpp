@@ -16,6 +16,7 @@
 #include "CmdDb.h"
 #include "HidDescriptors.h"
 #include "PianoMt2.h"
+#include "PianoClickpad.h"
 #include "CoverPower.h"
 #include "HallSim.h"
 #include "../PianoBacklight/PianoBacklightClient.h"
@@ -2023,6 +2024,114 @@ static void testMt2Trackpad()
     DecodedReport d1 = decodeMt2(rep, len1);
     CHECK((d1.ts21 - d0.ts21) >= 6u);
   }
+
+  // 7. Cursor snap-back regressions on forward swipe (WN8030 94x42 mm pad):
+  // (a) Mid-stroke confidence drop (0x07 -> 0x03 as finger flattens pushing forward) MUST keep kFingerIndex
+  //     (never reclassify to kFingerPalm, which triggers MultitouchHID palm-rejection cursor rollback);
+  // (b) In-range tip=false lift packet carrying stale/collapsed start coordinates MUST freeze kStageBreak at
+  //     the last valid tip=true forward coordinate;
+  // (c) Resting thumb in bottom fifth (y >= kRestY) while index slides forward (y = 1600 -> 950, 12.8 mm < 20 mm)
+  //     and lifts with WN8030 shifting the resting thumb into id=0 MUST NOT hijack the index track or snap back;
+  // (d) Two active fingers above kRestY (11.8 mm apart < 20 mm) where one lifts and WN8030 compacts the remaining
+  //     finger into id=0 MUST detach the lifted mtId instead of snapping backward;
+  // (e) Fast horizontal swipe across a 20 ms poll/keepalive gap (29.4 mm in 20 ms) MUST NOT trigger a false jump.
+  {
+    Mt2Encoder enc;
+    enc.configure(false, false, kScaleDefaultPct, true);
+    const int32_t wq = enc.geometry().wq, hq = enc.geometry().hq;
+    uint8_t rep[kMaxReportBytes] = {};
+    TpFrame f{};
+
+    // (a) + (b): Forward swipe y = 1650 -> 550 with confidence dropping to false near top edge, then stale tip=0 at y=1650.
+    f.count = 1u;
+    f.c[0] = {0u, true, true, true, 1600, 1650};
+    DecodedReport d = decodeMt2(rep, enc.encodeFrame(f, 4000000ull, rep));
+    CHECK(d.contacts.size() == 1u && d.contacts[0].stage == kStageMake && d.contacts[0].finger == kFingerIndex);
+    const uint8_t swipeId = d.contacts[0].mtId;
+
+    f.c[0] = {0u, true, true, true, 1600, 1100};
+    d = decodeMt2(rep, enc.encodeFrame(f, 4008000ull, rep));
+    CHECK(d.contacts.size() == 1u && d.contacts[0].mtId == swipeId && d.contacts[0].finger == kFingerIndex);
+
+    // Finger flattens pushing forward: WN8030 clears confident (flags=0x03). Must stay kFingerIndex (NOT kFingerPalm)!
+    f.c[0] = {0u, true, true, false, 1600, 550};
+    d = decodeMt2(rep, enc.encodeFrame(f, 4016000ull, rep));
+    CHECK(d.contacts.size() == 1u && d.contacts[0].mtId == swipeId &&
+          d.contacts[0].stage == kStageTouch && d.contacts[0].finger == kFingerIndex &&
+          d.contacts[0].y13 == Mt2Encoder::toY13(550, hq));
+    CHECK(enc.stats().palms == 0u);
+
+    // WN8030 lift packet (flags=0x04: tip=false) carrying stale/collapsed y=1650: BREAK must stay at y=550!
+    f.c[0] = {0u, false, false, true, 1600, 1650};
+    d = decodeMt2(rep, enc.encodeFrame(f, 4024000ull, rep));
+    CHECK(d.contacts.size() == 1u && d.contacts[0].mtId == swipeId &&
+          d.contacts[0].stage == kStageBreak && d.contacts[0].y13 == Mt2Encoder::toY13(550, hq));
+    enc.tick(4032000ull, rep);
+    enc.tick(4040000ull, rep);
+    CHECK(!enc.busy());
+
+    // (c): Resting thumb at y=1900 + index forward swipe y=1600 -> 950 (delta to 1900 is 18.7 mm < 20 mm),
+    //      then index lifts and WN8030 shifts stationary resting thumb into id=0!
+    f.count = 2u;
+    f.c[0] = {0u, true, true, true, 1500, 1600};  // index finger above kRestY (1708)
+    f.c[1] = {1u, true, true, true, 1650, 1900};  // resting thumb in bottom fifth
+    d = decodeMt2(rep, enc.encodeFrame(f, 5000000ull, rep));
+    CHECK(d.contacts.size() == 1u && d.contacts[0].y13 == Mt2Encoder::toY13(1600, hq));
+    const uint8_t idxMtId = d.contacts[0].mtId;
+
+    f.c[0].y = 950;
+    d = decodeMt2(rep, enc.encodeFrame(f, 5008000ull, rep));
+    CHECK(d.contacts.size() == 1u && d.contacts[0].mtId == idxMtId && d.contacts[0].y13 == Mt2Encoder::toY13(950, hq));
+
+    // Index lifts; WN8030 reports cnt=1 with resting thumb shifted into id=0 at (1650, 1900)!
+    f.count = 1u;
+    f.c[0] = {0u, true, true, true, 1650, 1900};
+    d = decodeMt2(rep, enc.encodeFrame(f, 5016000ull, rep));
+    CHECK(d.contacts.size() == 1u && d.contacts[0].mtId == idxMtId &&
+          d.contacts[0].stage == kStageBreak && d.contacts[0].y13 == Mt2Encoder::toY13(950, hq));
+    CHECK(enc.stats().restingSuppressed >= 3u);
+    enc.tick(5024000ull, rep);
+    enc.tick(5032000ull, rep);
+
+    // Clear resting state with empty frame, then verify (d): 2 active fingers above kRestY (y=600 and y=1200, 11.8 mm apart),
+    // upper finger lifts and WN8030 compacts lower finger into id=0 -> detaches old mtId instead of snapping backward.
+    f.count = 0u;
+    enc.encodeFrame(f, 5050000ull, rep);
+    f.count = 2u;
+    f.c[0] = {0u, true, true, true, 1500, 600};
+    f.c[1] = {1u, true, true, true, 1500, 1200};
+    d = decodeMt2(rep, enc.encodeFrame(f, 5060000ull, rep));
+    CHECK(d.contacts.size() == 2u);
+    const uint8_t upperMtId = d.contacts[0].mtId;
+
+    f.count = 1u;
+    f.c[0] = {0u, true, true, true, 1500, 1200};  // slot compaction onto id=0 (11.8 mm < 20 mm, > 8 mm slot-swap guard)
+    d = decodeMt2(rep, enc.encodeFrame(f, 5068000ull, rep));
+    bool upperBrokeAt600 = false, newMadeAt1200 = false;
+    for (const auto &c : d.contacts) {
+      if (c.mtId == upperMtId)
+        upperBrokeAt600 = (c.stage == kStageBreak && c.y13 == Mt2Encoder::toY13(600, hq));
+      if (c.stage == kStageMake)
+        newMadeAt1200 = (c.mtId != upperMtId && c.y13 == Mt2Encoder::toY13(1200, hq));
+    }
+    CHECK(upperBrokeAt600 && newMadeAt1200);
+    f.count = 0u;
+    enc.encodeFrame(f, 5076000ull, rep);
+    enc.tick(5084000ull, rep);
+    enc.tick(5092000ull, rep);
+
+    // (e): Fast horizontal flick across a 20 ms poll/keepalive gap (1000 X counts = 29.4 mm in 20 ms) keeps same mtId with 0 jumps.
+    const uint32_t jumpsBefore = enc.stats().jumps;
+    f.count = 1u;
+    f.c[0] = {2u, true, true, true, 800, 1000};
+    d = decodeMt2(rep, enc.encodeFrame(f, 6000000ull, rep));
+    const uint8_t flickId = d.contacts[0].mtId;
+    f.c[0].x = 1800;  // +1000 counts = 29.38 mm across 20 ms gap (maxJump = 36.67 mm)
+    d = decodeMt2(rep, enc.encodeFrame(f, 6020000ull, rep));
+    CHECK(d.contacts.size() == 1u && d.contacts[0].mtId == flickId &&
+          d.contacts[0].stage == kStageTouch && d.contacts[0].x13 == Mt2Encoder::toX13(1800, wq));
+    CHECK(enc.stats().jumps == jumpsBefore);
+  }
 }
 
 int main(int argc, char **argv)
@@ -2060,6 +2169,189 @@ int main(int argc, char **argv)
   testHallDebounce();
   testHallSim();
   testMt2Trackpad();
+  {
+    // Round-1/Round-2 MT2 & Clickpad adversarial regressions:
+    using namespace pianokeyboard::mt2;
+    using namespace pianokeyboard::clickpad;
+    auto signExt13 = [](uint32_t v) -> int16_t { return int16_t(int32_t(v << 19) >> 19); };
+    auto countStage = [&](const uint8_t *rep, uint32_t len, uint8_t stageWanted, uint8_t *outMtId = nullptr) -> unsigned {
+      unsigned hits = 0;
+      const unsigned n = (len - kHeaderBytes - kFrameHeaderBytes) / kContactBytes;
+      for (unsigned idx = 0; idx < n; ++idx) {
+        const uint8_t *cp = rep + kHeaderBytes + kFrameHeaderBytes + idx * kContactBytes;
+        const uint32_t w = le32(cp);
+        const uint8_t stg = uint8_t((w >> 29) & 7u);
+        if (stg == stageWanted) {
+          ++hits;
+          if (outMtId) *outMtId = cp[8] & 0x0fu;
+        }
+        (void)signExt13;
+      }
+      return hits;
+    };
+
+    // (1) Cumulative maxTravelUm: slow bottom-fifth drag (10 steps of 25 Y counts ~0.49 mm/step = 4.9 mm > 4.0 mm)
+    //     MUST survive a subsequent upper-area touch without being killed as a resting thumb.
+    {
+      Mt2Encoder enc;
+      enc.configure(false, false, kScaleDefaultPct, true);
+      uint8_t rep[kMaxReportBytes] = {};
+      TpFrame f{};
+      f.count = 1u;
+      f.c[0] = {0u, true, true, true, 1600, 2020};
+      uint8_t dragMtId = 0;
+      uint32_t len = enc.encodeFrame(f, 7000000ull, rep);
+      CHECK(countStage(rep, len, kStageMake, &dragMtId) == 1u && dragMtId != 0u);
+      for (unsigned step = 1; step <= 10; ++step) {
+        f.c[0].y = int32_t(2020 - 25 * step); // reaches y=1770 (>= kRestY=1708), cumulative travel ~4.93 mm > 4.0 mm
+        len = enc.encodeFrame(f, 7000000ull + uint64_t(step) * 8000ull, rep);
+        CHECK(countStage(rep, len, kStageTouch) == 1u);
+      }
+      // Upper contact brushes at y=800 while slow bottom drag continues: dragMtId MUST stay TOUCH (never BREAK)!
+      f.count = 2u;
+      f.c[0] = {0u, true, true, true, 1600, 1750};
+      f.c[1] = {1u, true, true, true, 1200, 800};
+      len = enc.encodeFrame(f, 7096000ull, rep);
+      CHECK(countStage(rep, len, kStageBreak) == 0u && countStage(rep, len, kStageTouch) == 1u &&
+            countStage(rep, len, kStageMake) == 1u);
+    }
+
+    // (2) Velocity-aware isSlotHijack: fast 2-finger vertical scroll (>12 mm/frame = 620 Y counts/frame)
+    //     where finger 1 lifts MUST keep finger 0's mtId continuous with 0 jumps!
+    {
+      Mt2Encoder enc;
+      enc.configure(false, false, kScaleDefaultPct, true);
+      uint8_t rep[kMaxReportBytes] = {};
+      TpFrame f{};
+      f.count = 2u;
+      f.c[0] = {0u, true, true, true, 1200, 1650};
+      f.c[1] = {1u, true, true, true, 1700, 1650};
+      uint32_t len0 = enc.encodeFrame(f, 8000000ull, rep);
+      CHECK(countStage(rep, len0, kStageMake) == 2u);
+      const uint8_t fastMtId0 = rep[kHeaderBytes + kFrameHeaderBytes + 8u] & 0x0fu;
+      const uint8_t fastMtId1 = rep[kHeaderBytes + kFrameHeaderBytes + kContactBytes + 8u] & 0x0fu;
+      // Frame 1: both fingers move up fast by -620 Y counts (~12.2 mm in 8 ms) -> establishes vy = -620
+      f.c[0].y = 1030;
+      f.c[1].y = 1030;
+      enc.encodeFrame(f, 8008000ull, rep);
+      CHECK(enc.stats().jumps == 0u);
+      // Frame 2: finger 1 lifts while finger 0 continues at velocity vy = -620 -> y = 410 (~12.2 mm > 8 mm)
+      f.count = 1u;
+      f.c[0] = {0u, true, true, true, 1200, 410};
+      uint32_t len = enc.encodeFrame(f, 8016000ull, rep);
+      uint8_t touchId = 0, breakId = 0;
+      CHECK(enc.stats().jumps == 0u && countStage(rep, len, kStageMake) == 0u &&
+            countStage(rep, len, kStageTouch, &touchId) == 1u && touchId == fastMtId0 &&
+            countStage(rep, len, kStageBreak, &breakId) == 1u && breakId == fastMtId1);
+    }
+
+    // (3) Clickpad + Mt2Encoder synchronization:
+    //     (a) 2-finger right-click when one finger flattened (0x07 -> 0x03) mid-stroke;
+    //     (b) invertY=true bottom-fifth resting-thumb left-click;
+    //     (c) post-liftoff latched resting thumb alone pressing clickpad -> 0 confident fingers (left-click, not right);
+    //     (d) duplicate raw ID & OOR contact immunity in both stateful and stateless countConfidentFingers.
+    {
+      Mt2Encoder enc;
+      enc.configure(false, false, kScaleDefaultPct, true);
+      Clickpad cp;
+      uint8_t rep[kMaxReportBytes] = {};
+      TpFrame f{};
+      // Two fingers land confident (flags 0x07) within 45 mm (~17.6 mm apart)
+      f.count = 2u;
+      f.c[0] = {0u, true, true, true, 1300, 900};
+      f.c[1] = {1u, true, true, true, 1900, 920};
+      enc.encodeFrame(f, 9000000ull, rep);
+      // Finger 0 flattens (confident=false) right as mechanical button presses:
+      f.buttons = 1u;
+      f.c[0].confident = false;
+      CHECK(countConfidentFingers(f, enc) == 2u);
+      uint32_t dispatched = 0;
+      CHECK(cp.frame(f.buttons, countConfidentFingers(f, enc), true, [&](uint32_t m) { dispatched = m; }) == 0u);
+      CHECK(dispatched == 2u && cp.stats().rightClicks == 1u);
+      f.buttons = 0u;
+      cp.frame(0u, 0u, true, [&](uint32_t m) { dispatched = m; });
+      CHECK(dispatched == 0u);
+
+      // invertY=true: raw y=150 transforms to cy = 2136 - 150 = 1986 (>= kRestY), raw y=1200 -> cy = 936 (< kRestY)
+      Mt2Encoder invEnc;
+      invEnc.configure(false, true, kScaleDefaultPct, true);
+      TpFrame invF{};
+      invF.count = 2u;
+      invF.c[0] = {0u, true, true, true, 1500, 150};   // transformed bottom-fifth resting thumb
+      invF.c[1] = {1u, true, true, true, 1600, 1200};  // transformed upper index finger
+      CHECK(countConfidentFingers(invF, invEnc) == 1u);
+      CHECK(countConfidentFingers(invF, true, false, true) == 1u);
+      invEnc.encodeFrame(invF, 9100000ull, rep);
+      // Upper finger lifts; latched resting thumb alone remains at raw y=150 -> countClickFingers == 0 (left click on press)
+      invF.count = 1u;
+      invF.c[0] = {0u, true, true, true, 1500, 150};
+      CHECK(countConfidentFingers(invF, invEnc) == 0u);
+
+      // Duplicate raw ID in TpFrame + OOR contact must NOT inflate finger count to 2:
+      TpFrame dupF{};
+      dupF.count = 3u;
+      dupF.c[0] = {3u, true, true, true, 1500, 900};
+      dupF.c[1] = {3u, true, true, true, 1800, 900};  // duplicate ID 3
+      dupF.c[2] = {4u, true, true, true, 5000, 900};  // OOR X > kTouchXMax
+      CHECK(countConfidentFingers(dupF, enc) == 1u);
+      CHECK(countConfidentFingers(dupF, true, false, false) == 1u);
+    }
+
+    // (4) Multi-slot RestSlot independence (both slot orders) & slow thumb creep anchor refresh:
+    {
+      for (int order = 0; order < 2; ++order) {
+        Mt2Encoder enc;
+        enc.configure(false, false, kScaleDefaultPct, true);
+        uint8_t rep[kMaxReportBytes] = {};
+        TpFrame f{};
+        // Thumb rests at (800, 1900) while upper finger moves at (1500, 900), creeping thumb slowly by 120 X counts (~3.5 mm)
+        f.count = 2u;
+        f.c[0] = {0u, true, true, true, 1500, 900};
+        f.c[1] = {1u, true, true, true, 800, 1900};
+        enc.encodeFrame(f, 10000000ull, rep);
+        f.c[0].x = 1580;
+        f.c[1].x = 920; // +3.53 mm slow creep while aboveRest==true refreshes anchorX to 920
+        enc.encodeFrame(f, 10008000ull, rep);
+
+        // Upper finger lifts (thumb rolls +20 X counts = 0.59 mm from 920 -> 940, total 4.12 mm from 800, <= 4.0 mm from refreshed anchor!)
+        // AND a new deliberate finger touches bottom zone at (2200, 1920) in either slot order:
+        f.count = 2u;
+        const TpContact thumbC{1u, true, true, true, 940, 1900};
+        const TpContact newBotC{2u, true, true, true, 2200, 1920};
+        f.c[0] = (order == 0) ? thumbC : newBotC;
+        f.c[1] = (order == 0) ? newBotC : thumbC;
+        CHECK(countConfidentFingers(f, enc) == 1u); // thumb stays suppressed, only newBotC counts!
+        uint32_t len = enc.encodeFrame(f, 10016000ull, rep);
+        // Upper finger (id 0) breaks, newBotC (id 2) makes, and thumb (id 1) stays suppressed!
+        CHECK(countStage(rep, len, kStageMake) == 1u && countStage(rep, len, kStageBreak) == 1u);
+      }
+    }
+
+    // (5) Active finger dragging smoothly into bottom fifth near a lifting resting thumb keeps its mtId:
+    //      AND unified 256-bit duplicate-ID filter drops trailing !tip/OOR duplicate without breaking live track:
+    {
+      Mt2Encoder enc;
+      enc.configure(false, false, kScaleDefaultPct, true);
+      uint8_t rep[kMaxReportBytes] = {};
+      TpFrame f{};
+      f.count = 2u;
+      f.c[0] = {0u, true, true, true, 1650, 1680}; // active index just above kRestY (1708)
+      f.c[1] = {1u, true, true, true, 1650, 1900}; // resting thumb
+      uint8_t activeMtId = 0;
+      uint32_t len = enc.encodeFrame(f, 11000000ull, rep);
+      CHECK(countStage(rep, len, kStageMake, &activeMtId) == 1u);
+
+      // Next frame: thumb (id=1) lifts while active index (id=0) drags smoothly down to y=1840 (within 4 mm of 1900),
+      // AND a trailing duplicate slot with id=0 and tip=false appears in slot 1!
+      f.count = 2u;
+      f.c[0] = {0u, true, true, true, 1650, 1840};
+      f.c[1] = {0u, false, false, false, 9999, 9999}; // duplicate raw.id=0 (OOR + tip=false)
+      len = enc.encodeFrame(f, 11008000ull, rep);
+      uint8_t touchMtId = 0;
+      CHECK(countStage(rep, len, kStageTouch, &touchMtId) == 1u && touchMtId == activeMtId);
+      CHECK(countStage(rep, len, kStageBreak) == 0u && enc.stats().duplicateIds == 1u);
+    }
+  }
   if (failures) {
     std::printf("keyboard_host: %d failure(s)\n", failures);
     return 1;

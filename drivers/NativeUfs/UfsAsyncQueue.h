@@ -140,6 +140,36 @@ struct UfsAsyncCompletion {
   void *ctx = nullptr;
 };
 
+// Per-slot async store callback carrier: one per UFS slot (gStoreAsync[kSlots]).
+// Because another CPU can allocate the slot and overwrite this record immediately upon hostSlotGive(),
+// completion and requeue-abort paths MUST snapshot and clear `done` and `ctx` via ufsStoreReleaseAndDeliver()
+// before returning the slot to the pool.
+struct UfsStoreAsync {
+  unsigned slot = 0;
+  uint8_t opcode = 0;
+  bool fua = false;
+  uint64_t lba = 0;
+  uint32_t blocks = 0;
+  unsigned prds = 0;
+  const void *buffer = nullptr;
+  bool physPages = false;   // the batch physical-page submit: the PRDTs live in gSlotPrds (dataSynced), buffer is null
+  void (*done) (void *ctx, int ok, bool live) = nullptr;
+  void *ctx = nullptr;
+  uint64_t startedTick = 0;
+  unsigned errors = 0;
+};
+
+template <class ReleaseFn>
+static inline void ufsStoreReleaseAndDeliver (UfsStoreAsync &sa, int ok, bool live, ReleaseFn &&releaseSlot)
+{
+  void (*const done) (void *, int, bool) = sa.done;
+  void *const ctx = sa.ctx;
+  sa.done = nullptr;
+  sa.ctx = nullptr;
+  releaseSlot ();
+  if (done) done (ctx, ok, live);
+}
+
 // Manages up to kUfsMaxSlots in-flight asynchronous UFS commands.
 // Two completion modes:
 //   - Callback mode (submit): reaped in primary IRQ, invoked in deferred delivery thread(s).

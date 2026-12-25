@@ -1216,15 +1216,29 @@ __attribute__((noinline)) void updateCoreOppLocked() {
 }
 
 int lockedHfiSend(void *, uint32_t, uint32_t *pkt, uint32_t bytes, const char *what, uint32_t *beforeW, uint32_t *afterW) {
-  if (!gCoreLock || !pkt || bytes > sizeof(gBringup.tx)) return kErrHfi;
+  if (!gCoreLock || !pkt || bytes < kHfiHeaderBytes + kHfiPacketBytes ||
+      bytes > sizeof(gBringup.tx) || (bytes & 3u) != 0u || pkt[0] != bytes)
+    return kErrHfi;
+  const uint32_t count = pkt[7];
+  if (!count || count > (bytes - kHfiHeaderBytes) / kHfiPacketBytes)
+    return kErrHfi;
+  uint32_t checkAt = kHfiHeaderBytes;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (checkAt > bytes || bytes - checkAt < kHfiPacketBytes) return kErrHfi;
+    const uint32_t sz = pkt[checkAt / 4u];
+    if (sz < kHfiPacketBytes || (sz & 3u) != 0u || sz > bytes - checkAt) return kErrHfi;
+    checkAt += sz;
+  }
+  if (checkAt != bytes) return kErrHfi;
   IOLockLock(gCoreLock);
-  if (!gBringup.mem.uc || gBringup.quarantineReason || gBringup.residentCollapsed) {
+  if (!gBringup.mem.uc || gBringup.quarantineReason || gBringup.residentCollapsed ||
+      gBringup.ids.header == 0xffffffffu || gBringup.ids.packet > 0xffffffffu - count) {
     IOLockUnlock(gCoreLock);
     return kErrHfi;
   }
   pkt[2] = gBringup.ids.header++;
   uint32_t at = kHfiHeaderBytes;
-  for (uint32_t i = 0; i < pkt[7] && at + kHfiPacketBytes <= bytes; ++i) {
+  for (uint32_t i = 0; i < count; ++i) {
     uint32_t *sub = pkt + at / 4u;
     sub[5] = gBringup.ids.packet++;
     at += sub[0];
@@ -1267,7 +1281,7 @@ int lockedHfiDemuxRead(void *, uint32_t sid, uint32_t *out, uint32_t capBytes, u
   gBringup.drainDebug();
   const uint32_t irq = gBringup.ops.rd(kIris + kWrapperIntrStatus);
   ++gBringup.watchdogSamples;
-  gBringup.watchdogSeen |= irq & (1u << 3);
+  __atomic_fetch_or(&gBringup.watchdogSeen, irq & (1u << 3), __ATOMIC_ACQ_REL);
   const vsmmu::Fault fault = vsmmu::fault(gBringup.plan, gBringup.ops);
   gBringup.rep.fsr |= fault.fsr & vsmmu::kFsrFaults;
   if (hfi::RxInbox *inbox = gBringup.rxRouter.find(sid)) {
@@ -1277,6 +1291,46 @@ int lockedHfiDemuxRead(void *, uint32_t sid, uint32_t *out, uint32_t capBytes, u
   IOLockUnlock(gCoreLock);
   if (wakeOthers) irisWake();
   return rc;
+}
+
+int lockedEncCheckFault(void *) {
+  const uint32_t irqWd = __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
+  if (irqWd) __atomic_fetch_or(&gBringup.watchdogSeen, irqWd, __ATOMIC_ACQ_REL);
+  if (!gCoreLock) {
+    return __atomic_load_n(&gBringup.watchdogSeen, __ATOMIC_ACQUIRE) ? kErrWatchdog : 0;
+  }
+  IOLockLock(gCoreLock);
+  if (gBringup.firstHfi && !gBringup.residentCollapsed && gBringup.power.controllerReadable()) {
+    const uint32_t hwWd = gBringup.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
+    ++gBringup.watchdogSamples;
+    if (hwWd) __atomic_fetch_or(&gBringup.watchdogSeen, hwWd, __ATOMIC_ACQ_REL);
+    const vsmmu::Fault fault = vsmmu::fault(gBringup.plan, gBringup.ops);
+    gBringup.rep.fsr |= fault.fsr & vsmmu::kFsrFaults;
+  }
+  const uint32_t wd = __atomic_load_n(&gBringup.watchdogSeen, __ATOMIC_ACQUIRE);
+  const uint32_t fsr = gBringup.rep.fsr;
+  IOLockUnlock(gCoreLock);
+  return wd ? kErrWatchdog : (fsr ? kErrFault : 0);
+}
+
+void lockedEncFwDiag(void *, uint32_t sid) {
+  if (!gCoreLock) return;
+  auto drainOnce = [&](bool logSfr) {
+    IOLockLock(gCoreLock);
+    if (gBringup.mem.uc && !gBringup.residentCollapsed) {
+      gBringup.drainDebug();
+      if (logSfr) {
+        gBringup.hw.barrier();
+        char line[160];
+        hfi::sfrText(gBringup.mem, line, sizeof line);
+        if (line[0]) note("V11 enc session %08x SFR size %u [%s]", sid, gBringup.mem.ld(kSfrOffset), line);
+      }
+    }
+    IOLockUnlock(gCoreLock);
+  };
+  drainOnce(false);
+  IOSleep(2);
+  drainOnce(true);
 }
 
 // Independent of the session lifetime. IOLog also reaches the event-window export.
@@ -1331,12 +1385,15 @@ __attribute__((noinline)) int prepareCoreForSession(KernelHw::SessionBacking &sb
   auto &core = gBringup;
   residentOut = core.firstHfi;
   cleanRejectOut = false;
+  const auto isCleanCore = [&]() -> bool {
+    return !__atomic_load_n(&core.watchdogSeen, __ATOMIC_ACQUIRE) && !core.rep.fsr && !core.quarantineReason;
+  };
   const uint32_t arenaBytes = layout.arenaBytes();
-  if (!arenaBytes) { cleanRejectOut = !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason; return kErrNoMemory; }
+  if (!arenaBytes) { cleanRejectOut = isCleanCore(); return kErrNoMemory; }
   if (!core.iovaAllocator.initialized) core.iovaAllocator.init(false);
   const uint32_t sliceBase = core.iovaAllocator.alloc(arenaBytes);
   if (!sliceBase) {
-    cleanRejectOut = !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason;
+    cleanRejectOut = isCleanCore();
     return kErrNoMemory;
   }
   layout.setArenaBase(sliceBase);
@@ -1344,7 +1401,7 @@ __attribute__((noinline)) int prepareCoreForSession(KernelHw::SessionBacking &sb
   if (!gHw.allocSessionBacking(sb, layout, arenaBytes, core.dma)) {
     (void)core.iovaAllocator.free(sliceBase, arenaBytes);
     sb.iovaBase = 0;
-    cleanRejectOut = !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason;
+    cleanRejectOut = isCleanCore();
     return kErrNoMemory;
   }
   int rc = 0;
@@ -1352,9 +1409,10 @@ __attribute__((noinline)) int prepareCoreForSession(KernelHw::SessionBacking &sb
     if (core.residentCollapsed) rc = core.resumeResident();
     if (!rc && !core.domainPowerReady()) rc = kErrHfi;
     if (!rc) {
-      core.watchdogSeen |= core.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
+      const uint32_t hwWd = core.ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);
+      if (hwWd) __atomic_fetch_or(&core.watchdogSeen, hwWd, __ATOMIC_ACQ_REL);
       ++core.watchdogSamples;
-      if (core.watchdogSeen) rc = kErrWatchdog;
+      if (__atomic_load_n(&core.watchdogSeen, __ATOMIC_ACQUIRE)) rc = kErrWatchdog;
     }
     if (!rc) rc = core.checkFault();
     if (!rc) irisIrqEnable();
@@ -1372,7 +1430,7 @@ __attribute__((noinline)) int prepareCoreForSession(KernelHw::SessionBacking &sb
     (void)core.unmapSessionArena(sliceBase, arenaBytes);
     (void)core.iovaAllocator.free(sliceBase, arenaBytes);
     gHw.freeSessionBacking(sb);
-    cleanRejectOut = (rc == kErrNoMemory && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason);
+    cleanRejectOut = (rc == kErrNoMemory && isCleanCore());
     return rc;
   }
   inbox.reset();
@@ -1380,6 +1438,7 @@ __attribute__((noinline)) int prepareCoreForSession(KernelHw::SessionBacking &sb
     (void)core.unmapSessionArena(sliceBase, arenaBytes);
     (void)core.iovaAllocator.free(sliceBase, arenaBytes);
     gHw.freeSessionBacking(sb);
+    cleanRejectOut = isCleanCore();
     return kErrNoMemory;
   }
   ++core.activeSessions;
@@ -1989,6 +2048,9 @@ extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncPa
   if (!owner) { IOLockUnlock(gCoreLock); return kErrNoMemory; }
   owner->tx.demuxReadFn = lockedHfiDemuxRead;
   owner->tx.lockedSendFn = lockedHfiSend;
+  owner->tx.lockedDiagFn = lockedEncFwDiag;
+  owner->tx.lockedFaultFn = lockedEncCheckFault;
+  owner->tx.chunkedBacking = true;
 
   const uint32_t encFps = params->fps ? params->fps : 30u;
   const uint64_t pps = uint64_t(geom.codedWidth) * geom.codedHeight * encFps;
@@ -1997,7 +2059,8 @@ extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncPa
   bool resident = false, cleanReject = false;
   if (!session::populateEncLayout(owner->layout, geom)) {
     rc = kErrNoMemory;
-    cleanReject = (!gBringup.watchdogSeen && !gBringup.rep.fsr && !gBringup.quarantineReason);
+    cleanReject = (!__atomic_load_n(&gBringup.watchdogSeen, __ATOMIC_ACQUIRE) &&
+                   !gBringup.rep.fsr && !gBringup.quarantineReason);
   } else {
     IOLockLock(gNativeLock);
     setSlotLocked(sid, true, nullptr, owner, geom.codedWidth, geom.codedHeight, encFps, pps, freqHz, nowUs());
@@ -2007,6 +2070,13 @@ extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncPa
       IOLockLock(gNativeLock);
       clearSlotLocked(sid);
       IOLockUnlock(gNativeLock);
+      if (!cleanReject) {
+        if (!gBringup.quarantineReason) gBringup.quarantineReason = rc;
+        if (gBringup.activeSessions == 0) {
+          irisIrqDisable(gBringup);
+          if (!gBringup.teardownRc) (void)gBringup.teardown();
+        }
+      }
     }
   }
   owner->residentCleanReject = cleanReject;
@@ -2029,7 +2099,7 @@ extern "C" int piano_video_native_enc_prepare(uint32_t sid, const session::EncPa
   }
   if (rc) {
     owner->error = rc;
-    if (!owner->prepared && cleanReject) delete owner;
+    if (!owner->prepared) delete owner;
   }
   return rc;
 }
@@ -2060,14 +2130,17 @@ extern "C" int piano_video_native_enc_poll(uint32_t sid, native::EncOutput *out)
   if (!owner) return -22;
   auto &o = *owner;
   const uint32_t wd = __atomic_load_n(&gIrisIrq.watchdog, __ATOMIC_ACQUIRE);
-  if (wd) o.core.watchdogSeen |= wd;
+  if (wd) __atomic_fetch_or(&o.core.watchdogSeen, wd, __ATOMIC_ACQ_REL);
   const int rc = o.tx.pump();
   if (rc) return rc;
   if (!out) return 1;
   session::EncOutput f;
   if (!o.tx.popOutput(f)) return 1;
   const auto *b = o.layout.find(session::Bitstream, f.index);
-  if (!b || !b->cpu || f.offset > b->capacity || f.bytes > b->capacity - f.offset) return kErrHfi;
+  if (!b || !b->cpu || f.offset > b->capacity || f.bytes > b->capacity - f.offset) {
+    o.error = o.tx.fail(kErrHfi, session::enc_hfi::kCmdBuffer, 0, session::enc_hfi::kPortBitstream);
+    return o.error;
+  }
   out->cpu = b->cpu + f.offset;
   out->bytes = f.bytes;
   out->index = f.index;
@@ -2089,7 +2162,7 @@ extern "C" void piano_video_native_enc_cancel(uint32_t sid)
 
 extern "C" int piano_video_native_enc_close(uint32_t sid)
 {
-  if (!gNativeLock) return -45;
+  if (!gNativeLock || !gCoreLock) return -45;
   IOLockLock(gNativeLock);
   SessionSlot *sl = findSlotLocked(sid);
   NativeEncOwner *owner = sl ? sl->enc : nullptr;
@@ -2097,41 +2170,62 @@ extern "C" int piano_video_native_enc_close(uint32_t sid)
   IOLockUnlock(gNativeLock);
   if (start) return start;
   int rc = 0;
-  bool held = gBringup.dmaHeld;
+  bool held = false;
+  bool wasPrepared = false;
+  auto readCoreRcLocked = [](const Bringup<KernelHw> &core) -> int {
+    return core.rep.error ? core.rep.error :
+           __atomic_load_n(&core.watchdogSeen, __ATOMIC_ACQUIRE) ? kErrWatchdog :
+           core.rep.fsr ? kErrFault :
+           core.quarantineReason;
+  };
   if (owner) {
-    const int coreRc = owner->core.rep.error ? owner->core.rep.error :
-                       owner->core.watchdogSeen ? kErrWatchdog :
-                       owner->core.rep.fsr ? kErrFault :
-                       owner->core.quarantineReason;
+    wasPrepared = owner->prepared;
+    IOLockLock(gCoreLock);
+    const int coreRc = readCoreRcLocked(owner->core);
+    IOLockUnlock(gCoreLock);
     const int sessionRc = owner->error ? owner->error : owner->tx.stats.error;
     bool recovered = false;
     if (!coreRc && owner->residentCleanReject && !owner->prepared && !owner->attempted) {
       rc = 0; recovered = true;
       note("V11 enc cycle end reason resident-layout-rejected session %08x error %d close 0", sid, sessionRc);
+    } else if (!coreRc && !sessionRc && owner->attempted) {
+      rc = owner->tx.shutdown();
+    } else if (!coreRc && sessionRc && owner->prepared &&
+               (!owner->attempted || owner->tx.sessionRecoverable())) {
+      const int closeRc = owner->attempted ? owner->tx.shutdown(true) : 0;
+      if (!closeRc && (!owner->tx.stats.opened || owner->tx.stats.closeAck) &&
+          !owner->tx.coreFatal && owner->tx.checkLiveFault() == 0) {
+        rc = 0; recovered = true;
+        note("V11 enc cycle end reason session-error-recovered session %08x error %d close 0", sid, sessionRc);
+      } else {
+        rc = closeRc ? closeRc : sessionRc;
+      }
     } else {
       rc = coreRc ? coreRc : sessionRc;
-      if (!rc && owner->attempted) rc = owner->tx.shutdown();
     }
     IOLockLock(gCoreLock);
+    const int coreRcAfter = readCoreRcLocked(owner->core);
+    if (!rc && coreRcAfter) {
+      rc = coreRcAfter;
+      recovered = false;
+    }
     owner->core.rxRouter.unregisterSession(sid);
-    if (!rc && !recovered) {
+    if (!rc && owner->prepared) {
       const int uRc = owner->core.unmapSessionArena(owner->backing.iovaBase, owner->backing.arenaBytes);
       if (uRc) rc = uRc;
       else (void)owner->core.iovaAllocator.free(owner->backing.iovaBase, owner->backing.arenaBytes);
     }
-    if (owner->core.activeSessions > 0) --owner->core.activeSessions;
+    if (owner->prepared && owner->core.activeSessions > 0) --owner->core.activeSessions;
     if (rc) {
       if (!owner->core.quarantineReason) owner->core.quarantineReason = rc;
       if (owner->core.activeSessions == 0) {
         irisIrqDisable(owner->core);
         if (!owner->core.teardownRc) (void)owner->core.teardown();
       }
-    } else if (!recovered) {
-      updateCoreOppLocked();
     }
     held = owner->core.dmaHeld;
-    note("V11 native enc close session %08x result %d raw %u/%u bs %u/%u active-left %u",
-         sid, rc, owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
+    note("V11 native enc close session %08x result %d recovered %u raw %u/%u bs %u/%u active-left %u",
+         sid, rc, unsigned(recovered), owner->tx.stats.rawQueued, owner->tx.stats.rawDone,
          owner->tx.stats.bsQueued, owner->tx.stats.bsDone, owner->core.activeSessions);
     IOLockUnlock(gCoreLock);
     if (!rc) {
@@ -2139,12 +2233,20 @@ extern "C" int piano_video_native_enc_close(uint32_t sid)
       delete owner;
     }
   } else {
+    IOLockLock(gCoreLock);
     rc = gBringup.quarantineReason;
+    held = gBringup.dmaHeld;
+    IOLockUnlock(gCoreLock);
   }
   IOLockLock(gNativeLock);
   clearSlotLocked(sid);
   gNativeState.closed(sid, rc && held, rc);
   IOLockUnlock(gNativeLock);
+  if (!rc && wasPrepared && gCoreLock) {
+    IOLockLock(gCoreLock);
+    updateCoreOppLocked();
+    IOLockUnlock(gCoreLock);
+  }
   return rc;
 }
 

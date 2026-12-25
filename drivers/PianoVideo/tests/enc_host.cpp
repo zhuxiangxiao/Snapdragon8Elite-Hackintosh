@@ -960,10 +960,231 @@ int main()
     EncOutput out;
     assert(enc.popOutput(out) && enc.releaseOutput(out.index) == 0);
     assert(enc.shutdown() == 0);
-    // Null arena fails closed instead of dereferencing nullptr.
+    // Null arena fails closed instead of dereferencing nullptr, and shutdown(true) recovers the HFI session
+    // cleanly without quarantining the VPU core.
     enc.arena = nullptr;
     assert(enc.acquireInput(idx, dst, cap) == kErrNoMemory);
+    assert(enc.sessionRecoverable());
+    assert(enc.shutdown(true) == 0 && enc.stats.closeAck);
     std::printf("enc_host: multi-session EncSession::arena PASS\n");
+  }
+  {
+    // Regression for V11 chunked per-slot backing (arena == nullptr, per-slot b.cpu + custom sliceBase):
+    // piano_video_native_enc_prepare() pre-populates Layout, assigns sliceBase, and attaches b.cpu only on
+    // RAW + BITSTREAM slots before calling EncSession::start(). EncSession::start() MUST preserve b.cpu and
+    // sliceBase so acquireInput() succeeds and HFI buffer packets carry sliceBase + off IOVAs.
+    MockOwner<MockHw<false>> owner;
+    owner.dma.arena = nullptr;
+    Layout layout;
+    EncParams p{};
+    p.width = 1280; p.height = 720; p.fps = 30; p.bitrate = 4000000;
+    p.profile = 4; p.level = 11; p.gopFrames = 59; p.cabac = 1;
+    EncGeometry prepGeom;
+    assert(prepGeom.configure(p.width, p.height, p.stage1, false, p.hevc, p.bitDepth));
+    assert(populateEncLayout(layout, prepGeom));
+    const uint32_t sliceBase = kArenaBase + (64u << 20);
+    layout.setArenaBase(sliceBase);
+    std::vector<std::vector<uint8_t>> slotMems(layout.used);
+    for (unsigned k = 0; k < layout.used; ++k) {
+      Buffer &b = layout.buf[k];
+      if (b.type == Raw || b.type == Bitstream) {
+        slotMems[k].assign((b.capacity + 4095u) & ~4095u, 0);
+        b.cpu = slotMems[k].data();
+      }
+    }
+    assert(encLayoutMatches(layout, prepGeom));
+
+    // Disable autoRespondRaw so MockOwner doesn't index owner.arenaBuf with shifted sliceBase.
+    owner.autoRespondRaw = false;
+    EncSession<MockOwner<MockHw<false>>> enc(owner, layout);
+    enc.arena = nullptr;
+    assert(enc.start(0x5636e002u, p) == 0);
+    for (unsigned k = 0; k < layout.used; ++k) {
+      const Buffer &b = layout.buf[k];
+      assert(b.arenaBase == sliceBase);
+      if (b.type == Raw || b.type == Bitstream)
+        assert(b.cpu == slotMems[k].data());
+    }
+    uint32_t idx = 0, cap = 0; uint8_t *dst = nullptr;
+    assert(enc.acquireInput(idx, dst, cap) == 0 && dst == layout.find(Raw, idx)->cpu);
+    memset(dst, 0x5a, enc.geom.raw);
+    assert(enc.submitInput(idx, 9101) == 0);
+    bool sawSliceRawIova = false;
+    for (const auto &pkt : owner.seen) {
+      if (pkt.type == enc_hfi::kCmdBuffer && pkt.port == enc_hfi::kPortRaw && pkt.words.size() == 16)
+        sawSliceRawIova |= (pkt.words[2] == sliceBase + layout.find(Raw, idx)->off);
+    }
+    assert(sawSliceRawIova);
+
+    // Inject a recoverable firmware session error and verify shutdown(true) tolerates STOP SESSION_ERROR
+    // and completes HFI_CMD_CLOSE cleanly without marking coreFatal.
+    owner.pushMsg(0x5636e002u, 0x04000002u, enc_hfi::kFwError, enc_hfi::kPortRaw, enc_hfi::kPayloadNone, nullptr, 0);
+    assert(enc.pump() == kErrHfi);
+    assert(enc.sessionRecoverable() && !enc.coreFatal);
+    owner.failStopOnce = true;
+    assert(enc.shutdown(true) == 0);
+    assert(enc.stats.stopRawAck && enc.stats.stopBsAck && enc.stats.closeAck && !enc.coreFatal);
+    std::printf("enc_host: V11 pre-populated per-slot b.cpu preservation & recoverable shutdown PASS\n");
+  }
+  {
+    // Round-1/Round-2 hardening regressions:
+    // 1. encLayoutMatches() strictly validates arenaBase != 0, 16 KiB monotonic offsets + guard pages,
+    //    extIova == 0, and exact layout.bytes.
+    EncGeometry g720;
+    assert(g720.configure(1280, 720, false, false));
+    Layout validLayout;
+    assert(populateEncLayout(validLayout, g720));
+    assert(encLayoutMatches(validLayout, g720));
+    {
+      Layout zeroBase = validLayout;
+      zeroBase.setArenaBase(0);
+      assert(!encLayoutMatches(zeroBase, g720));
+    }
+    {
+      Layout overlap = validLayout;
+      overlap.buf[1].off = overlap.buf[0].off; // violates monotonic 16 KiB + guard offset
+      assert(!encLayoutMatches(overlap, g720));
+    }
+    {
+      Layout noGuard = validLayout;
+      noGuard.bytes -= 4096u; // shrinks final guard page from layout.bytes
+      assert(!encLayoutMatches(noGuard, g720));
+    }
+    {
+      Layout extSet = validLayout;
+      extSet.buf[6].extIova = kArenaBase + 0x10000u;
+      assert(!encLayoutMatches(extSet, g720));
+    }
+
+    // 2. Multi-session lockedSendFn + txScratch + lockedDiagFn + lockedFaultFn + chunkedBacking + CMDQ ring wrap:
+    //    - txDebugConfig() routes through lockedSendFn & txScratch without touching owner.tx or owner.ids;
+    //    - waitCmdqDrained() handles CMDQ ring wraparound AND concurrent writes advancing wrNow > after;
+    //    - dumpFwDiag() invokes lockedDiagFn when set, and is a safe no-op when lockedSendFn is set without lockedDiagFn;
+    //    - chunkedBacking refuses fallback to owner.dma.arena when b.cpu == nullptr;
+    //    - start() refuses to wipe a mismatched pre-populated/chunked layout (fails with kErrHfi);
+    //    - kHfiFwSystemError records kErrSysError, sets coreFatal, and disables sessionRecoverable().
+    struct MultiCtx {
+      MockOwner<MockHw<false>> *owner = nullptr;
+      unsigned sendCount = 0, dbgSendCount = 0, diagCount = 0, faultChecks = 0;
+      int injectedFault = 0;
+      bool wrapAndConcurrentWriteOnOpen = false;
+    } mctx;
+
+    MockOwner<MockHw<false>> owner;
+    mctx.owner = &owner;
+    mctx.wrapAndConcurrentWriteOnOpen = true;
+    // Seed owner.tx with poison sentinel and owner.ids with fixed values to prove multi-session callbacks never touch them.
+    for (unsigned i = 0; i < hfi::kBufferWords; ++i) owner.tx[i] = 0xdeadbeefu;
+    owner.ids.header = 77u;
+    owner.ids.packet = 88u;
+
+    // Position CMDQ near the ring wrap boundary so OPEN wraps around kHfiQueueBytes/4.
+    const uint32_t cmdQh = hfi::qhdr(hfi::kCmdq);
+    const uint32_t qwords = kHfiQueueBytes / 4u;
+    owner.mem.st(cmdQh + hfi::kQRead, qwords - 6u);
+    owner.mem.st(cmdQh + hfi::kQWrite, qwords - 6u);
+
+    Layout mLayout;
+    assert(populateEncLayout(mLayout, g720));
+    mLayout.setArenaBase(kArenaBase + (32u << 20));
+    std::vector<std::vector<uint8_t>> mSlots(mLayout.used);
+    for (unsigned k = 0; k < mLayout.used; ++k) {
+      Buffer &b = mLayout.buf[k];
+      if (b.type == Raw || b.type == Bitstream) {
+        mSlots[k].assign((b.capacity + 4095u) & ~4095u, 0);
+        b.cpu = mSlots[k].data();
+      }
+    }
+    uint32_t scratchTx[hfi::kBufferWords] = {};
+    uint32_t scratchRx[hfi::kBufferWords] = {};
+    EncSession<MockOwner<MockHw<false>>> menc(owner, mLayout);
+    menc.txScratch = scratchTx;
+    menc.rxScratch = scratchRx;
+    menc.chunkedBacking = true;
+    menc.demuxCtx = &mctx;
+    menc.lockedSendFn = [](void *ctx, uint32_t, uint32_t *pkt, uint32_t bytes, const char *what,
+                           uint32_t *beforeW, uint32_t *afterW) -> int {
+      auto *c = static_cast<MultiCtx *>(ctx);
+      auto &o = *c->owner;
+      ++c->sendCount;
+      if (what && std::strcmp(what, "V11-enc-dbg") == 0) ++c->dbgSendCount;
+      const uint32_t qh = hfi::qhdr(hfi::kCmdq);
+      if (beforeW) *beforeW = o.mem.ld(qh + hfi::kQWrite);
+      if (hfi::write(o.mem, hfi::kCmdq, pkt, bytes, [&] { o.hw.barrier(); })) return kErrHfi;
+      const uint32_t wAfter = o.mem.ld(qh + hfi::kQWrite);
+      if (afterW) *afterW = wAfter;
+      const uint32_t firstSubType = pkt[kHfiHeaderBytes / 4u + 1u];
+      if (c->wrapAndConcurrentWriteOnOpen && firstSubType == enc_hfi::kCmdOpen) {
+        // Simulate firmware draining up to wAfter while another concurrent session appends a dummy packet after wAfter!
+        o.ring();
+        uint32_t extraPkt[32] = {};
+        hfi::Ids extraIds{};
+        const uint32_t dummy = 1u;
+        hfi::begin(extraPkt, 0x99990001u, extraIds);
+        hfi::add(extraPkt, enc_hfi::kPropStage, 0, enc_hfi::kPayloadU32, &dummy, 1, extraIds, enc_hfi::kPortNone);
+        assert(hfi::write(o.mem, hfi::kCmdq, extraPkt, extraPkt[0], [] {}) == 0);
+        // Leave extraPkt unread in CMDQ during waitCmdqDrained() to verify lastOff >= unread succeeds immediately!
+        return 0;
+      }
+      // Drain any prior unread dummy packet before ringing normal commands.
+      o.ring();
+      return 0;
+    };
+    menc.demuxReadFn = [](void *ctx, uint32_t, uint32_t *out, uint32_t capBytes, uint32_t *outBytes) -> int {
+      auto *c = static_cast<MultiCtx *>(ctx);
+      return hfi::read(c->owner->mem, hfi::kMsgq, out, capBytes, outBytes, [] {});
+    };
+    menc.lockedDiagFn = [](void *ctx, uint32_t) { ++static_cast<MultiCtx *>(ctx)->diagCount; };
+    menc.lockedFaultFn = [](void *ctx) -> int {
+      auto *c = static_cast<MultiCtx *>(ctx);
+      ++c->faultChecks;
+      return c->injectedFault;
+    };
+
+    EncParams mp{};
+    mp.width = 1280; mp.height = 720; mp.fps = 30; mp.bitrate = 4000000;
+    mp.profile = 4; mp.level = 11; mp.gopFrames = 59; mp.cabac = 1;
+    owner.autoRespondRaw = false;
+    assert(menc.start(0x5636e010u, mp) == 0);
+    assert(mctx.dbgSendCount == 1u && mctx.sendCount > 10u && mctx.faultChecks > 0u);
+    assert(owner.ids.header == 77u && owner.ids.packet == 88u);
+    for (unsigned i = 0; i < hfi::kBufferWords; ++i) assert(owner.tx[i] == 0xdeadbeefu);
+
+    // chunkedBacking=true MUST NOT fall back to owner.dma.arena (which is non-null!) when a RAW slot has b.cpu == nullptr.
+    assert(owner.dma.arena != nullptr);
+    Buffer *raw0 = mLayout.find(Raw, 0);
+    assert(raw0 && raw0->cpu != nullptr);
+    volatile uint8_t *savedCpu = raw0->cpu;
+    raw0->cpu = nullptr;
+    uint32_t aIdx = 0, aCap = 0; uint8_t *aPtr = nullptr;
+    assert(menc.acquireInput(aIdx, aPtr, aCap) == kErrNoMemory);
+    assert(mctx.diagCount == 1u); // fail() routed through lockedDiagFn
+    raw0->cpu = savedCpu;
+
+    // Verify dumpFwDiag() is a no-op when lockedSendFn is active without lockedDiagFn (never racing unlocked on Q2).
+    menc.lockedDiagFn = nullptr;
+    const size_t notesBefore = owner.hw.notes.size();
+    menc.dumpFwDiag();
+    assert(owner.hw.notes.size() == notesBefore);
+
+    // Verify kHfiFwSystemError records kErrSysError (not kErrHfi) and marks coreFatal / !sessionRecoverable().
+    MockOwner<MockHw<false>> sysOwner;
+    Layout sysLayout;
+    EncSession<MockOwner<MockHw<false>>> sysEnc(sysOwner, sysLayout);
+    EncParams sp{}; sp.width = 320; sp.height = 240;
+    assert(sysEnc.start(0x5636e011u, sp) == 0);
+    sysOwner.pushMsg(0, 0x05000001u, kHfiFwSystemError, enc_hfi::kPortNone, enc_hfi::kPayloadNone, nullptr, 0);
+    assert(sysEnc.pump() == kErrSysError);
+    assert(sysEnc.stats.error == kErrSysError && sysEnc.coreFatal && !sysEnc.sessionRecoverable());
+
+    // Verify start() rejects mismatched pre-populated/chunked layout with kErrHfi instead of wiping b.cpu via populateEncLayout().
+    Layout mismatchLayout = mLayout;
+    volatile uint8_t *sentinelCpu = mismatchLayout.find(Raw, 0)->cpu;
+    EncSession<MockOwner<MockHw<false>>> badStartEnc(sysOwner, mismatchLayout);
+    badStartEnc.chunkedBacking = true;
+    assert(badStartEnc.start(0x5636e012u, sp) == kErrHfi); // sp is 320x240, mismatchLayout is 1280x720
+    assert(mismatchLayout.find(Raw, 0)->cpu == sentinelCpu); // b.cpu preserved!
+    std::printf("enc_host: multi-session lock/scratch/ring-wrap/chunked/sys-error regressions PASS\n");
   }
   std::printf("enc_host: ALL PASS\n");
   return 0;

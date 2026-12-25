@@ -23,7 +23,7 @@ struct Model {
   std::array<uint32_t, 256> registers {};
   uint64_t now = 0;
   unsigned writes = 0, releases = 0, sleeps = 0;
-  bool released = false, bringUp = false, exitBroken = false;   // exitBroken: every Hibern8 exit fails, whatever the fault
+  bool released = false, bringUp = false, exitBroken = false, recoverOwner = false;   // exitBroken: every Hibern8 exit fails, whatever the fault
   uint32_t txState = 5;                        // TX lane 0's FSM: 1 HIBERN8, anything else an active lane
   unsigned getCommands = 0, enterCommands = 0, exitCommands = 0, exitFailures = 0;
   unsigned syncs = 0, nops = 0, doorbells = 0, doorbellInHibern8 = 0, autoExits = 0;
@@ -303,7 +303,7 @@ static bool hostAsyncStoreSubmit (const UfsSlot &slot, uint8_t opcode, bool fua,
 {
   return m.onAsyncStoreSubmit ? m.onAsyncStoreSubmit (slot, opcode, fua, lba, blocks, prds, done, ctx, interrupt) : false;
 }
-static bool hostRecoverOwner () { return false; }   // the harness is never the error handler's thread
+static bool hostRecoverOwner () { return m.recoverOwner; }
 static bool hostAsyncOwned () { return false; }     // the harness runs the poll ring only
 static bool hostPowerStoreSuspend () { return true; }
 static void hostPowerStoreResume () {}

@@ -1555,23 +1555,9 @@ static void hostTimeoutRun (void *param, void *ref)
   gAsyncEngine.checkTimeouts (mach_absolute_time ());
 }
 
-// The store windows' async context: one per slot (the engine keeps a slot's command singular), the callback's
-// carrier. The caller's callback runs exactly once: BUSY / TASK SET FULL is requeued after the queue delay on
-// the slot's requeue call, the verdict policy is ufsRetryVerdict.
-struct UfsStoreAsync {
-  unsigned slot = 0;
-  uint8_t opcode = 0;
-  bool fua = false;
-  uint64_t lba = 0;
-  uint32_t blocks = 0;
-  unsigned prds = 0;
-  const void *buffer = nullptr;
-  bool physPages = false;   // the batch physical-page submit: the PRDTs live in gSlotPrds (dataSynced), buffer is null
-  void (*done) (void *ctx, int ok, bool live) = nullptr;
-  void *ctx = nullptr;
-  uint64_t startedTick = 0;
-  unsigned errors = 0;
-};
+// The store windows' async context (UfsAsyncQueue.h): one per slot (the engine keeps a slot's command singular),
+// the callback's carrier. The caller's callback runs exactly once: BUSY / TASK SET FULL is requeued after the
+// queue delay on the slot's requeue call, the verdict policy is ufsRetryVerdict.
 static UfsStoreAsync gStoreAsync[kSlots];
 
 static uint64_t hostStoreElapsedUs (uint64_t startedTick)
@@ -1646,15 +1632,18 @@ static void hostStoreAsyncDone (void *ref, int status, uint32_t ocs, bool live)
   }
   // The final verdict: completed and the response well-formed with a zero status. The submit's QoS hold is
   // released here (not on the requeue returns above -- the requeue re-submits, or fails and releases it there).
+  // Snapshot done/ctx BEFORE hostSlotGive publishes the slot back to gSlotFree.
   const int ok = (status == kUfsAsyncOk && scsi == 0) ? 1 : 0;
-  __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);
-  hostCpuQosEnd ();
-  hostSlotGive (slot, true);
-  if (sa->done) sa->done (sa->ctx, ok, live);
+  ufsStoreReleaseAndDeliver (*sa, ok, live, [&] () {
+    __atomic_and_fetch (&gOutstanding, ~slot.bit, __ATOMIC_RELEASE);
+    hostCpuQosEnd ();
+    hostSlotGive (slot, true);
+  });
 }
 
 static void hostStoreRequeueRun (void *param, void *ref)
 {
+  (void) param;
   const unsigned slot = static_cast<unsigned> ((uintptr_t) ref);
   UfsStoreAsync &sa = gStoreAsync[slot];
   const UfsSlot s = ufsSlot (slot);
@@ -1664,9 +1653,10 @@ static void hostStoreRequeueRun (void *param, void *ref)
   const uint32_t direction = sa.opcode == 0x28 ? 2 : sa.opcode == 0x2a ? 1 : 0;
   const uint32_t bytes = sa.blocks * 4096;
   if (gHost.poisoned || !gHost.ready || !hostClearUcd (s)) {
-    hostCpuQosEnd ();   // the submit's hold, released once (the requeue failed before re-submitting)
-    hostSlotGive (s, true);
-    if (sa.done) sa.done (sa.ctx, 0, false);
+    ufsStoreReleaseAndDeliver (sa, 0, false, [&] () {
+      hostCpuQosEnd ();   // the submit's hold, released once (the requeue failed before re-submitting)
+      hostSlotGive (s, true);
+    });
     return;
   }
   // Fill the command descriptor and CDB first, then the request fields and the cache maintenance: the flush must
@@ -1679,19 +1669,21 @@ static void hostStoreRequeueRun (void *param, void *ref)
             hostPrepareCommand (s, direction, bytes, gSlotPrds[slot], sa.prds, nullptr, true, hostInterruptMode ())
       : hostPrepareCommand (s, direction, bytes, nullptr, sa.prds, sa.buffer, false, hostInterruptMode ());
   if (!prepared) {
-    hostCpuQosEnd ();
-    hostSlotGive (s, true);
-    if (sa.done) sa.done (sa.ctx, 0, false);
+    ufsStoreReleaseAndDeliver (sa, 0, false, [&] () {
+      hostCpuQosEnd ();
+      hostSlotGive (s, true);
+    });
     return;
   }
   uint64_t deadline = 0;
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, &deadline);
   __atomic_or_fetch (&gOutstanding, s.bit, __ATOMIC_RELEASE);
   if (!gAsyncEngine.submit (slot, s.entry, deadline, hostStoreAsyncDone, &sa)) {
-    __atomic_and_fetch (&gOutstanding, ~s.bit, __ATOMIC_RELEASE);
-    hostCpuQosEnd ();
-    hostSlotGive (s, true);
-    if (sa.done) sa.done (sa.ctx, 0, false);
+    ufsStoreReleaseAndDeliver (sa, 0, false, [&] () {
+      __atomic_and_fetch (&gOutstanding, ~s.bit, __ATOMIC_RELEASE);
+      hostCpuQosEnd ();
+      hostSlotGive (s, true);
+    });
   }
 }
 
@@ -1760,6 +1752,7 @@ static bool hostAsyncSubmitDirect (const UfsSlot &slot, uint64_t deadline)
 
 static bool hostAsyncWaitDirect (const UfsSlot &slot, uint64_t deadline, uint32_t *ocs, IOReturn *result, bool *live)
 {
+  if (hostRecoverOwner ()) return false;
   UfsDirectWait &w = gDirectWait[slot.index];
   if (!__atomic_load_n (&gAsyncManaged[slot.index], __ATOMIC_ACQUIRE) && !__atomic_load_n (&w.done, __ATOMIC_ACQUIRE))
     return false;   // never rung through the engine (the error handler's own command): the poll path waits it
@@ -1781,7 +1774,9 @@ static bool hostAsyncWaitDirect (const UfsSlot &slot, uint64_t deadline, uint32_
   }
   *ocs = w.ocs;
   if (live) *live = w.live;
-  *result = w.status == kUfsAsyncOk ? kIOReturnSuccess : (w.status == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError);
+  const int status = w.status;
+  __atomic_store_n (&w.done, 0, __ATOMIC_RELEASE);
+  *result = status == kUfsAsyncOk ? kIOReturnSuccess : (status == kUfsAsyncTimeout ? kIOReturnTimeout : kIOReturnIOError);
   return true;
 }
 
