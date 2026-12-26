@@ -1201,6 +1201,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `tooling/k27/build-native-usbhost-standin.sh` | `c6b8af394547ea716b870a7108b642bf8531acfb4ca78d30f82267d409394db1` | `c6b8af394547ea716b870a7108b642bf8531acfb4ca78d30f82267d409394db1` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `tooling/k27/build-piano-rotated.sh` | `c97a819f131d05cb037d98033de34684ad324a1876390f90e26659bf86eeef62` | `2113a1b5b35f61a008c3e9b94bf908c1c3f0a4fcf5ae40fc7b04002d8671d130` | `public-main` | A | committed |
 | `tooling/k27/build-soft-metal-plugin.sh` | `b046af491584382fd7f371cb18c2b06a7436b3aa139f4b2b5bae4310712f716c` | `a36f36535fccaa927706e0868466cd7ad2f77e094ca40678a5ef1c35bc7673ae` | `public-main` | A | committed |
+| `tooling/k27/check-thermal-map.py` | `2d7ff4a195e248379fdc3b8f1d99b64fae35212ae056bc4fb26d94bd1f375dc0` | `26be815e5b87fc161280ef329cccc98c62e11d8ace1a16e3626decdab4db7c05` | `installer_img_feasibility` | A | committed |
 | `tooling/k27/cpu-reports.sh` | `4fb815c0daf3f61f958b4bd23a9d2b6f9088528d80ab458e91d02f2217cf3e9d` | `535a4c144d8bf9459f3594c2b8cebd52ab0773f4082b36401da8777188ecfb7c` | `public-main` | A | committed |
 | `tooling/k27/desk-dev-NetworkInterfaces.plist` | `e5c22d68218ca3151e42d6e3b2707ff7d6483340a4e31cbe10ddfb3f5745354c` | `be65dbcbfa17e106a5470efa229739b38f9b872622435653cd1fba8512c84d85` | `public-main` | A | committed |
 | `tooling/k27/desk-dev.sh` | `bd3a8f7382666bd93b4ffb75b0674a48fe3485dd60c4dfd092ad8805c8b6471e` | `3a26b55849715fa840af71cc279c13c7ae2a8c6afee36a6f466141761e177ebc` | `public-main` | A | committed |

@@ -13,55 +13,93 @@ import subprocess
 import sys
 
 
-def parse(dts):
-    lines = dts.split('\n')
-    tsens = {}   # phandle -> (tm address, sensors)
-    for i, line in enumerate(lines):
-        if '"qcom,tsens-v2"' not in line:
+def _cells(value):
+    if not isinstance(value, str):
+        return []
+    out = []
+    for grp in re.findall(r'<([^>]*)>', value):
+        for tok in grp.split():
+            if re.fullmatch(r'(?:0[xX][0-9a-fA-F]+|[0-9]+)', tok):
+                out.append(int(tok, 0))
+    return out
+
+
+def _tree(dts):
+    root = {'name': '/', 'props': {}, 'children': []}
+    stack = [root]
+    for raw in dts.split('\n'):
+        s = raw.strip()
+        if not s or s.startswith('/dts-v1/') or s.startswith('//') or s.startswith('/memreserve/'):
             continue
-        block = []
-        for l in lines[i:i + 12]:
-            block.append(l)
-            if l.strip() == '};':
-                break
-        text = '\n'.join(block)
-        reg = re.search(r'reg = <0x00 (0x[0-9a-f]+) ', text)
-        count = re.search(r'#qcom,sensors = <(0x[0-9a-f]+)>', text)
-        ph = re.search(r'phandle = <(0x[0-9a-f]+)>', text)
-        if reg and count and ph:
-            tsens[ph.group(1)] = (int(reg.group(1), 16), int(count.group(1), 16))
-    zones = {}   # (tm, sensor) -> dict
-    start = next(i for i, l in enumerate(lines) if l.strip() == 'thermal-zones {')
-    depth, zone, trip = 0, None, None
-    for line in lines[start:]:
-        s = line.strip()
         if s.endswith('{'):
-            depth += 1
             name = s[:-1].strip()
-            if depth == 2:
-                zone = {'name': name[:-len('-thermal')] if name.endswith('-thermal') else name, 'trips': []}
-            elif depth == 4 and zone is not None:
-                trip = {}
+            if ':' in name and not name.startswith('/'):
+                name = name.split(':', 1)[1].strip()
+            node = {'name': name, 'props': {}, 'children': []}
+            stack[-1]['children'].append(node)
+            stack.append(node)
         elif s.startswith('}'):
-            if depth == 4 and trip is not None and 'temperature' in trip:
-                zone['trips'].append(trip)
-            trip = None if depth == 4 else trip
-            if depth == 2 and zone.get('sensor'):
-                zones[zone['sensor']] = zone
-            depth -= 1
-            if depth == 0:
-                break
-        elif zone is not None:
-            m = re.match(r'thermal-sensors = <(0x[0-9a-f]+) (0x[0-9a-f]+)>;', s)
-            if m and m.group(1) in tsens:
-                zone['sensor'] = (tsens[m.group(1)][0], int(m.group(2), 16))
-            for key, pattern in (('temperature', r'temperature = <(0x[0-9a-f]+)>;'), ('hysteresis', r'hysteresis = <(0x[0-9a-f]+)>;')):
-                m = re.match(pattern, s)
-                if m and trip is not None:
-                    trip[key] = int(m.group(1), 16)
-            m = re.match(r'type = "(\w+)";', s)
-            if m and trip is not None:
-                trip['type'] = m.group(1)
+            if len(stack) > 1:
+                stack.pop()
+        elif s.endswith(';'):
+            body = s[:-1]
+            if '=' in body:
+                key, value = body.split('=', 1)
+                stack[-1]['props'][key.strip()] = value.strip()
+            else:
+                stack[-1]['props'][body.strip()] = True
+    return root
+
+
+def _walk(node):
+    yield node
+    for child in node['children']:
+        yield from _walk(child)
+
+
+def parse(dts):
+    root = _tree(dts)
+    tsens = {}   # int phandle -> (tm address, sensors)
+    for node in _walk(root):
+        props = node['props']
+        compat = props.get('compatible', '')
+        if not isinstance(compat, str) or '"qcom,tsens-v2"' not in compat:
+            continue
+        reg = _cells(props.get('reg', ''))
+        count = _cells(props.get('#qcom,sensors', ''))
+        ph = _cells(props.get('phandle', '')) or _cells(props.get('linux,phandle', ''))
+        if reg and count and ph:
+            tm = ((reg[0] << 32) | reg[1]) if len(reg) >= 2 else reg[0]
+            tsens[ph[0]] = (tm, count[0])
+
+    zones = {}   # (tm, sensor) -> dict
+    for tz_node in (n for n in _walk(root) if n['name'] == 'thermal-zones'):
+        for znode in tz_node['children']:
+            ts = _cells(znode['props'].get('thermal-sensors', ''))
+            if len(ts) < 2 or ts[0] not in tsens:
+                continue
+            zname = znode['name']
+            if zname.endswith('-thermal'):
+                zname = zname[:-len('-thermal')]
+            trips = []
+            for sub in znode['children']:
+                if sub['name'] != 'trips':
+                    continue
+                for tnode in sub['children']:
+                    tp = tnode['props']
+                    trip = {}
+                    temp = _cells(tp.get('temperature', ''))
+                    if temp:
+                        trip['temperature'] = temp[0]
+                    hyst = _cells(tp.get('hysteresis', ''))
+                    if hyst:
+                        trip['hysteresis'] = hyst[0]
+                    tmatch = re.search(r'"(\w+)"', tp.get('type', '')) if isinstance(tp.get('type'), str) else None
+                    if tmatch:
+                        trip['type'] = tmatch.group(1)
+                    if 'temperature' in trip:
+                        trips.append(trip)
+            zones[(tsens[ts[0]][0], ts[1])] = {'name': zname, 'trips': trips}
     return tsens, zones
 
 

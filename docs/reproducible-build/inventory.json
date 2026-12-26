@@ -3204,6 +3204,14 @@
       "status": "committed"
     },
     {
+      "path": "tooling/k27/check-thermal-map.py",
+      "old_sha256": "2d7ff4a195e248379fdc3b8f1d99b64fae35212ae056bc4fb26d94bd1f375dc0",
+      "new_sha256": "26be815e5b87fc161280ef329cccc98c62e11d8ace1a16e3626decdab4db7c05",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
       "path": "tooling/k27/cpu-reports.sh",
       "old_sha256": "4fb815c0daf3f61f958b4bd23a9d2b6f9088528d80ab458e91d02f2217cf3e9d",
       "new_sha256": "535a4c144d8bf9459f3594c2b8cebd52ab0773f4082b36401da8777188ecfb7c",
