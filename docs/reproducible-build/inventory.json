@@ -18,7 +18,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "21ca0588c5cc3884390059533d64ed637dbd2227e150a0542666cfcbe5f21dc8",
+      "new_sha256": "35b1c8f3b64169b1db514cc3824eb59579734570239e593860892ab4d10e4058",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1662,7 +1662,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "21ca0588c5cc3884390059533d64ed637dbd2227e150a0542666cfcbe5f21dc8",
+      "new_sha256": "35b1c8f3b64169b1db514cc3824eb59579734570239e593860892ab4d10e4058",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"

@@ -650,7 +650,8 @@ jobs:
             done
             exit 1
           fi
-          make -C firmware/selector LLVM="/usr/lib/llvm-20/bin"
+          make -C firmware/selector OUT="$PWD/out/selector" LLVM="/usr/lib/llvm-20/bin"
+          test -f out/selector/selector.bin
           EOF
           if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
             cat "$LOG"
