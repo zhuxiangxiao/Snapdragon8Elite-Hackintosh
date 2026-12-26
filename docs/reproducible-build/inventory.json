@@ -18,7 +18,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "e1debe173d9ccf9f4a3466b5d0b18442341c0d2ffef961702efbd6af12f3cccb",
+      "new_sha256": "6bcf3c59df2d3611584b1a439ed4cc4d29c78cb52396061488348753372fc124",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1662,7 +1662,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "e1debe173d9ccf9f4a3466b5d0b18442341c0d2ffef961702efbd6af12f3cccb",
+      "new_sha256": "6bcf3c59df2d3611584b1a439ed4cc4d29c78cb52396061488348753372fc124",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -2815,6 +2815,14 @@
       "path": "tooling/camera/fetch-ubuntu-camera-sources.sh",
       "old_sha256": "4978ff1ba6aa4027ad5202814de693a7b06e3a6f4f8c8a1d2d93a7170d0c5bcf",
       "new_sha256": "29b932ad579fadf2e7b915f8e71e0ed41f9241a2446e452e05e987e53f4e785b",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/cdsp-npu/build.sh",
+      "old_sha256": "0caf8306af23409f9a32a6768f18b750c806261715b6883e0d58de7315e162b3",
+      "new_sha256": "5fe3e1e1ad917b798f3ea0afda15a7bbcaff75e6b6c827ede1a2fdb74959261f",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"

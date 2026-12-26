@@ -1008,7 +1008,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `.agents/skills/piano-linux-build/SKILL.md` | `8585c7bb30b475476b08c0fb36dc27f9d4ca21633f8ee3c166d82998fcc3896d` | `7fcedfdff7977b29a6d75303e1839febc1a3f92dda4080fbf1abc0fcfd20f9f8` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `.github/workflows/build-artifacts.yml` | `a4ede25ee0008d6bb18e5db686987c7ad1f682cd706181b07bacd0728105e1f6` | `f9d6419cf42d79a4659a9a384682876cb21f59221c80fe8a4a03b8e8c7972338` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
 | `.github/workflows/build-container.yml` | `null` (new) | `2ba237de218a06066c1b6f1fb1290488fb5195ccc5606fb6b193bf9924bbdbc4` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
-| `.github/workflows/build-installer.yml` | `null` (new) | `e1debe173d9ccf9f4a3466b5d0b18442341c0d2ffef961702efbd6af12f3cccb` | `installer_img_feasibility` | A | committed |
+| `.github/workflows/build-installer.yml` | `null` (new) | `6bcf3c59df2d3611584b1a439ed4cc4d29c78cb52396061488348753372fc124` | `installer_img_feasibility` | A | committed |
 | `AGENTS.md` | `e413b908f3e41983254e8817c244c14a661e8e3752d502a51b5e3e85de99eef0` | `2b97b16c6d83ba8732a1d95c734f182a1c111ce4d8dea563f1acf37174f585d9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `ARCHITECTURE.md` | `ad4d38084990bed9f4b9e388d6242ab40de7aaeb928f0d8f7caf058cf6aba2fd` | `ec25cb521022cfcd6b0090af93b4e1b35671d58338c6f9e39513e3151214a1a9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `CLAUDE.md` | `75089cbe47759eb35cc730db7adf9c7c4385ff8b1a60b8a429f8f547d735d39f` | `c83fdb02f0fb9c4de0bed9ea5d35ec72be2893cbf5d0ff816db9c500c6deadc3` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
@@ -1153,6 +1153,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `tooling/bootimg/build-ram-images.py` | `43d3023b47acabcb17387dadb297e81c42b134967a84fce911f1cd92709c8f23` | `a6de45cbbe62a675bbddf1e4fa364eea4c244b558667f1725b9903f152765f6c` | `installer_img_feasibility` | A | committed |
 | `tooling/camera/extension/PianoCameraExtension.m` | `8e42b2f8d4e387346fc97a5df9af5dff6ad69abd57bd6ebbc0df72d26e8f9158` | `df9360bddf9fa7b82526c895d6be99b73185a0b5af503df3909fcd475e20218c` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `tooling/camera/fetch-ubuntu-camera-sources.sh` | `4978ff1ba6aa4027ad5202814de693a7b06e3a6f4f8c8a1d2d93a7170d0c5bcf` | `29b932ad579fadf2e7b915f8e71e0ed41f9241a2446e452e05e987e53f4e785b` | `installer_img_feasibility` | A | committed |
+| `tooling/cdsp-npu/build.sh` | `0caf8306af23409f9a32a6768f18b750c806261715b6883e0d58de7315e162b3` | `5fe3e1e1ad917b798f3ea0afda15a7bbcaff75e6b6c827ede1a2fdb74959261f` | `installer_img_feasibility` | A | committed |
 | `tooling/ci/build-kexts.sh` | `76c1fce720666d02595ce9595d6de2c9e50648942b7f07df2e718637422181ab` | `05cd38e695966fa00cdfb75b4951b2659abd5a393a92c894436d67d11a7d91ec` | `public-main` | A | committed |
 | `tooling/ci/release-assets.sh` | `b1cf008d63a8ae4d3090a4b1a1366c4fa479014413c5d87390f6816dc5e38f4c` | `5d0a09cd98ea934c387901ad850ed162aef6f3cd9b729401d456fc9271323a7d` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `tooling/firmware/build-fd.sh` | `5a78111066ad65c760ecc31bdb4022cbce27608f25f0fe0cbb744fef99439f95` | `98d6a7a79fa60a098b990f88d33a5967b36a475dd82165cdd019c00a80b12ddd` | `public-main` | A | committed |

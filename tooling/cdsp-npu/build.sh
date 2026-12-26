@@ -34,7 +34,7 @@ if [[ -z "${HEXAGON_BIN:-}" ]]; then
 fi
 [[ -x "$HEXAGON_BIN/clang" ]] || { echo "Error: Hexagon clang not found in $HEXAGON_BIN (set HEXAGON_BIN to its directory)" >&2; exit 1; }
 [[ -d "$SDK" ]] || { echo "Set MACOS_SDK to the extracted macOS SDK" >&2; exit 1; }
-DARWIN=(-target arm64-apple-macos14.0 -isysroot "$SDK" --ld-path="$LLD_BIN/ld64.lld" -O2)
+DARWIN=(-target arm64-apple-macos14.0 -isysroot "$SDK" -fuse-ld=lld --ld-path="$LLD_BIN/ld64.lld" -O2)
 CC=("$LLVM_BIN/clang" "${DARWIN[@]}")
 CXX=("$LLVM_BIN/clang++" "${DARWIN[@]}" -nostdinc++ -isystem "$SDK/usr/include/c++/v1")
 IOKIT=(-framework CoreFoundation -framework IOKit)

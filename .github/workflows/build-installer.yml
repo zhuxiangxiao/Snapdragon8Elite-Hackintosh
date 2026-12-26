@@ -739,7 +739,7 @@ jobs:
           export RUST_TARGET_DIR="$RUNNER_TEMP/build-rust-target"
           bash metal-v2/build-bundle-f1-a830-debian.sh
           bash tooling/native/piano-status/build-piano-status.sh
-          bash tooling/cdsp-npu/build.sh out/cdsp-npu
+          LLVM_BIN=/usr/lib/llvm-20/bin bash tooling/cdsp-npu/build.sh out/cdsp-npu
           python3 tooling/camera/extension/build-linux-camera.py "$RUNNER_TEMP/camera-linux" --with-tools
           python3 - <<'PY'
           import importlib.util, os, shutil, subprocess, tomllib, urllib.request, zipfile, hashlib
