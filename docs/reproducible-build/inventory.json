@@ -3204,9 +3204,25 @@
       "status": "committed"
     },
     {
+      "path": "tooling/k27/check-adc-map.py",
+      "old_sha256": "1d7c7f7b22b4862e3e7dfa595c6b871b95adb10e8d4fad2a6fab11a9659cc714",
+      "new_sha256": "333b8b0500bee193a47c70c52c4d7e650b5997239337561b120766ccce19e391",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
       "path": "tooling/k27/check-thermal-map.py",
       "old_sha256": "2d7ff4a195e248379fdc3b8f1d99b64fae35212ae056bc4fb26d94bd1f375dc0",
-      "new_sha256": "26be815e5b87fc161280ef329cccc98c62e11d8ace1a16e3626decdab4db7c05",
+      "new_sha256": "ceef297ae4bb1ff9e309a65c47851347508d9b40022b19274f48b78b999283a7",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
+      "path": "tooling/k27/check-tsens-irq.py",
+      "old_sha256": "0598cdeeda18812e359774ac818b336fc46935dac8d4673e6588672e318a44c5",
+      "new_sha256": "6e363e14730cbd33afacbe553a2624f6a2e1daf5dd0c2833a0a3b82365204aba",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"

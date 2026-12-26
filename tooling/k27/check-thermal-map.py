@@ -6,48 +6,57 @@
 
 For every qcom,tsens-v2 node: its TM address and #qcom,sensors; for every thermal zone on one of them (thermal-sensors = <&tsens N>):
 the zone's name (minus "-thermal"), its passive trip and hysteresis, its hot and critical trips, all against the map's row for that
-controller and sensor. Exit 1 on any difference (the DT is decompiled with dtc; nothing is written).
+controller and sensor. Exit 1 on any difference (reads the binary FDT directly; nothing is written).
 """
-import re
-import subprocess
+from pathlib import Path
+import struct
 import sys
 
 
-def _cells(value):
-    if not isinstance(value, str):
+def _u32s(raw):
+    if not raw:
         return []
-    out = []
-    for grp in re.findall(r'<([^>]*)>', value):
-        for tok in grp.split():
-            if re.fullmatch(r'(?:0[xX][0-9a-fA-F]+|[0-9]+)', tok):
-                out.append(int(tok, 0))
-    return out
+    n = len(raw) // 4
+    return list(struct.unpack(f'>{n}I', raw[:n * 4]))
 
 
-def _tree(dts):
-    root = {'name': '/', 'props': {}, 'children': []}
-    stack = [root]
-    for raw in dts.split('\n'):
-        s = raw.strip()
-        if not s or s.startswith('/dts-v1/') or s.startswith('//') or s.startswith('/memreserve/'):
-            continue
-        if s.endswith('{'):
-            name = s[:-1].strip()
-            if ':' in name and not name.startswith('/'):
-                name = name.split(':', 1)[1].strip()
-            node = {'name': name, 'props': {}, 'children': []}
-            stack[-1]['children'].append(node)
-            stack.append(node)
-        elif s.startswith('}'):
-            if len(stack) > 1:
-                stack.pop()
-        elif s.endswith(';'):
-            body = s[:-1]
-            if '=' in body:
-                key, value = body.split('=', 1)
-                stack[-1]['props'][key.strip()] = value.strip()
+def _strings(raw):
+    return [s.decode('utf-8', 'replace') for s in raw.rstrip(b'\x00').split(b'\x00')] if raw else []
+
+
+def _read_fdt(data):
+    magic, total, structure, strings = struct.unpack_from('>4I', data)
+    if magic != 0xd00dfeed or total > len(data):
+        raise ValueError('not a flattened device tree')
+    at, stack, root = structure, [], None
+    while at < len(data):
+        token = struct.unpack_from('>I', data, at)[0]
+        at += 4
+        if token == 1:
+            end = data.index(b'\x00', at)
+            name = data[at:end].decode('utf-8', 'replace')
+            at = (end + 4) & ~3
+            node = {'name': name or '/', 'props': {}, 'children': []}
+            if stack:
+                stack[-1]['children'].append(node)
             else:
-                stack[-1]['props'][body.strip()] = True
+                root = node
+            stack.append(node)
+        elif token == 2:
+            stack.pop()
+        elif token == 3:
+            size, offset = struct.unpack_from('>II', data, at)
+            at += 8
+            k_end = data.index(b'\x00', strings + offset)
+            key = data[strings + offset:k_end].decode('utf-8', 'replace')
+            stack[-1]['props'][key] = data[at:at + size]
+            at = (at + size + 3) & ~3
+        elif token == 4:
+            continue
+        elif token == 9:
+            return root
+        else:
+            raise ValueError(f'bad FDT token {token}')
     return root
 
 
@@ -57,17 +66,16 @@ def _walk(node):
         yield from _walk(child)
 
 
-def parse(dts):
-    root = _tree(dts)
+def parse(data):
+    root = _read_fdt(data)
     tsens = {}   # int phandle -> (tm address, sensors)
     for node in _walk(root):
         props = node['props']
-        compat = props.get('compatible', '')
-        if not isinstance(compat, str) or '"qcom,tsens-v2"' not in compat:
+        if 'qcom,tsens-v2' not in _strings(props.get('compatible', b'')):
             continue
-        reg = _cells(props.get('reg', ''))
-        count = _cells(props.get('#qcom,sensors', ''))
-        ph = _cells(props.get('phandle', '')) or _cells(props.get('linux,phandle', ''))
+        reg = _u32s(props.get('reg', b''))
+        count = _u32s(props.get('#qcom,sensors', b''))
+        ph = _u32s(props.get('phandle', b'')) or _u32s(props.get('linux,phandle', b''))
         if reg and count and ph:
             tm = ((reg[0] << 32) | reg[1]) if len(reg) >= 2 else reg[0]
             tsens[ph[0]] = (tm, count[0])
@@ -75,7 +83,7 @@ def parse(dts):
     zones = {}   # (tm, sensor) -> dict
     for tz_node in (n for n in _walk(root) if n['name'] == 'thermal-zones'):
         for znode in tz_node['children']:
-            ts = _cells(znode['props'].get('thermal-sensors', ''))
+            ts = _u32s(znode['props'].get('thermal-sensors', b''))
             if len(ts) < 2 or ts[0] not in tsens:
                 continue
             zname = znode['name']
@@ -88,15 +96,15 @@ def parse(dts):
                 for tnode in sub['children']:
                     tp = tnode['props']
                     trip = {}
-                    temp = _cells(tp.get('temperature', ''))
+                    temp = _u32s(tp.get('temperature', b''))
                     if temp:
                         trip['temperature'] = temp[0]
-                    hyst = _cells(tp.get('hysteresis', ''))
+                    hyst = _u32s(tp.get('hysteresis', b''))
                     if hyst:
                         trip['hysteresis'] = hyst[0]
-                    tmatch = re.search(r'"(\w+)"', tp.get('type', '')) if isinstance(tp.get('type'), str) else None
-                    if tmatch:
-                        trip['type'] = tmatch.group(1)
+                    ttype = _strings(tp.get('type', b''))
+                    if ttype and ttype[0]:
+                        trip['type'] = ttype[0]
                     if 'temperature' in trip:
                         trips.append(trip)
             zones[(tsens[ts[0]][0], ts[1])] = {'name': zname, 'trips': trips}
@@ -106,8 +114,7 @@ def parse(dts):
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
-    dts = subprocess.run(['dtc', '-q', '-I', 'dtb', '-O', 'dts', sys.argv[1]], check=True, capture_output=True, text=True).stdout
-    tsens, zones = parse(dts)
+    tsens, zones = parse(Path(sys.argv[1]).read_bytes())
     rows = {}
     for line in open(sys.argv[2]):
         tm, count, sensor, name, passive, hyst, hot, critical = line.split()

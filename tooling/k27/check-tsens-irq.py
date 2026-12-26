@@ -7,55 +7,75 @@
 For every qcom,tsens-v2 node: its TM address, interrupt-names "uplow" then "critical", interrupts <0 SPI 4> each (GIC SPI, level
 high), and the interrupt parent it inherits (its own interrupt-parent or its nearest ancestor's) being the arm,gic-v3 node; the map's
 row for that TM address must name the same two SPIs. Also prints, for information, which PDC pin each uplow SPI is the output of
-(qcom,pdc-ranges): the line passes through the PDC, which nothing here programs. Exit 1 on any difference (the DT is decompiled
-with dtc; nothing is written).
+(qcom,pdc-ranges): the line passes through the PDC, which nothing here programs. Exit 1 on any difference (reads the binary FDT
+directly; nothing is written).
 """
-import re
-import subprocess
+from pathlib import Path
+import struct
 import sys
 
 
-def parse(dts):
-    """The DTS as a list of nodes: (path, properties dict of raw values, parent index)."""
-    nodes, stack = [], []
-    for raw in dts.split('\n'):
-        line = raw.strip()
-        if not line or line.startswith('/dts-v1/') or line.startswith('//'):
-            continue
-        if line.endswith('{'):
-            name = line[:-1].strip()
-            name = name.split(':', 1)[1].strip() if ':' in name and not name.startswith('/') else name
+def _u32s(raw):
+    if not raw:
+        return []
+    n = len(raw) // 4
+    return list(struct.unpack(f'>{n}I', raw[:n * 4]))
+
+
+def _strings(raw):
+    return [s.decode('utf-8', 'replace') for s in raw.rstrip(b'\x00').split(b'\x00')] if raw else []
+
+
+def _read_fdt(data):
+    magic, total, structure, strings = struct.unpack_from('>4I', data)
+    if magic != 0xd00dfeed or total > len(data):
+        raise ValueError('not a flattened device tree')
+    nodes = []
+    stack = []
+    at = structure
+    while at < len(data):
+        token = struct.unpack_from('>I', data, at)[0]
+        at += 4
+        if token == 1:
+            end = data.index(b'\x00', at)
+            name = data[at:end].decode('utf-8', 'replace')
+            at = (end + 4) & ~3
             parent = stack[-1] if stack else None
-            path = '/' if name == '/' else (nodes[parent][0].rstrip('/') + '/' + name if parent is not None else name)
+            path = '/' if parent is None else (nodes[parent][0].rstrip('/') + '/' + name)
             nodes.append((path, {}, parent))
             stack.append(len(nodes) - 1)
-        elif line.startswith('};'):
+        elif token == 2:
             if stack:
                 stack.pop()
-        elif stack:
-            m = re.match(r'([^\s=]+)\s*=\s*(.*);$', line)
-            if m:
-                nodes[stack[-1]][1][m.group(1)] = m.group(2)
-            elif line.endswith(';'):
-                nodes[stack[-1]][1][line[:-1]] = ''
+        elif token == 3:
+            size, offset = struct.unpack_from('>II', data, at)
+            at += 8
+            k_end = data.index(b'\x00', strings + offset)
+            key = data[strings + offset:k_end].decode('utf-8', 'replace')
+            nodes[stack[-1]][1][key] = data[at:at + size]
+            at = (at + size + 3) & ~3
+        elif token == 4:
+            continue
+        elif token == 9:
+            break
+        else:
+            raise ValueError(f'bad FDT token {token}')
     return nodes
-
-
-def cells(value):
-    return [int(x, 16) for x in re.findall(r'0x[0-9a-f]+', value)]
-
-
-def strings(value):
-    return re.findall(r'"([^"]*)"', value)
 
 
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
-    dts = subprocess.run(['dtc', '-q', '-I', 'dtb', '-O', 'dts', sys.argv[1]], check=True, capture_output=True, text=True).stdout
-    nodes = parse(dts)
-    gic = [cells(p['phandle'])[0] for _, p, _ in nodes if '"arm,gic-v3"' in p.get('compatible', '') and 'phandle' in p]
-    pdc = [cells(p['qcom,pdc-ranges']) for _, p, _ in nodes if 'qcom,pdc-ranges' in p]
+    nodes = _read_fdt(Path(sys.argv[1]).read_bytes())
+    gic = []
+    pdc = []
+    for _, p, _ in nodes:
+        if 'arm,gic-v3' in _strings(p.get('compatible', b'')):
+            ph = _u32s(p.get('phandle', b'')) or _u32s(p.get('linux,phandle', b''))
+            if ph:
+                gic.append(ph[0])
+        if 'qcom,pdc-ranges' in p:
+            pdc.append(_u32s(p['qcom,pdc-ranges']))
     rows = {}
     for line in open(sys.argv[2]):
         tm, uplow, critical = line.split()
@@ -64,15 +84,18 @@ def main():
     if len(gic) != 1:
         errors.append(f'{len(gic)} arm,gic-v3 nodes with a phandle')
     for i, (path, props, parent) in enumerate(nodes):
-        if '"qcom,tsens-v2"' not in props.get('compatible', ''):
+        if 'qcom,tsens-v2' not in _strings(props.get('compatible', b'')):
             continue
-        tm = cells(props.get('reg', ''))[1] if len(cells(props.get('reg', ''))) > 1 else None
-        names = strings(props.get('interrupt-names', ''))
-        irqs = cells(props.get('interrupts', ''))
+        regs = _u32s(props.get('reg', b''))
+        tm = regs[1] if len(regs) > 1 else None
+        names = _strings(props.get('interrupt-names', b''))
+        irqs = _u32s(props.get('interrupts', b''))
         j, ip = i, None
         while j is not None and ip is None:
             if 'interrupt-parent' in nodes[j][1]:
-                ip = cells(nodes[j][1]['interrupt-parent'])[0]
+                vals = _u32s(nodes[j][1]['interrupt-parent'])
+                if vals:
+                    ip = vals[0]
             j = nodes[j][2]
         where = f'{path} (TM {tm:#x})' if tm is not None else path
         if tm not in rows:
