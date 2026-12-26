@@ -2804,6 +2804,14 @@
       "status": "committed"
     },
     {
+      "path": "tooling/camera/fetch-ubuntu-camera-sources.sh",
+      "old_sha256": "4978ff1ba6aa4027ad5202814de693a7b06e3a6f4f8c8a1d2d93a7170d0c5bcf",
+      "new_sha256": "29b932ad579fadf2e7b915f8e71e0ed41f9241a2446e452e05e987e53f4e785b",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
       "path": "tooling/ci/build-kexts.sh",
       "old_sha256": "76c1fce720666d02595ce9595d6de2c9e50648942b7f07df2e718637422181ab",
       "new_sha256": "05cd38e695966fa00cdfb75b4951b2659abd5a393a92c894436d67d11a7d91ec",

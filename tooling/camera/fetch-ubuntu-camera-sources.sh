@@ -45,6 +45,30 @@ drivers/media/platform/qcom/camss/camss-vfe-gen4.c 9213846876cc5781fd4c39f620aca
 EOF
 )
 CHECK=0; [ "${1:-}" = --check ] && CHECK=1
+_TMP_REPO=
+trap 'rm -rf "${_TMP_REPO:-}"' EXIT
+if [ "$CHECK" = 0 ] && [ -z "${PIANO_UBUNTU_KERNEL:-}" ]; then
+  need_fetch=0
+  PATHS=()
+  while read -r path want; do
+    [ -n "$path" ] || continue
+    PATHS+=("$path")
+    [ -f "$OUT/$path" ] || need_fetch=1
+  done <<< "$FILES"
+  if [ "$need_fetch" = 1 ] && command -v git >/dev/null 2>&1; then
+    _TMP_REPO=$(mktemp -d)
+    if git init -q "$_TMP_REPO" && \
+       git -C "$_TMP_REPO" remote add origin "https://github.com/$REPO.git" && \
+       git -C "$_TMP_REPO" sparse-checkout init --no-cone && \
+       git -C "$_TMP_REPO" sparse-checkout set "${PATHS[@]}" && \
+       git -C "$_TMP_REPO" fetch -q --filter=blob:none --depth 1 origin "$COMMIT" && \
+       git -C "$_TMP_REPO" checkout -q FETCH_HEAD; then
+      PIANO_UBUNTU_KERNEL=$_TMP_REPO
+    else
+      echo "fetch-ubuntu-camera-sources: sparse git fetch failed, falling back to per-file curl" >&2
+    fi
+  fi
+fi
 bad=0
 while read -r path want; do
   [ -n "$path" ] || continue
@@ -54,7 +78,7 @@ while read -r path want; do
     if [ -n "${PIANO_UBUNTU_KERNEL:-}" ]; then
       cp "$PIANO_UBUNTU_KERNEL/$path" "$dest.part"
     else
-      curl -fsS --retry 5 --retry-delay 2 --retry-all-errors -m 120 -o "$dest.part" "https://raw.githubusercontent.com/$REPO/$COMMIT/$path"
+      curl -fsS --retry 8 --retry-delay 3 --retry-all-errors -m 120 -o "$dest.part" "https://raw.githubusercontent.com/$REPO/$COMMIT/$path"
     fi
     mv "$dest.part" "$dest"
   fi
