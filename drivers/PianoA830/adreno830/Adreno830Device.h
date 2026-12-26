@@ -85,7 +85,11 @@ static inline uint32_t adreno830_read32(const Adreno830Mmio *window,uint32_t off
 static inline void adreno830_write32(const Adreno830Mmio *window,uint32_t offset,uint32_t value)
 {
     *reinterpret_cast<volatile uint32_t *>(window->base+offset)=value;
+#if defined(__aarch64__) || defined(__arm64__)
     __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
 }
 
 /* ---- What S0-S2 established, for the modules that run later ------------------------------------------------------ */

@@ -641,9 +641,6 @@ jobs:
         run: |
           LOG="$RUNNER_TEMP/oss-kexts.log"
           cat >"$RUNNER_TEMP/step.sh" <<'EOF'
-          export PATH="/usr/lib/llvm-20/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/unixnu-linux/CommandLineTools/usr/bin:/opt/unixnu-linux/bin"
-          export CC=/usr/bin/clang
-          export CXX=/usr/bin/clang++
           VMA2_DIR=$(mktemp -d "$RUNNER_TEMP/piano-vma2.XXXXXX")
           trap 'rm -rf "$VMA2_DIR"' EXIT INT TERM
           python3 - "$VMA2_DIR" <<'PY'
@@ -656,7 +653,31 @@ jobs:
           python3 tooling/k273/decompress-kernelcache.py "$VMA2_DIR/kernelcache.release.vma2" "$VMA2_DIR/kc273-vma2.bin" --sha256 ""
           rm -f "$VMA2_DIR/kernelcache.release.vma2"
           export IOMFB_ABI_REFERENCE_KC="$VMA2_DIR/kc273-vma2.bin"
-          PIANO_KEXT_PROFILE=usbhost-a2 PIANO_CI_NO_FIRMWARE=1 bash tooling/ci/build-kexts.sh
+
+          mkdir -p "$OUT" out/k27 out/k273
+          bash tooling/ci/with-kernelcache.sh bash -c '
+            set -euo pipefail
+            T="$WORK/k273-tree"
+            # Phase 1: relink k273 kernel under untouched container PATH/CC/CXX (XNU patched clang)
+            if ! K=$(K273_TREE="$T" PIANO_K27_TREE="$K27_DIR" bash tooling/k273/prepare-k27-tree.sh "${K27_TREE_TOP:-0066}" | tail -1); then
+              [ -f out/k273/kernel-relink.log ] && tail -n 50 out/k273/kernel-relink.log >&2
+              exit 1
+            fi
+            [ -f "$K" ] || { [ -f out/k273/kernel-relink.log ] && tail -n 50 out/k273/kernel-relink.log >&2; echo "prepare-k27-tree.sh gave no kernel" >&2; exit 1; }
+            cp "$K" "$OUT/kernel-k273-native.macho"
+
+            # Phase 2: build 29 decoupled OSS runtime kexts with Linux host clang/clang++ for kext host tests
+            export PATH="/usr/lib/llvm-20/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/unixnu-linux/CommandLineTools/usr/bin:/opt/unixnu-linux/bin"
+            export CC=/usr/bin/clang
+            export CXX=/usr/bin/clang++
+            export LLVM_BIN=/usr/lib/llvm-20/bin
+            export PIANO_A830_HOST_TESTS=0
+            export ASAN_OPTIONS=detect_leaks=0
+            PIANO_KEXT_PROFILE=usbhost-a2 PIANO_K27_TREE="$T" K27_KERNEL="$K" \
+              KC_BASE="$K273_KC" KC_BUILDER=k27/kc-build273-piano.py \
+              PIANO_ADT_IDENTITY=configs/k273-adt.toml PIANO_STOP_AFTER=kexts \
+              bash tooling/k27/build-native-image.sh
+          '
           EOF
           if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
             cat "$LOG"

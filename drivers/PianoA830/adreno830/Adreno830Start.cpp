@@ -501,6 +501,14 @@ bool traceHere()
     return !__atomic_load_n(&traceQuiet,__ATOMIC_RELAXED);
 }
 void traceSink(const char *line) {boot_progress_trace(line);}
+static inline void a830HostSafeDsbSy()
+{
+#if defined(__aarch64__) || defined(__arm64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano: the board's synchronous trace (piano-gpu-trace=3, board/PianoA830.cpp) prints the lines the sink took here, after the
  * tracer's lock is given back (interrupts as the caller had them) and before the access is made. Weak no-op without a board. */
@@ -960,7 +968,7 @@ void scmWake(void *,const void *event) {os().wake(event);}
 /* GPU registers by dword (NativeAdrenoRingIo, A830CpIo, NativeAdrenoTimeIo). */
 int dwordWrite(void *,uint32_t reg,uint32_t value) {return writeDword(reg,value)?0:1;}
 int dwordRead(void *,uint32_t reg,uint32_t *value) {return readDword(reg,value)?0:1;}
-int dwordBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory");return 0;}
+int dwordBarrier(void *) {a830HostSafeDsbSy();return 0;}
 int ahbFenceStatus(void *,int clear,uint32_t *status)
 {
     if(!readDword(A8XX_GMUAO_AHB_FENCE_STATUS,status))return 1;
@@ -1131,7 +1139,7 @@ void powerWinWrite(void *,uint8_t window,uint32_t offset,uint32_t value)
     const unsigned id=powerWindow(window);
     if(mapped(id) && uint64_t(offset)+4<=g830.win[id].bytes)wr(id,offset,value);
 }
-void powerWinBarrier(void *) {__asm__ volatile("dsb sy" ::: "memory");}
+void powerWinBarrier(void *) {a830HostSafeDsbSy();}
 /* A830PowerEnv from the kernel services. */
 uint64_t envNowNs(void *) {return nowUs()*1000;}
 void envSleepUs(void *,uint32_t us) {os().sleep_us(us);}
@@ -1741,7 +1749,7 @@ IOReturn stageFirmware(Adreno830Device *d,Adreno830Failure *f)
                          const_cast<void *>(memptrs.cpu),size_t(memptrs.bytes),memptrs.iova))!=kIOReturnSuccess)
         return refuse(f,A830S4StepBuffers,A830ReasonArgument,ring.iova,r,0,r);
     memset(const_cast<void *>(pwrup.cpu),0,size_t(pwrup.bytes));
-    __asm__ volatile("dsb sy" ::: "memory");
+    a830HostSafeDsbSy();
     return kIOReturnSuccess;
 }
 
@@ -2255,7 +2263,7 @@ bool tierProbe(uint64_t pa,unsigned run,void *cookie)
     const uint32_t value=0xa8300000u | (run<<12) | uint32_t((pa>>12)&0x1ff);
     auto *word=reinterpret_cast<volatile uint32_t *>(view->getAddress());
     *word=~value;
-    __asm__ volatile("dsb sy":::"memory");
+    a830HostSafeDsbSy();
     (void)probeFaults(nullptr,nullptr);
 
     uint64_t handle=0;
@@ -2280,7 +2288,7 @@ bool tierProbe(uint64_t pa,unsigned run,void *cookie)
         if(result && (fence || d.ring.poisoned()))
             quiesced=d.recovery.recover(A830FaultSelfTest,pa)==kIOReturnSuccess;
         if(!result) {
-            __asm__ volatile("dsb sy":::"memory");
+            a830HostSafeDsbSy();
             viewWord=*word;
         }
     }
@@ -2653,7 +2661,7 @@ IOReturn opCpStart(void *,uint32_t fence,uint16_t *step)
     volatile uint32_t *memptrs=static_cast<volatile uint32_t *>(const_cast<void *>(g830.buffers[GpuBufferMemptrs].cpu));
     __atomic_store_n(&memptrs[3],fence,__ATOMIC_RELEASE);
     __atomic_store_n(&memptrs[1],fence,__ATOMIC_RELEASE);
-    __asm__ volatile("dsb sy" ::: "memory");
+    a830HostSafeDsbSy();
     g830.fence.wakeAll();
     return scope.end(kIOReturnSuccess);
 }

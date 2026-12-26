@@ -18,7 +18,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "03a6103bd35548fe869d97c373b9e133fc8311ee838501ec7323bdea646de8a1",
+      "new_sha256": "bf4507d261a697cd1ddeec2585cc4668b7494902ee2f336631d6c88cb73d15c8",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1662,7 +1662,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "03a6103bd35548fe869d97c373b9e133fc8311ee838501ec7323bdea646de8a1",
+      "new_sha256": "bf4507d261a697cd1ddeec2585cc4668b7494902ee2f336631d6c88cb73d15c8",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -2006,7 +2006,7 @@
     {
       "path": "drivers/PianoA830/adreno830/Adreno830Start.cpp",
       "old_sha256": "bb088e98f943d27d8b3748620db44713490782261b90949616fbc9f55dc1a9d1",
-      "new_sha256": "9b62337282af9218fac6c01d68596ac85f8b8203f0cecbd46ff92a2beb34e890",
+      "new_sha256": "36d57224d31504b2237482e553736dd69a52adda99f9798a75b95b8b6066a7f2",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
