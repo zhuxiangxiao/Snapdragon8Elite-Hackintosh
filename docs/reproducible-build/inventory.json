@@ -2204,6 +2204,14 @@
       "status": "committed"
     },
     {
+      "path": "drivers/PianoDpu/tests/dpu_cursor_yield_host.cpp",
+      "old_sha256": "ea99a94e962487e4a028619166ffd7a184eb80b85a7b557fc08285496f8f0c6b",
+      "new_sha256": "018e2ba65301c41d7d77fd45d86e10af57fcc09d2b9f6edaafb688c0f884dbaa",
+      "source": "installer_img_feasibility",
+      "class": "A",
+      "status": "committed"
+    },
+    {
       "path": "drivers/PianoKeyboard/PianoKeyboard.cpp",
       "old_sha256": "d8aad954fdb1c73f50111619e9d299221f880613fbf3e8af1e0d81ba9d2ff23e",
       "new_sha256": "f267548546d41bb008612a94f0af4bb8e09123b6810f2727f9db5dee234eaa00",

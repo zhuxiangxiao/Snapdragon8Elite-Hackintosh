@@ -147,7 +147,9 @@ void testConcurrentFlipAndDpStress() {
     assert(c.computeReservedFetch(2u, true, kDefaultCursorPipeMask) == 0u);
     c.commitDpSsppMask((1u << kDefaultCursorPipeIndex) | (1u << kDefaultSecondaryDpPipe), wake);
     assert(c.dpHoldsCursorPipe());
-    assert(!c.flipCanUseHwCursor());
+    // flipCanUseHwCursor() mutates single-writer flipClaiming and is flip-thread-only;
+    // flipThread itself asserts !dpHoldsCursorPipe() whenever flipCanUseHwCursor() succeeds.
+    assert(c.isYieldRequested());
 
     // Downgrade to 1-pipe, then disconnect.
     c.commitDpSsppMask(1u << kDefaultSecondaryDpPipe, wake);
