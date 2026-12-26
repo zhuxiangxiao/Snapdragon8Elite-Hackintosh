@@ -6,8 +6,17 @@
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
+if (exec </dev/console >/dev/console) 2>/dev/null; then
+    exec </dev/console >/dev/console 2>&1
+else
+    exec </dev/null >/dev/null 2>&1
+fi
+
 log() {
     printf '[piano-init] %s\n' "$*" >/dev/kmsg 2>/dev/null || true
+    if [ -d /run/piano ]; then
+        printf '[piano-init] %s\n' "$*" >>/run/piano/init.log 2>/dev/null || true
+    fi
     printf '[piano-init] %s\n' "$*"
 }
 
@@ -86,7 +95,7 @@ wait_ucsi_partner() {
 setup_usb_acm() {
     udc=""
     i=0
-    while [ "$i" -lt 50 ]; do
+    while [ "$i" -lt 100 ]; do
         for d in /sys/class/udc/*; do
             if [ -e "$d" ]; then
                 udc=${d##*/}
@@ -102,8 +111,6 @@ setup_usb_acm() {
         return 0
     fi
 
-    wait_ucsi_partner || log "UCSI partner not reported yet; proceeding with gadget bind"
-
     g=/sys/kernel/config/usb_gadget/piano
     mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions/acm.gs0"
     printf '0x18d1' >"$g/idVendor"
@@ -113,17 +120,63 @@ setup_usb_acm() {
     printf 'Piano Installer ACM' >"$g/strings/0x409/product"
     printf 'piano-installer' >"$g/strings/0x409/serialnumber"
     printf 'CDC ACM' >"$g/configs/c.1/strings/0x409/configuration"
+    printf '900' >"$g/configs/c.1/MaxPower"
     ln -sf "$g/functions/acm.gs0" "$g/configs/c.1/acm.gs0"
     printf '%s' "$udc" >"$g/UDC"
     log "bound ConfigFS CDC-ACM gadget to UDC $udc (/dev/ttyGS0)"
 
-    if [ -x /boot/installer/server ] && [ -c /dev/ttyGS0 ]; then
-        /boot/installer/server --device /dev/ttyGS0 &
-        echo "$!" >/run/piano/server.pid
-    elif command -v piano-server >/dev/null 2>&1 && [ -c /dev/ttyGS0 ]; then
-        piano-server --device /dev/ttyGS0 &
-        echo "$!" >/run/piano/server.pid
+    (
+        j=0
+        while [ "$j" -lt 50 ]; do
+            [ -c /dev/ttyGS0 ] && break
+            sleep 0.1
+            j=$((j + 1))
+        done
+        if [ -c /dev/ttyGS0 ]; then
+            if [ -x /boot/installer/server ]; then
+                /boot/installer/server --device /dev/ttyGS0 >>/run/piano/server.log 2>&1 || true
+            elif command -v piano-server >/dev/null 2>&1; then
+                piano-server --device /dev/ttyGS0 >>/run/piano/server.log 2>&1 || true
+            fi
+            while :; do
+                getty -L -n -l /bin/sh ttyGS0 115200 vt100 >/dev/null 2>&1 || sleep 1
+            done
+        else
+            log "WARN: /dev/ttyGS0 did not appear after UDC bind"
+        fi
+    ) &
+    echo "$!" >/run/piano/server.pid
+}
+
+prepare_display() {
+    i=0
+    while [ "$i" -lt 80 ]; do
+        [ -e /dev/dri/card0 ] && break
+        [ -e /dev/fb0 ] && break
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ -w /sys/class/graphics/fb0/blank ]; then
+        printf '0' >/sys/class/graphics/fb0/blank 2>/dev/null || true
     fi
+    for bl in /sys/class/backlight/*; do
+        [ -d "$bl" ] || continue
+        if [ -w "$bl/bl_power" ]; then
+            printf '0' >"$bl/bl_power" 2>/dev/null || true
+        fi
+        if [ -r "$bl/max_brightness" ] && [ -w "$bl/brightness" ]; then
+            maxb=$(cat "$bl/max_brightness" 2>/dev/null || printf '0')
+            case "$maxb" in
+                ''|*[!0-9]*) maxb=0 ;;
+            esac
+            if [ "$maxb" -gt 0 ]; then
+                target=$((maxb * 70 / 100))
+                [ "$target" -gt 0 ] || target=1
+                printf '%s' "$target" >"$bl/brightness" 2>/dev/null || true
+                log "backlight $bl set to $target/$maxb"
+            fi
+        fi
+    done
 }
 
 load_modules() {
@@ -194,13 +247,14 @@ start_installer_ui() {
     fi
 
     if [ -n "$ui_bin" ]; then
+        log "launching $ui_bin --backend drm"
         if [ -x "$setup_bin" ]; then
-            "$ui_bin" --backend drm --ipc-cmd "$setup_bin $setup_args" || log "piano-installer-ui exited ($?)"
+            "$ui_bin" --backend drm --ipc-cmd "$setup_bin $setup_args" >>/run/piano/ui.log 2>&1 || log "piano-installer-ui exited ($?)"
         else
-            "$ui_bin" --backend drm || log "piano-installer-ui exited ($?)"
+            "$ui_bin" --backend drm >>/run/piano/ui.log 2>&1 || log "piano-installer-ui exited ($?)"
         fi
     elif [ -x "$setup_bin" ]; then
-        "$setup_bin" $setup_args || log "piano-setup exited ($?)"
+        "$setup_bin" $setup_args >>/run/piano/ui.log 2>&1 || log "piano-setup exited ($?)"
     fi
 }
 
@@ -212,10 +266,17 @@ main() {
     setup_usb_acm
     extract_stock_assets
     start_touch_daemon
+    prepare_display
     start_installer_ui
 
-    log "installer UI exited; dropping to recovery shell"
-    exec /bin/sh
+    log "installer UI exited; dropping to recovery shell loop"
+    while :; do
+        if command -v cttyhack >/dev/null 2>&1; then
+            setsid cttyhack /bin/sh || sleep 5
+        else
+            sleep 60
+        fi
+    done
 }
 
 main "$@"

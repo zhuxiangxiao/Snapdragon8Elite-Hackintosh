@@ -89,6 +89,60 @@ def handle_request(req: dict, device_helper: Path, net_helper: Path, run_dir: Pa
     if cmd == "iomem_spans":
         return {"ok": True, "spans": read_iomem_high_spans()}
 
+    if cmd == "diag":
+        def _read_tail(p: Path, max_lines: int = 80) -> str:
+            if not p.is_file():
+                return ""
+            try:
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                return "\n".join(lines[-max_lines:])
+            except OSError as exc:
+                return f"<error: {exc}>"
+
+        def _list_dir(p: Path, pattern: str | None = None) -> list[str]:
+            if not p.is_dir():
+                return []
+            try:
+                entries = sorted(e.name for e in p.iterdir() if not pattern or e.name.startswith(pattern))
+                return entries
+            except OSError:
+                return []
+
+        uname_str = " ".join(os.uname()) if hasattr(os, "uname") else ""
+        cmdline = ""
+        cmdline_p = Path("/proc/cmdline")
+        if cmdline_p.is_file():
+            try:
+                cmdline = cmdline_p.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pass
+        dmesg_tail = ""
+        try:
+            rc, out = _run_helper(["dmesg"])
+            if rc == 0 and out:
+                dmesg_tail = "\n".join(out.splitlines()[-80:])
+        except OSError:
+            pass
+
+        return {
+            "ok": True,
+            "uname": uname_str,
+            "cmdline": cmdline,
+            "logs": {
+                "init.log": _read_tail(run_dir / "init.log"),
+                "ui.log": _read_tail(run_dir / "ui.log"),
+                "server.log": _read_tail(run_dir / "server.log"),
+            },
+            "devices": {
+                "dri": _list_dir(Path("/dev/dri")),
+                "fb": _list_dir(Path("/dev"), "fb"),
+                "input": _list_dir(Path("/dev/input")),
+                "backlight": _list_dir(Path("/sys/class/backlight")),
+                "sda": _list_dir(Path("/dev"), "sda"),
+            },
+            "dmesg_tail": dmesg_tail,
+        }
+
     return {"ok": False, "error": f"unknown command: {cmd!r}"}
 
 

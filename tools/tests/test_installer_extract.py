@@ -285,6 +285,7 @@ def make_synthetic_thp_ini(vendor_id: int = 26) -> str:
 def build_synthetic_rootfs(root: Path) -> None:
     for rel in (
         "init",
+        "bin/sh",
         "usr/sbin/sgdisk",
         "usr/sbin/mkfs.fat",
         "usr/sbin/mkfs.apfs",
@@ -588,6 +589,41 @@ class TestInstallerBuildGates(unittest.TestCase):
             self.assertIn("ipsw", res_missing["missing"])
             (rootfs / "usr/local/bin/ipsw").write_bytes(b"ipsw")
 
+            # Missing /bin/sh rejected
+            (rootfs / "bin/sh").unlink()
+            res_nosh = installer_build.probe_rootfs(rootfs)
+            self.assertFalse(res_nosh["ok"])
+            self.assertIn("/bin/sh", res_nosh["missing"])
+            (rootfs / "bin/sh").write_bytes(b"#!/bin/sh\necho ok\n")
+            (rootfs / "bin/sh").chmod(0o755)
+
+            # Minimal 64-bit LE ELF with missing PT_INTERP and DT_NEEDED rejected
+            elf = bytearray(4096)
+            elf[0:4] = b"\x7fELF"
+            elf[4] = 2  # ELFCLASS64
+            elf[5] = 1  # ELFDATA2LSB
+            struct.pack_into("<HHIQQQIHHHHHH", elf, 16, 3, 183, 1, 0, 64, 0, 0, 64, 56, 3, 0, 0, 0)
+            interp_b = b"/lib/ld-linux-aarch64.so.1\x00"
+            strtab_b = b"\x00libmissing.so.99\x00"
+            dyn_b = struct.pack("<qQ", 5, 0x300) + struct.pack("<qQ", 1, 1) + struct.pack("<qQ", 0, 0)
+            elf[0x200:0x200 + len(interp_b)] = interp_b
+            elf[0x300:0x300 + len(strtab_b)] = strtab_b
+            elf[0x400:0x400 + len(dyn_b)] = dyn_b
+            # PT_LOAD (covering entire file at vaddr==offset)
+            struct.pack_into("<IIQQQQQQ", elf, 64, 1, 5, 0, 0, 0, len(elf), len(elf), 4096)
+            # PT_INTERP
+            struct.pack_into("<IIQQQQQQ", elf, 64 + 56, 3, 4, 0x200, 0x200, 0x200, len(interp_b), len(interp_b), 1)
+            # PT_DYNAMIC
+            struct.pack_into("<IIQQQQQQ", elf, 64 + 112, 2, 6, 0x400, 0x400, 0x400, len(dyn_b), len(dyn_b), 8)
+            elf_p = rootfs / "usr/bin/dyn-test"
+            elf_p.write_bytes(elf)
+            elf_p.chmod(0o755)
+            res_elf = installer_build.probe_rootfs(rootfs)
+            self.assertFalse(res_elf["ok"])
+            self.assertTrue(any("ld-linux-aarch64.so.1" in m for m in res_elf["missing"]), res_elf["missing"])
+            self.assertTrue(any("libmissing.so.99" in m for m in res_elf["missing"]), res_elf["missing"])
+            elf_p.unlink()
+
             # Broken piano-setup copy in /usr/local/bin (not resolving to /tooling/installer/piano-setup) rejected
             setup_link = rootfs / "usr/local/bin/piano-setup"
             setup_link.unlink()
@@ -877,6 +913,22 @@ class TestSelfImageAndRuntimeScripts(unittest.TestCase):
         reply = json.loads(out_buf.getvalue().strip())
         self.assertTrue(reply["ok"])
         self.assertEqual(reply["service"], "piano-installer-acm")
+
+        # Verify read-only diag command returns logs/devices/cmdline/uname
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            (run_dir / "init.log").write_text("[piano-init] boot ok\n", encoding="utf-8")
+            in_diag = io.StringIO(json.dumps({"cmd": "diag"}) + "\n")
+            out_diag = io.StringIO()
+            rc_d = acm_server.serve_streams(
+                in_diag, out_diag, BOOT_INSTALLER / "device", BOOT_INSTALLER / "piano-net", run_dir, once=True
+            )
+            self.assertEqual(rc_d, 0)
+            diag_rep = json.loads(out_diag.getvalue().strip())
+            self.assertTrue(diag_rep["ok"])
+            self.assertIn("boot ok", diag_rep["logs"]["init.log"])
+            self.assertIn("dri", diag_rep["devices"])
+            self.assertIn("fb", diag_rep["devices"])
 
 
 if __name__ == "__main__":

@@ -18,7 +18,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "71cc63dcd6164e6d5ec57f4cdf739208de359897b4cdbb71f21b9b01be878865",
+      "new_sha256": "fc67ba63a7f5cfaa22d97ddfa959342b73f85ad807f9b11d53fe5559d971d6d6",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1382,7 +1382,7 @@
     {
       "path": "boot/installer/init",
       "old_sha256": null,
-      "new_sha256": "fc3a49d734f72152f441a8ca62a1882a7f3970a43a6d96629c004484dcb295d2",
+      "new_sha256": "47cecb85be6695c85177f677c370390be84850c5609923fa15675154956361f3",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1390,7 +1390,7 @@
     {
       "path": "boot/installer/ui/main.c",
       "old_sha256": null,
-      "new_sha256": "cd91841b28f4d10dce96d0344679604ee89043427344982b4803719533eb8f40",
+      "new_sha256": "4a84a5a90fcd98187aef613af2ed6b7667f364459cdaacea13b2874add114366",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1454,7 +1454,7 @@
     {
       "path": "tools/installer-build",
       "old_sha256": null,
-      "new_sha256": "487e8683af24845c034d369b87f7210fe750282b25afda7ebb31a2f9a658b7ff",
+      "new_sha256": "36df6b8ba50f664aba8a17a040a114d2d10c02ca882a2d6749cfed313d460ae4",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1662,7 +1662,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "71cc63dcd6164e6d5ec57f4cdf739208de359897b4cdbb71f21b9b01be878865",
+      "new_sha256": "fc67ba63a7f5cfaa22d97ddfa959342b73f85ad807f9b11d53fe5559d971d6d6",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1718,7 +1718,7 @@
     {
       "path": "boot/installer/init",
       "old_sha256": null,
-      "new_sha256": "fc3a49d734f72152f441a8ca62a1882a7f3970a43a6d96629c004484dcb295d2",
+      "new_sha256": "47cecb85be6695c85177f677c370390be84850c5609923fa15675154956361f3",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1742,7 +1742,7 @@
     {
       "path": "boot/installer/server",
       "old_sha256": null,
-      "new_sha256": "f11e3f9f19f88e5a2277772c9a54d608d61a4269d7acf38a2ddb861de9b51a69",
+      "new_sha256": "80cf20e63446c17fadab6729c90cef35f877b429cdd1e0471dad4a46db70a207",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1774,7 +1774,7 @@
     {
       "path": "boot/installer/ui/main.c",
       "old_sha256": null,
-      "new_sha256": "cd91841b28f4d10dce96d0344679604ee89043427344982b4803719533eb8f40",
+      "new_sha256": "4a84a5a90fcd98187aef613af2ed6b7667f364459cdaacea13b2874add114366",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -3790,7 +3790,7 @@
     {
       "path": "tools/installer-build",
       "old_sha256": null,
-      "new_sha256": "487e8683af24845c034d369b87f7210fe750282b25afda7ebb31a2f9a658b7ff",
+      "new_sha256": "36df6b8ba50f664aba8a17a040a114d2d10c02ca882a2d6749cfed313d460ae4",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -3870,7 +3870,7 @@
     {
       "path": "tools/tests/test_installer_extract.py",
       "old_sha256": null,
-      "new_sha256": "c1703793b7a861a6d67262a95368cec25d9c8a78c25d47cdc281cb3ad935fe43",
+      "new_sha256": "c1a51221facd172d8a0a10173f582924367b1e81e310c3c3bf7c8d6cc78ba11d",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"

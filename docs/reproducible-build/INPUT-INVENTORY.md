@@ -1008,21 +1008,21 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `.agents/skills/piano-linux-build/SKILL.md` | `8585c7bb30b475476b08c0fb36dc27f9d4ca21633f8ee3c166d82998fcc3896d` | `7fcedfdff7977b29a6d75303e1839febc1a3f92dda4080fbf1abc0fcfd20f9f8` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `.github/workflows/build-artifacts.yml` | `a4ede25ee0008d6bb18e5db686987c7ad1f682cd706181b07bacd0728105e1f6` | `f9d6419cf42d79a4659a9a384682876cb21f59221c80fe8a4a03b8e8c7972338` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
 | `.github/workflows/build-container.yml` | `null` (new) | `2ba237de218a06066c1b6f1fb1290488fb5195ccc5606fb6b193bf9924bbdbc4` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
-| `.github/workflows/build-installer.yml` | `null` (new) | `71cc63dcd6164e6d5ec57f4cdf739208de359897b4cdbb71f21b9b01be878865` | `installer_img_feasibility` | A | committed |
+| `.github/workflows/build-installer.yml` | `null` (new) | `fc67ba63a7f5cfaa22d97ddfa959342b73f85ad807f9b11d53fe5559d971d6d6` | `installer_img_feasibility` | A | committed |
 | `AGENTS.md` | `e413b908f3e41983254e8817c244c14a661e8e3752d502a51b5e3e85de99eef0` | `2b97b16c6d83ba8732a1d95c734f182a1c111ce4d8dea563f1acf37174f585d9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `ARCHITECTURE.md` | `ad4d38084990bed9f4b9e388d6242ab40de7aaeb928f0d8f7caf058cf6aba2fd` | `ec25cb521022cfcd6b0090af93b4e1b35671d58338c6f9e39513e3151214a1a9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `CLAUDE.md` | `75089cbe47759eb35cc730db7adf9c7c4385ff8b1a60b8a429f8f547d735d39f` | `c83fdb02f0fb9c4de0bed9ea5d35ec72be2893cbf5d0ff816db9c500c6deadc3` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `README.md` | `ccb81f5be72408b49e3fc841df0b73fe07c686785e68e1b031a47356ccecbf46` | `f1fe0da10ec9005da956b9ac0ebe5226d25ee0f295dacbde3ab4b5021c60a0c6` | `feat/linux-build-and-ci` | A | committed |
 | `boot/installer/device` | `null` (new) | `d6e1bc0d6a7655f8a5025a7e7ea653c1841f4bc3a7ee1367ff73c8e30313db8a` | `installer_img_feasibility` | A | committed |
 | `boot/installer/extract-stock.py` | `null` (new) | `3b333575573a9fe9d7811f6b19c0e34c20c268f6ee8a5603d8db67c28f4fac72` | `installer_img_feasibility` | A | committed |
-| `boot/installer/init` | `null` (new) | `fc3a49d734f72152f441a8ca62a1882a7f3970a43a6d96629c004484dcb295d2` | `installer_img_feasibility` | A | committed |
+| `boot/installer/init` | `null` (new) | `47cecb85be6695c85177f677c370390be84850c5609923fa15675154956361f3` | `installer_img_feasibility` | A | committed |
 | `boot/installer/piano-net` | `null` (new) | `8e1efeaac73675e4c6fab21ffc3b47f1fd78c3e8a00a9099a4a3735c7f595507` | `installer_img_feasibility` | A | committed |
 | `boot/installer/piano-self-image` | `null` (new) | `919a46a929a0cc4734e2569cf8326e5b4da8c9d184bacdf0eeb1d58d081c9ed1` | `installer_img_feasibility` | A | committed |
-| `boot/installer/server` | `null` (new) | `f11e3f9f19f88e5a2277772c9a54d608d61a4269d7acf38a2ddb861de9b51a69` | `installer_img_feasibility` | A | committed |
+| `boot/installer/server` | `null` (new) | `80cf20e63446c17fadab6729c90cef35f877b429cdd1e0471dad4a46db70a207` | `installer_img_feasibility` | A | committed |
 | `boot/installer/ui/README.md` | `null` (new) | `040cf03383990b1074c0186686488fe649fd5417f66111f8e2a0e3a6dc988564` | `installer_img_feasibility` | A | committed |
 | `boot/installer/ui/build` | `null` (new) | `d1cd285cde593f617e9f1d2fb9ffb58ca3e5d21e017442e4ab80fbc86899bcf9` | `installer_img_feasibility` | A | committed |
 | `boot/installer/ui/lv_conf.h` | `null` (new) | `7c857db361e85d2b2912fb4da8015bb55610d4ff56672ffbbb3f7c8681bb31c4` | `installer_img_feasibility` | A | committed |
-| `boot/installer/ui/main.c` | `null` (new) | `cd91841b28f4d10dce96d0344679604ee89043427344982b4803719533eb8f40` | `installer_img_feasibility` | A | committed |
+| `boot/installer/ui/main.c` | `null` (new) | `4a84a5a90fcd98187aef613af2ed6b7667f364459cdaacea13b2874add114366` | `installer_img_feasibility` | A | committed |
 | `boot/installer/ui/ui.c` | `null` (new) | `426109ed7bbba7eca0187faee0e8de7240fcce82aed0d1cae849d128938295f7` | `installer_img_feasibility` | A | committed |
 | `boot/installer/ui/ui.h` | `null` (new) | `b215b8e43105b80521695507c80a974cccffc0936dc7dab7ae5f492951472bc4` | `installer_img_feasibility` | A | committed |
 | `configs/k27-adt.toml` | `cdeb5fe6caadffcd42a0ee710e2db2c233d7916cf4d07aab3f0c5ed9dce2ba56` | `fddbcf3ee36b2f66e081f1a6aa12f510348aaf8b4e911cbe72c642ad739661e8` | `public-main` | A | committed |
@@ -1274,7 +1274,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `tools/check-oss-parity.py` | `null` (new) | `1ff4e7bde74d669432df17cb0c524d71eff5846f0f1d26a4ac7bbbca4c9e5241` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `tools/doctor.sh` | `cf1d95c8ad75cae42db1f71ed940ebf25d1ad6eb37d75207c77c762357ea1a19` | `488c2e0350f056513d53000d27285b5b731c5a3bbcc9a25474bf9bf13802f202` | `public-main` | A | committed |
 | `tools/gen-identity.py` | `34972c5ac14c3788d975700a2589e3c1854028aca755e4123635f266b46af63f` | `2b14a158c8c9134bc95d1a029a8b4b897e117c348aea1b481d868e0e845b29d4` | `feat/linux-build-and-ci` | A | committed |
-| `tools/installer-build` | `null` (new) | `487e8683af24845c034d369b87f7210fe750282b25afda7ebb31a2f9a658b7ff` | `installer_img_feasibility` | A | committed |
+| `tools/installer-build` | `null` (new) | `36df6b8ba50f664aba8a17a040a114d2d10c02ca882a2d6749cfed313d460ae4` | `installer_img_feasibility` | A | committed |
 | `tools/installer-pack` | `null` (new) | `c4af6d7bddff5547ad28c6ea836dbdff9f09348e1a87946f30df01f6f7b632ed` | `installer_img_feasibility` | A | committed |
 | `tools/live-regression-probe.sh` | `5e8db3abe687efbed1cbbb7c12f63dbf4383c1b3c9fa4a649f332dd3f749ac87` | `05088f88ed3e816aa927c51ba7cdbf5edc6015f0fd679e59b7da05cd8fbfe25f` | `installer_img_feasibility` | A | committed |
 | `tools/repro-check.py` | `2e1252fd1fb957cbd2638120826ef53a917308f59f2b51b5b67d7272c6c0388e` | `277f8fc6842e01f57a090fa7c7d6bc2ac2cf2286bb07dda40dad97bc19dcc423` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
@@ -1284,7 +1284,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `tools/tests/test_gpu_camera_memory_invariants.py` | `65f52c8e287d415bfb3dbe0d210a1151fd8352815123cc45a4cca38a6cb7df45` | `06a588c42d0273efb003df9890b507d8f85b055a62078995fe7fac85c9ce2e32` | `public-main` | A | committed |
 | `tools/tests/test_identity_and_en0.py` | `a8c102a44b8ea834a64c158ade076e7e53f8d76fd192fc9e052e13ee8c6e65b3` | `31d080a52db905b7180056c6c7a2d7beb45d723aea8d857ca5e369809430a819` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_installer_boot_slot.py` | `null` (new) | `08628fe993f9f81c773637343cbe47f306b15b494967fa79c5a1815dd9f7f1b3` | `installer_img_feasibility` | A | committed |
-| `tools/tests/test_installer_extract.py` | `null` (new) | `c1703793b7a861a6d67262a95368cec25d9c8a78c25d47cdc281cb3ad935fe43` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_installer_extract.py` | `null` (new) | `c1a51221facd172d8a0a10173f582924367b1e81e310c3c3bf7c8d6cc78ba11d` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_installer_layout.py` | `null` (new) | `d407e1c869bed78ff4268c538fe2f479cc959a5edd6c50a9481a7ece488c9781` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_installer_m0_firmware.py` | `null` (new) | `b8908a32bddc212bb96d9740d6822d5203ce22c22513622b9f27b4be9782bea5` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_installer_m1_apfs.py` | `null` (new) | `355e4d7c7d609ee4ed3a48fff53cb69f6b2af390409b0c9a779d8b2bd3289dae` | `installer_img_feasibility` | A | committed |

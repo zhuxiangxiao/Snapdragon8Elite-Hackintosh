@@ -49,6 +49,7 @@ DTB_OFFSET = 0x01F00000
 
 REQUIRED_ROOTFS_ENTRIES = (
     "/init",
+    "/bin/sh",
     "sgdisk",
     "mkfs.fat",
     "mkfs.apfs",
@@ -212,6 +213,148 @@ def _verify_repo_entrypoint(rootfs_resolved: Path, entry: Path, *, require_setup
     return True
 
 
+def _resolve_in_rootfs(rootfs_resolved: Path, rel_path: str) -> Path | None:
+    """Resolve a path (absolute or relative) strictly inside rootfs_resolved without hitting host paths."""
+    cur = rel_path.lstrip("/")
+    for _ in range(16):
+        cand = rootfs_resolved / cur
+        try:
+            # Check lexically inside rootfs_resolved
+            norm = Path(os.path.normpath(str(cand)))
+        except OSError:
+            return None
+        if norm != rootfs_resolved and not norm.is_relative_to(rootfs_resolved):
+            return None
+        if norm.is_symlink():
+            target = os.readlink(norm)
+            if target.startswith("/"):
+                cur = target.lstrip("/")
+            else:
+                parent_rel = norm.parent.relative_to(rootfs_resolved)
+                cur = os.path.normpath(str(parent_rel / target)).lstrip("/")
+            continue
+        return norm if norm.is_file() else None
+    return None
+
+
+def _parse_elf64_deps(data: bytes) -> tuple[str | None, list[str]] | None:
+    """Return (pt_interp, dt_needed) for a 64-bit little-endian ELF, or None."""
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return None
+    e_phoff = struct.unpack_from("<Q", data, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    if e_phoff == 0 or e_phentsize < 56 or e_phoff + e_phnum * e_phentsize > len(data):
+        return None
+    interp: str | None = None
+    dyn_off = 0
+    dyn_sz = 0
+    loads: list[tuple[int, int, int]] = []
+    for i in range(e_phnum):
+        p_type, _p_flags, p_off, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = struct.unpack_from(
+            "<IIQQQQQQ", data, e_phoff + i * e_phentsize
+        )
+        if p_type == 1:
+            loads.append((p_vaddr, p_off, p_filesz))
+        elif p_type == 3 and p_off + p_filesz <= len(data):
+            interp = data[p_off : p_off + p_filesz].rstrip(b"\x00").decode("utf-8", errors="replace")
+        elif p_type == 2 and p_off + p_filesz <= len(data):
+            dyn_off, dyn_sz = p_off, p_filesz
+
+    def v2o(va: int) -> int | None:
+        for v, o, s in loads:
+            if v <= va < v + s:
+                return o + (va - v)
+        return None
+
+    needed: list[str] = []
+    if dyn_off and dyn_sz:
+        strtab_va: int | None = None
+        needed_offs: list[int] = []
+        for off in range(dyn_off, dyn_off + dyn_sz - 15, 16):
+            tag, val = struct.unpack_from("<qQ", data, off)
+            if tag == 0:
+                break
+            if tag == 1:
+                needed_offs.append(val)
+            elif tag == 5:
+                strtab_va = val
+        if strtab_va is not None:
+            so = v2o(strtab_va)
+            if so is not None:
+                for no in needed_offs:
+                    pos = so + no
+                    if 0 <= pos < len(data):
+                        end = data.find(b"\x00", pos)
+                        if end != -1:
+                            needed.append(data[pos:end].decode("utf-8", errors="replace"))
+    return interp, needed
+
+
+def _check_elf_deps(rootfs_resolved: Path, all_files: list[Path]) -> list[str]:
+    """Verify PT_INTERP and transitive DT_NEEDED sonames exist inside rootfs_resolved."""
+    lib_dirs = ("lib", "usr/lib", "lib/aarch64-linux-gnu", "usr/lib/aarch64-linux-gnu", "lib64")
+    missing: set[str] = set()
+    checked_sos: set[str] = set()
+    queue: list[str] = []
+
+    def find_soname(soname: str) -> Path | None:
+        for d in lib_dirs:
+            res = _resolve_in_rootfs(rootfs_resolved, f"{d}/{soname}")
+            if res is not None:
+                return res
+        return None
+
+    for path in all_files:
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(6)
+            if head != b"\x7fELF\x02\x01":
+                continue
+            data = path.read_bytes()
+        except OSError:
+            continue
+        parsed = _parse_elf64_deps(data)
+        if not parsed:
+            continue
+        interp, needed = parsed
+        if not interp:
+            continue
+        rel = "/" + path.relative_to(rootfs_resolved).as_posix()
+        if _resolve_in_rootfs(rootfs_resolved, interp) is None:
+            missing.add(f"ELF interp {interp} (needed by {rel})")
+        for soname in needed:
+            so_path = find_soname(soname)
+            if so_path is None:
+                missing.add(f"ELF lib {soname} (needed by {rel})")
+            elif soname not in checked_sos:
+                checked_sos.add(soname)
+                queue.append(soname)
+
+    # Transitive shared library check
+    while queue:
+        cur_so = queue.pop()
+        so_path = find_soname(cur_so)
+        if so_path is None:
+            continue
+        try:
+            parsed = _parse_elf64_deps(so_path.read_bytes())
+        except OSError:
+            continue
+        if not parsed:
+            continue
+        _, needed = parsed
+        for soname in needed:
+            if find_soname(soname) is None:
+                missing.add(f"ELF lib {soname} (needed by {cur_so})")
+            elif soname not in checked_sos:
+                checked_sos.add(soname)
+                queue.append(soname)
+
+    return sorted(missing)
+
+
 def probe_rootfs(rootfs_dir: Path) -> dict:
     """Scan staged rootfs for required executables/modules and reject bloat or blobs."""
     rootfs_dir = Path(rootfs_dir)
@@ -228,6 +371,13 @@ def probe_rootfs(rootfs_dir: Path) -> dict:
             p = rootfs_dir / "init"
             if p.is_file() or p.is_symlink():
                 found[req] = "/init"
+            else:
+                missing.append(req)
+            continue
+
+        if req == "/bin/sh":
+            if _resolve_in_rootfs(rootfs_resolved, "bin/sh") is not None:
+                found[req] = "/bin/sh"
             else:
                 missing.append(req)
             continue
@@ -286,6 +436,8 @@ def probe_rootfs(rootfs_dir: Path) -> dict:
                     prohibited_blobs.append(f"{rel} (private key material)")
             except OSError:
                 pass
+
+    missing.extend(_check_elf_deps(rootfs_resolved, [p.resolve() if not p.is_symlink() else p for p in all_files]))
 
     ok = not missing and not prohibited_bloat and not prohibited_blobs
     return {
@@ -429,7 +581,7 @@ def build_boot_img_v2(
     initramfs_compressed: bytes,
     dtb_bytes: bytes,
     out_path: Path,
-    cmdline: str = "console=tty0 earlycon root=/dev/ram0 rw",
+    cmdline: str = "rdinit=/init console=tty0 console=ttyMSM0,115200n8 log_buf_len=2M panic=15 msm.separate_gpu_kms=0",
     board: str = "piano-installer",
     rootfs_dir: Path | None = None,
 ) -> dict:
@@ -631,8 +783,74 @@ def stage_repo_runtime(rootfs_dir: Path, ui_bin: Path | None = None) -> None:
         shutil.copy2(chosen_ui, dst_ui)
         os.chmod(dst_ui, 0o755)
 
+    # Ensure /bin/busybox and standard BusyBox applets (including /bin/sh) exist.
+    usr_bb = rootfs_dir / "usr/bin/busybox"
+    bin_bb = rootfs_dir / "bin/busybox"
+    if usr_bb.is_file() or bin_bb.is_file():
+        bin_dir = rootfs_dir / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        if usr_bb.is_file() and not bin_bb.exists() and not bin_bb.is_symlink():
+            _stage_symlink("../usr/bin/busybox", bin_bb)
+        # Repair dangling bin/static-sh from Debian busybox-static
+        static_sh = bin_dir / "static-sh"
+        if static_sh.is_symlink() and not static_sh.exists():
+            _stage_symlink("busybox", static_sh)
+        bb_applets = (
+            "sh", "ash", "awk", "basename", "cat", "chmod", "chown", "cmp", "cp",
+            "cttyhack", "cut", "date", "dd", "df", "dirname", "dmesg", "echo",
+            "env", "expr", "false", "find", "free", "getty", "grep", "head",
+            "hexdump", "hostname", "id", "insmod", "ip", "kill", "killall",
+            "ln", "losetup", "ls", "lsmod", "md5sum", "mkdir", "mkfifo", "mknod",
+            "mktemp", "modprobe", "mount", "mountpoint", "mv", "nc", "od",
+            "pidof", "poweroff", "printf", "ps", "pwd", "readlink", "reboot",
+            "rm", "rmdir", "rmmod", "sed", "seq", "setsid", "sha256sum", "sleep",
+            "sort", "stat", "stty", "sync", "tail", "tee", "telnetd", "test",
+            "[", "touch", "tr", "true", "udhcpc", "udhcpd", "umount", "uname",
+            "uniq", "uptime", "wc", "wget", "which", "xargs", "xxd",
+        )
+        for applet in bb_applets:
+            ap_path = bin_dir / applet
+            if ap_path.is_file() and not ap_path.is_symlink():
+                continue
+            if not ap_path.exists() and not ap_path.is_symlink():
+                _stage_symlink("busybox", ap_path)
+            elif ap_path.is_symlink() and not ap_path.exists():
+                _stage_symlink("busybox", ap_path)
+
+    # Ensure /usr/bin/python3 symlink points to python3.12
+    py312 = rootfs_dir / "usr/bin/python3.12"
+    py3 = rootfs_dir / "usr/bin/python3"
+    if py312.is_file() and not py3.exists() and not py3.is_symlink():
+        _stage_symlink("python3.12", py3)
+
+    # Ensure /lib/ld-linux-aarch64.so.1 and /lib/aarch64-linux-gnu resolve for dynamic ELFs
+    ld_so = rootfs_dir / "usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+    if ld_so.is_file():
+        lib_dir = rootfs_dir / "lib"
+        lib_dir.mkdir(parents=True, exist_ok=True)
+        ld_link = lib_dir / "ld-linux-aarch64.so.1"
+        if not ld_link.exists() and not ld_link.is_symlink():
+            _stage_symlink("../usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", ld_link)
+        arch_lib_link = lib_dir / "aarch64-linux-gnu"
+        if not arch_lib_link.exists() and not arch_lib_link.is_symlink():
+            _stage_symlink("../usr/lib/aarch64-linux-gnu", arch_lib_link)
+
 
 def strip_python_bloat(rootfs_dir: Path, drop_dirs: list[str]) -> None:
+    for rel_drop in ("usr/share/doc", "usr/share/man", "usr/share/info", "usr/share/lintian", "usr/share/locale"):
+        target = rootfs_dir / rel_drop
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+    unused_so_globs = (
+        "_test*.so",
+        "_ctypes_test*.so",
+        "_xxtestfuzz*.so",
+        "ossaudiodev*.so",
+        "_curses*.so",
+        "_dbm*.so",
+        "_gdbm*.so",
+        "_tkinter*.so",
+    )
     for root, dirs, files in os.walk(rootfs_dir, topdown=True):
         p_root = Path(root)
         for d in list(dirs):
@@ -640,7 +858,7 @@ def strip_python_bloat(rootfs_dir: Path, drop_dirs: list[str]) -> None:
                 shutil.rmtree(p_root / d, ignore_errors=True)
                 dirs.remove(d)
         for fn in files:
-            if fn.endswith(".pyc"):
+            if fn.endswith(".pyc") or any(fnmatch.fnmatch(fn, g) for g in unused_so_globs):
                 (p_root / fn).unlink(missing_ok=True)
 
 
@@ -653,7 +871,10 @@ def main(argv=None) -> int:
     ap.add_argument("--dtb", type=Path, help="piano.dtb path")
     ap.add_argument("--initramfs", type=Path, help="optional prebuilt compressed initramfs cpio")
     ap.add_argument("--rootfs-dir", type=Path, help="staged rootfs directory to probe and pack")
-    ap.add_argument("--cmdline", default="console=tty0 earlycon root=/dev/ram0 rw")
+    ap.add_argument(
+        "--cmdline",
+        default="rdinit=/init console=tty0 console=ttyMSM0,115200n8 log_buf_len=2M panic=15 msm.separate_gpu_kms=0",
+    )
     ap.add_argument("--lock", type=Path, default=DEFAULT_LOCK, help="path to pins/installer.lock.toml")
     ap.add_argument("--allow-unpinned", action="store_true", help="allow empty sha256 fields in lockfile during dev")
     ap.add_argument("--dry-run", action="store_true", help="validate lockfile & inputs without writing installer.img")

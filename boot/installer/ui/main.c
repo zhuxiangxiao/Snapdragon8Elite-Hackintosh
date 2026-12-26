@@ -325,6 +325,7 @@ typedef struct {
     int      fb_fd;
     uint8_t *fb_map;
     size_t   fb_size;
+    uint32_t fb_pitch;
     int      ev_fds[16];
     int      ev_cnt;
     int      ev_max_x[16];
@@ -389,7 +390,7 @@ static void linux_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *p
     int32_t aw = area->x2 - area->x1 + 1;
     const uint32_t *src = (const uint32_t *)px_map;
     uint8_t *target = d->drm_map ? d->drm_map : d->fb_map;
-    uint32_t pitch = d->drm_map ? d->drm_pitch : (uint32_t)(d->width * 4);
+    uint32_t pitch = d->drm_map ? d->drm_pitch : (d->fb_pitch ? d->fb_pitch : (uint32_t)(d->width * 4));
     if (target) {
         for (int32_t y = area->y1; y <= area->y2; y++) {
             if (y >= 0 && y < d->height) {
@@ -413,9 +414,13 @@ static int linux_drm_init(disp_drv_t *d) {
     const char *cards[] = {"/dev/dri/card0", "/dev/dri/card1", NULL};
     for (int ci = 0; cards[ci]; ci++) {
         int fd = open(cards[ci], O_RDWR | O_CLOEXEC);
-        if (fd < 0) continue;
+        if (fd < 0) {
+            fprintf(stderr, "[ui-drm] open(%s) failed: %s\n", cards[ci], strerror(errno));
+            continue;
+        }
         struct drm_mode_card_res res = {0};
         if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0 || res.count_connectors == 0) {
+            fprintf(stderr, "[ui-drm] %s: GETRESOURCES failed or 0 connectors (errno=%d)\n", cards[ci], errno);
             close(fd);
             continue;
         }
@@ -426,6 +431,7 @@ static int linux_drm_init(disp_drv_t *d) {
         res.count_fbs = 0;
         res.count_encoders = 0;
         if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0) {
+            fprintf(stderr, "[ui-drm] %s: GETRESOURCES(2) failed: %s\n", cards[ci], strerror(errno));
             free(conns);
             free(crtcs);
             close(fd);
@@ -435,6 +441,8 @@ static int linux_drm_init(disp_drv_t *d) {
             struct drm_mode_get_connector conn = {0};
             conn.connector_id = conns[i];
             if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0) continue;
+            fprintf(stderr, "[ui-drm] %s: conn=%u status=%u modes=%u\n",
+                    cards[ci], conn.connector_id, conn.connection, conn.count_modes);
             if (conn.connection != 1 || conn.count_modes == 0) continue;
             struct drm_mode_modeinfo *modes = calloc(conn.count_modes, sizeof(*modes));
             conn.modes_ptr = (uint64_t)(uintptr_t)modes;
@@ -473,22 +481,33 @@ static int linux_drm_init(disp_drv_t *d) {
                                 crtc.count_connectors = 1;
                                 crtc.mode_valid = 1;
                                 crtc.mode = mode;
-                                ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
-                                d->drm_fd = fd;
-                                d->drm_fb_id = fcmd.fb_id;
-                                d->drm_handle = creq.handle;
-                                d->drm_map = map;
-                                d->drm_size = creq.size;
-                                d->drm_pitch = creq.pitch;
-                                d->width = mode.hdisplay;
-                                d->height = mode.vdisplay;
-                                free(modes);
-                                free(conns);
-                                free(crtcs);
-                                return 0;
+                                if (ioctl(fd, DRM_IOCTL_MODE_SETCRTC, &crtc) == 0) {
+                                    fprintf(stderr, "[ui-drm] %s: SETCRTC ok (%ux%u pitch=%u crtc=%u)\n",
+                                            cards[ci], mode.hdisplay, mode.vdisplay, creq.pitch, crtc.crtc_id);
+                                    d->drm_fd = fd;
+                                    d->drm_fb_id = fcmd.fb_id;
+                                    d->drm_crtc_id = crtc.crtc_id;
+                                    d->drm_conn_id = conns[i];
+                                    d->drm_handle = creq.handle;
+                                    d->drm_map = map;
+                                    d->drm_size = creq.size;
+                                    d->drm_pitch = creq.pitch;
+                                    d->width = mode.hdisplay;
+                                    d->height = mode.vdisplay;
+                                    free(modes);
+                                    free(conns);
+                                    free(crtcs);
+                                    return 0;
+                                }
+                                fprintf(stderr, "[ui-drm] %s: SETCRTC failed on conn=%u crtc=%u: %s\n",
+                                        cards[ci], conns[i], crtc.crtc_id, strerror(errno));
+                                munmap(map, creq.size);
                             }
                         }
+                        ioctl(fd, DRM_IOCTL_MODE_RMFB, &fcmd.fb_id);
                     }
+                    struct drm_mode_destroy_dumb dreq = { .handle = creq.handle };
+                    ioctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
                 }
             }
             free(modes);
@@ -500,19 +519,34 @@ static int linux_drm_init(disp_drv_t *d) {
     int fbfd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
     if (fbfd >= 0) {
         struct fb_var_screeninfo vinfo;
-        if (ioctl(fbfd, FBIOGET_VSCREENINFO, &vinfo) == 0 && vinfo.bits_per_pixel == 32) {
-            size_t sz = (size_t)vinfo.xres * vinfo.yres * 4;
+        struct fb_fix_screeninfo finfo;
+        memset(&vinfo, 0, sizeof(vinfo));
+        memset(&finfo, 0, sizeof(finfo));
+        if (ioctl(fbfd, FBIOGET_VSCREENINFO, &vinfo) == 0 &&
+            ioctl(fbfd, FBIOGET_FSCREENINFO, &finfo) == 0 &&
+            vinfo.bits_per_pixel == 32) {
+            uint32_t pitch = finfo.line_length ? finfo.line_length : (uint32_t)(vinfo.xres * 4);
+            size_t sz = finfo.smem_len ? (size_t)finfo.smem_len : (size_t)pitch * vinfo.yres;
             uint8_t *map = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fbfd, 0);
             if (map != MAP_FAILED) {
+                fprintf(stderr, "[ui-drm] /dev/fb0 fallback ok (%ux%u pitch=%u sz=%zu)\n",
+                        vinfo.xres, vinfo.yres, pitch, sz);
                 d->fb_fd = fbfd;
                 d->fb_map = map;
                 d->fb_size = sz;
+                d->fb_pitch = pitch;
                 d->width = (int)vinfo.xres;
                 d->height = (int)vinfo.yres;
                 return 0;
             }
+            fprintf(stderr, "[ui-drm] /dev/fb0 mmap failed: %s\n", strerror(errno));
+        } else {
+            fprintf(stderr, "[ui-drm] /dev/fb0 ioctl failed or bpp=%u != 32: %s\n",
+                    vinfo.bits_per_pixel, strerror(errno));
         }
         close(fbfd);
+    } else {
+        fprintf(stderr, "[ui-drm] open(/dev/fb0) failed: %s\n", strerror(errno));
     }
     return -1;
 }
