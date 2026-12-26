@@ -119,7 +119,12 @@ jobs:
           "$CXX" -std=c++20 -Wall -Wextra -Werror \
             -I drivers/PianoKeyboard drivers/PianoKeyboard/tests/keyboard_host.cpp -o "$RUNNER_TEMP/keyboard_host"
           "$RUNNER_TEMP/keyboard_host" --no-firmware
-          ASAN_OPTIONS=detect_leaks=0 python3 tooling/k27/run-a830-host-tests.py --no-firmware test_sha256 test_start
+          if ! ASAN_OPTIONS=detect_leaks=0 python3 tooling/k27/run-a830-host-tests.py --no-firmware test_sha256 test_start; then
+            for lf in out/native-kexts/PianoA830/host-tests/upstream.log out/native-kexts/PianoA830/host-tests/macos.log; do
+              [ -f "$lf" ] && { echo "=== $lf ==="; tail -n 50 "$lf"; }
+            done
+            exit 1
+          fi
           bash drivers/NativeUfs/tests/run-tests.sh
           python3 -IB tooling/switch/test-switch-safety.py
           python3 tooling/persist/test-partition-safety.py
@@ -364,7 +369,14 @@ jobs:
             # Build static arm64 piano-thp without libsystemd DBus dependency (no DBus daemon in initramfs)
             THP_DIR="$RUNNER_TEMP/mainline-src/device/piano-thp"
             THP_WORK="$RUNNER_TEMP/thp-build"
-            mkdir -p "$THP_WORK"
+            mkdir -p "$THP_WORK/systemd"
+            cat >"$THP_WORK/systemd/sd-bus.h" <<'H'
+          #pragma once
+          typedef struct sd_bus sd_bus;
+          typedef struct sd_bus_slot sd_bus_slot;
+          typedef struct sd_bus_message sd_bus_message;
+          typedef struct sd_bus_error sd_bus_error;
+          H
             cat >"$THP_WORK/pen_connection_nodbus.cpp" <<'CPP'
           #include "pen_connection.hpp"
           namespace nvt {
@@ -384,7 +396,7 @@ jobs:
               esac
             done
             aarch64-linux-gnu-g++ -O2 -std=c++20 -static \
-              -I"$THP_DIR/src" -I/usr/include \
+              -I"$THP_WORK" -I"$THP_DIR/src" -I/usr/include \
               "${THP_SRCS[@]}" "$THP_WORK/pen_connection_nodbus.cpp" \
               -o "$RUNNER_TEMP/piano-thp"
             aarch64-linux-gnu-strip --strip-unneeded "$RUNNER_TEMP/piano-thp"
@@ -629,6 +641,21 @@ jobs:
         run: |
           LOG="$RUNNER_TEMP/oss-kexts.log"
           cat >"$RUNNER_TEMP/step.sh" <<'EOF'
+          export PATH="/usr/lib/llvm-20/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/unixnu-linux/CommandLineTools/usr/bin:/opt/unixnu-linux/bin"
+          export CC=/usr/bin/clang
+          export CXX=/usr/bin/clang++
+          VMA2_DIR=$(mktemp -d "$RUNNER_TEMP/piano-vma2.XXXXXX")
+          trap 'rm -rf "$VMA2_DIR"' EXIT INT TERM
+          python3 - "$VMA2_DIR" <<'PY'
+          import importlib.util, pathlib, sys
+          spec = importlib.util.spec_from_file_location("ipsw_members", "tooling/k273/ipsw-members.py")
+          im = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(im)
+          im.fetch(im.Zip(im.URL), "kernelcache.release.vma2", pathlib.Path(sys.argv[1]))
+          PY
+          python3 tooling/k273/decompress-kernelcache.py "$VMA2_DIR/kernelcache.release.vma2" "$VMA2_DIR/kc273-vma2.bin" --sha256 ""
+          rm -f "$VMA2_DIR/kernelcache.release.vma2"
+          export IOMFB_ABI_REFERENCE_KC="$VMA2_DIR/kc273-vma2.bin"
           PIANO_KEXT_PROFILE=usbhost-a2 PIANO_CI_NO_FIRMWARE=1 bash tooling/ci/build-kexts.sh
           EOF
           if ! bash -euo pipefail "$RUNNER_TEMP/step.sh" >"$LOG" 2>&1; then
