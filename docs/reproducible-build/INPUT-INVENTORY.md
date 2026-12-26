@@ -1008,7 +1008,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `.agents/skills/piano-linux-build/SKILL.md` | `8585c7bb30b475476b08c0fb36dc27f9d4ca21633f8ee3c166d82998fcc3896d` | `7fcedfdff7977b29a6d75303e1839febc1a3f92dda4080fbf1abc0fcfd20f9f8` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `.github/workflows/build-artifacts.yml` | `a4ede25ee0008d6bb18e5db686987c7ad1f682cd706181b07bacd0728105e1f6` | `f9d6419cf42d79a4659a9a384682876cb21f59221c80fe8a4a03b8e8c7972338` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
 | `.github/workflows/build-container.yml` | `null` (new) | `2ba237de218a06066c1b6f1fb1290488fb5195ccc5606fb6b193bf9924bbdbc4` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
-| `.github/workflows/build-installer.yml` | `null` (new) | `9602255bab82177bb8d72c7a991c11ff5aee90ea757810da0dffc739b6f34e74` | `installer_img_feasibility` | A | committed |
+| `.github/workflows/build-installer.yml` | `null` (new) | `5be2cd012979674a8f6f7d6c5e3b66ad483578299bd462f9e6c93d6e5a185eab` | `installer_img_feasibility` | A | committed |
 | `AGENTS.md` | `e413b908f3e41983254e8817c244c14a661e8e3752d502a51b5e3e85de99eef0` | `2b97b16c6d83ba8732a1d95c734f182a1c111ce4d8dea563f1acf37174f585d9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `ARCHITECTURE.md` | `ad4d38084990bed9f4b9e388d6242ab40de7aaeb928f0d8f7caf058cf6aba2fd` | `ec25cb521022cfcd6b0090af93b4e1b35671d58338c6f9e39513e3151214a1a9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `CLAUDE.md` | `75089cbe47759eb35cc730db7adf9c7c4385ff8b1a60b8a429f8f547d735d39f` | `c83fdb02f0fb9c4de0bed9ea5d35ec72be2893cbf5d0ff816db9c500c6deadc3` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |

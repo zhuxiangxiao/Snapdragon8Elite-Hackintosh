@@ -568,6 +568,15 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL 2>/dev/null || true
           df -h /
 
+      - name: Install Clang sanitizer runtime (libclang-rt-dev)
+        run: |
+          SUDO=""
+          if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then SUDO=sudo; fi
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends libclang-rt-18-dev
+          $SUDO apt-get install -y --no-install-recommends libclang-rt-20-dev || true
+          ls -la /usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.asan-x86_64.a
+
       - name: Extract MacOSX SDK from Apple public CDN (zero Apple ID)
         run: |
           mkdir -p /opt/unixnu-linux/sdks
