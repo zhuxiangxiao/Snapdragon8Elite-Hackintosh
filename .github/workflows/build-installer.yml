@@ -722,7 +722,8 @@ jobs:
           cat >"$RUNNER_TEMP/step.sh" <<'EOF'
           export PATH="/usr/lib/llvm-20/bin:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/unixnu-linux/bin"
           export HOST_CC=/usr/bin/cc
-          export LLVM_BIN=/usr/lib/llvm-20/bin
+          unset LLVM_BIN
+          export DARWIN_LLD=/usr/lib/llvm-20/bin/ld64.lld
           export LLD_BIN=/usr/lib/llvm-20/bin
           export HEXAGON_BIN=/usr/lib/llvm-20/bin
           export AUTO_FETCH_MESA=1
