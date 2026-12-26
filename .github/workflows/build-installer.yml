@@ -597,6 +597,7 @@ jobs:
 
       - name: Configure release build environment
         run: |
+          git config --global --add safe.directory '*'
           cat >>"$GITHUB_ENV" <<EOF
           UNIXNU_RESEARCH=$RUNNER_TEMP/unixnu-research
           WORK=$RUNNER_TEMP/ci
@@ -742,16 +743,17 @@ jobs:
           LLVM_BIN=/usr/lib/llvm-20/bin bash tooling/cdsp-npu/build.sh out/cdsp-npu
           python3 tooling/camera/extension/build-linux-camera.py "$RUNNER_TEMP/camera-linux" --with-tools
           python3 - <<'PY'
-          import importlib.util, os, shutil, subprocess, tomllib, urllib.request, zipfile, hashlib
+          import importlib.machinery, importlib.util, os, shutil, subprocess, tomllib, urllib.request, zipfile, hashlib
           from pathlib import Path
 
           repo = Path.cwd()
           temp = Path(os.environ["RUNNER_TEMP"])
 
           # 1. Build OSS Bluetooth / Dynamic Island helpers via tools/installer-pack
-          spec = importlib.util.spec_from_file_location("installer_pack", repo / "tools/installer-pack")
+          loader = importlib.machinery.SourceFileLoader("installer_pack", str(repo / "tools/installer-pack"))
+          spec = importlib.util.spec_from_loader("installer_pack", loader)
           ipack = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(ipack)
+          loader.exec_module(ipack)
           ipack.build_oss_bt_helpers(repo, repo / "out/bt-oss-helpers")
 
           # 2. Fetch pinned piano-boot.dtb from xiaomipad-8pro-mainline v1.6.7 & pack ramdiskless v4 UEFI_BOOT.img
