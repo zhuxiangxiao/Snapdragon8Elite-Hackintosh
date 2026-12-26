@@ -1008,7 +1008,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `.agents/skills/piano-linux-build/SKILL.md` | `8585c7bb30b475476b08c0fb36dc27f9d4ca21633f8ee3c166d82998fcc3896d` | `7fcedfdff7977b29a6d75303e1839febc1a3f92dda4080fbf1abc0fcfd20f9f8` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `.github/workflows/build-artifacts.yml` | `a4ede25ee0008d6bb18e5db686987c7ad1f682cd706181b07bacd0728105e1f6` | `f9d6419cf42d79a4659a9a384682876cb21f59221c80fe8a4a03b8e8c7972338` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
 | `.github/workflows/build-container.yml` | `null` (new) | `2ba237de218a06066c1b6f1fb1290488fb5195ccc5606fb6b193bf9924bbdbc4` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
-| `.github/workflows/build-installer.yml` | `null` (new) | `bf4507d261a697cd1ddeec2585cc4668b7494902ee2f336631d6c88cb73d15c8` | `installer_img_feasibility` | A | committed |
+| `.github/workflows/build-installer.yml` | `null` (new) | `9602255bab82177bb8d72c7a991c11ff5aee90ea757810da0dffc739b6f34e74` | `installer_img_feasibility` | A | committed |
 | `AGENTS.md` | `e413b908f3e41983254e8817c244c14a661e8e3752d502a51b5e3e85de99eef0` | `2b97b16c6d83ba8732a1d95c734f182a1c111ce4d8dea563f1acf37174f585d9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `ARCHITECTURE.md` | `ad4d38084990bed9f4b9e388d6242ab40de7aaeb928f0d8f7caf058cf6aba2fd` | `ec25cb521022cfcd6b0090af93b4e1b35671d58338c6f9e39513e3151214a1a9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `CLAUDE.md` | `75089cbe47759eb35cc730db7adf9c7c4385ff8b1a60b8a429f8f547d735d39f` | `c83fdb02f0fb9c4de0bed9ea5d35ec72be2893cbf5d0ff816db9c500c6deadc3` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
@@ -1250,7 +1250,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `tooling/persist/build-esp.py` | `a9a014881254e5087e0cdde825a551b121331aa99180aa74f65ff9ad394b6e48` | `aa715424b410874e92cb2f6c3b492eaf964e820d1d344812d3d3c8d287be662c` | `public-main` | A | committed |
 | `tooling/persist/common.py` | `76f66d150f06c7549349fcba5d41c8810391c56b70b62c477227bf923b1538aa` | `27242a29898f4af36cc7f053ffe1920b9f28405c75a9664c3b6789631e83151e` | `public-main` | A | committed |
 | `tooling/persist/firmware.py` | `0b37a620e7b9d536ccb6c5f5290f4e13249ed409d014bb19ff050246bffe0f01` | `06d73723f62b59c23543eb66fe1be882658f9d729102c3145e4a991a64b8e869` | `installer_img_feasibility` | A | committed |
-| `tooling/persist/maint-session.py` | `15312d135f8bf29c557fa9db897a8a539795915c17f64ab16963d7e5f907462c` | `6ceeb90b2b97d248b733565add7abddb72161e2d2413a415439b6bef3e78fb59` | `public-main` | A | committed |
+| `tooling/persist/maint-session.py` | `15312d135f8bf29c557fa9db897a8a539795915c17f64ab16963d7e5f907462c` | `61c22fbd7d6f1da28b68132b75a7879b12288971731a2c0dbf55a574c248fa08` | `public-main` | A | committed |
 | `tooling/persist/test-data-store.py` | `4b8c122d3de81a1c61fc6d3f888313499f3ba14e0a9cb7a3b2f56a8fd274bfce` | `57076eaab414c17ed15da8e382cc19155f3c432acc34f9ac1b813de230832ef3` | `public-main` | A | committed |
 | `tooling/repro/fetch-ipsw.py` | `bf722f9ac2ba30bfcf1a587bf62ac1a2fb25a7b6b1dd925649e634a11dde4ac4` | `436c86816e6280ab3af1e9d77613c1856a54c7d52fb5f8749d97a81786dc9b6c` | `public-main` | A | committed |
 | `tooling/repro/pins.json` | `b6a16d2b367992e821d3c717c5327f98ece20d358c5cc04e50e56a0f26897f36` | `66d0987f78ed3942191532945f3c88d49a32e4c7b866227ae33f99f1e1668414` | `public-main` | A | committed |

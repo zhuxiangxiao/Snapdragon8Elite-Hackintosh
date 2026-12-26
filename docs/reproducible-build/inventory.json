@@ -18,7 +18,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "bf4507d261a697cd1ddeec2585cc4668b7494902ee2f336631d6c88cb73d15c8",
+      "new_sha256": "9602255bab82177bb8d72c7a991c11ff5aee90ea757810da0dffc739b6f34e74",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1662,7 +1662,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "bf4507d261a697cd1ddeec2585cc4668b7494902ee2f336631d6c88cb73d15c8",
+      "new_sha256": "9602255bab82177bb8d72c7a991c11ff5aee90ea757810da0dffc739b6f34e74",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -3598,7 +3598,7 @@
     {
       "path": "tooling/persist/maint-session.py",
       "old_sha256": "15312d135f8bf29c557fa9db897a8a539795915c17f64ab16963d7e5f907462c",
-      "new_sha256": "6ceeb90b2b97d248b733565add7abddb72161e2d2413a415439b6bef3e78fb59",
+      "new_sha256": "61c22fbd7d6f1da28b68132b75a7879b12288971731a2c0dbf55a574c248fa08",
       "source": "public-main",
       "class": "A",
       "status": "committed"

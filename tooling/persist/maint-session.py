@@ -189,12 +189,23 @@ PART_KEYS = {'linux_rootfs': 'rootfs', 'linux_data': 'linux_data', 'esp': 'esp'}
 ESP_BACKUP = 'linux_rootfs-tail-esp'
 
 
+def _set_nocache(fd):
+    """Bypass or drop OS page cache before read-back (F_NOCACHE on macOS, POSIX_FADV_DONTNEED on Linux)."""
+    if (f_nocache := getattr(fcntl, 'F_NOCACHE', None)) is not None:
+        fcntl.fcntl(fd, f_nocache, 1)
+    elif hasattr(os, 'posix_fadvise') and hasattr(os, 'POSIX_FADV_DONTNEED'):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
 def read_nocache(path, digest=None):
     """A file's bytes in 4 MiB chunks, read with the page cache off (F_NOCACHE): the backup as stored, not the bytes just written.
     DIGEST (a hashlib object) is fed them."""
     fd = os.open(path, os.O_RDONLY)
     try:
-        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+        _set_nocache(fd)
         while chunk := os.read(fd, 4 * MiB):
             if digest is not None:
                 digest.update(chunk)
@@ -675,7 +686,7 @@ class Session:
         h = hashlib.sha256()
         fd = os.open(path, os.O_RDONLY)
         try:
-            fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+            _set_nocache(fd)
             while chunk := os.read(fd, 4 * MiB):
                 h.update(chunk)
         finally:
@@ -2904,7 +2915,7 @@ def range_sha_nocache(path, at, length):
     h, left = hashlib.sha256(), length
     fd = os.open(path, os.O_RDONLY)
     try:
-        fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+        _set_nocache(fd)
         os.lseek(fd, at, os.SEEK_SET)
         while left:
             chunk = os.read(fd, min(4 * MiB, left))

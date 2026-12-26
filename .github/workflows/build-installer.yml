@@ -654,6 +654,22 @@ jobs:
           rm -f "$VMA2_DIR/kernelcache.release.vma2"
           export IOMFB_ABI_REFERENCE_KC="$VMA2_DIR/kc273-vma2.bin"
 
+          # Stage pinned v1.1.0 OSS Linux boot DTB -> out/inputs/piano-boot.dtb (required by PianoA830 & PianoThermal)
+          V110_DIR=$(mktemp -d "$RUNNER_TEMP/piano-v110.XXXXXX")
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+            -o "$V110_DIR/v1.1.0-boot.zip" \
+            "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/v1.1.0/piano-ubuntu-v1.1.0-boot.zip"
+          python3 - "$V110_DIR" <<'PY'
+          import pathlib, sys, zipfile
+          d = pathlib.Path(sys.argv[1])
+          with zipfile.ZipFile(d / "v1.1.0-boot.zip") as zf:
+              (d / "boot-ram-maintenance.img").write_bytes(zf.read("boot/boot-ram-maintenance.img"))
+          PY
+          mkdir -p out/inputs
+          python3 tooling/repro/boot-dtb.py "$V110_DIR/boot-ram-maintenance.img" out/inputs/piano-boot.dtb
+          python3 tooling/repro/boot-dtb.py --check out/inputs/piano-boot.dtb
+          rm -rf "$V110_DIR"
+
           mkdir -p "$OUT" out/k27 out/k273
           bash tooling/ci/with-kernelcache.sh bash -c '
             set -euo pipefail
@@ -695,6 +711,10 @@ jobs:
           export LLVM_BIN=/usr/lib/llvm-20/bin
           export LLD_BIN=/usr/lib/llvm-20/bin
           export HEXAGON_BIN=/usr/lib/llvm-20/bin
+          export AUTO_FETCH_MESA=1
+          export MESA_SRC="$RUNNER_TEMP/mesa"
+          export MESA_BLD="$RUNNER_TEMP/build-mesa-arm64e"
+          export RUST_TARGET_DIR="$RUNNER_TEMP/build-rust-target"
           bash metal-v2/build-bundle-f1-a830-debian.sh
           bash tooling/native/piano-status/build-piano-status.sh
           bash tooling/cdsp-npu/build.sh out/cdsp-npu
