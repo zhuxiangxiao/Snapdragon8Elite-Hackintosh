@@ -127,17 +127,14 @@ void testConcurrentFlipAndDpStress() {
   std::atomic<bool> stop{false};
 
   std::thread flipThread([&]() {
-    bool hwCursor = false;
     while (!stop.load(std::memory_order_acquire)) {
       if (c.flipCanUseHwCursor()) {
-        hwCursor = true;
+        // Hard invariant: while flip holds flipClaiming for HW cursor, DP never holds the cursor pipe.
+        assert(!c.dpHoldsCursorPipe());
         c.flipObserveCommit(false, true, false);
       } else {
-        hwCursor = false;
         c.flipObserveCommit(true, false, false);
       }
-      // Hard invariant: never actively drive HW cursor while DP holds cursor pipe.
-      assert(!(hwCursor && c.dpHoldsCursorPipe()));
     }
   });
 
