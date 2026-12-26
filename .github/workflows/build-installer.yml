@@ -568,7 +568,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL 2>/dev/null || true
           df -h /
 
-      - name: Install Clang sanitizer runtime (libclang-rt-dev)
+      - name: Install Clang sanitizer runtime & Meson >= 1.4
         run: |
           SUDO=""
           if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then SUDO=sudo; fi
@@ -576,6 +576,11 @@ jobs:
           $SUDO apt-get install -y --no-install-recommends libclang-rt-18-dev
           $SUDO apt-get install -y --no-install-recommends libclang-rt-20-dev || true
           ls -la /usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.asan-x86_64.a
+          if ! python3 -c 'import subprocess, sys; v=tuple(int(x) for x in subprocess.check_output(["meson","--version"],text=True).strip().split(".")[:2]); sys.exit(0 if v >= (1,4) else 1)' 2>/dev/null; then
+            $SUDO apt-get install -y --no-install-recommends python3-pip
+            $SUDO python3 -m pip install --no-cache-dir --break-system-packages 'meson>=1.7,<2'
+          fi
+          python3 -c 'import subprocess, sys; s=subprocess.check_output(["meson","--version"],text=True).strip(); v=tuple(int(x) for x in s.split(".")[:2]); assert v >= (1,4), s; print("meson:", s)'
 
       - name: Extract MacOSX SDK from Apple public CDN (zero Apple ID)
         run: |
@@ -727,7 +732,7 @@ jobs:
           bash metal-v2/build-bundle-f1-a830-debian.sh
           bash tooling/native/piano-status/build-piano-status.sh
           bash tooling/cdsp-npu/build.sh out/cdsp-npu
-          python3 tooling/camera/extension/build-linux-camera.py out/camera-linux --with-tools
+          python3 tooling/camera/extension/build-linux-camera.py "$RUNNER_TEMP/camera-linux" --with-tools
           python3 - <<'PY'
           import importlib.util, os, shutil, subprocess, tomllib, urllib.request, zipfile, hashlib
           from pathlib import Path
@@ -788,7 +793,7 @@ jobs:
             --selector out/selector/selector.bin \
             --status-app out/piano-status/PianoStatus.app \
             --cdsp-npu-dir out/cdsp-npu \
-            --camera-pkg out/camera-linux \
+            --camera-pkg "$RUNNER_TEMP/camera-linux" \
             --bt-helpers-dir out/bt-oss-helpers \
             --out-dir "$RUNNER_TEMP/release/bundle" \
             --release-tar "$RUNNER_TEMP/release/piano-macos-release.tar.zst" | tee "$RUNNER_TEMP/release/pack-report.json"

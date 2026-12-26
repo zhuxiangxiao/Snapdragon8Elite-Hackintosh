@@ -18,7 +18,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "5be2cd012979674a8f6f7d6c5e3b66ad483578299bd462f9e6c93d6e5a185eab",
+      "new_sha256": "11c22ead4963acbb312e7a2aa051ca04a062375baf74f1f3880139a4d6ed6634",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1662,7 +1662,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "5be2cd012979674a8f6f7d6c5e3b66ad483578299bd462f9e6c93d6e5a185eab",
+      "new_sha256": "11c22ead4963acbb312e7a2aa051ca04a062375baf74f1f3880139a4d6ed6634",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -3022,7 +3022,7 @@
     {
       "path": "tooling/k27/build-native-piano-dwc3.sh",
       "old_sha256": "38c91bcb289231f90cd62051444112e3aa909f4586155bf7393898005bf6a26d",
-      "new_sha256": "bd8aff40a8ccf16513ca99276c31a358cf2eb00eddc5c9bedcde71d250dc958f",
+      "new_sha256": "6a9989eac6666d85df51fc4ca099c4db7578f2fdcb960cefd0e1401697cdeb99",
       "source": "f4b02c7975877f9825035b59d6962baa53d8e4a0",
       "class": "A",
       "status": "committed"
