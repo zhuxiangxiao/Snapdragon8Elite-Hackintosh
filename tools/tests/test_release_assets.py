@@ -646,6 +646,19 @@ class TestReleaseAssetsM4(unittest.TestCase):
                 self.assertTrue(any(bad_rel in h for h in hits), f"{bad_rel} not flagged: {hits}")
                 bad_p.unlink()
 
+            # First-party compiled kext object Fs19xx.o must not be flagged as firmware
+            fs19xx_obj = bundle / "native-kexts/PianoAudio/Fs19xx.o"
+            existed_dir = fs19xx_obj.parent.exists()
+            fs19xx_obj.parent.mkdir(parents=True, exist_ok=True)
+            fs19xx_obj.write_bytes(b"OBJ")
+            self.assertEqual(installer_pack.scan_forbidden_blobs(bundle), [])
+            fs19xx_obj.unlink()
+            if not existed_dir:
+                try:
+                    fs19xx_obj.parent.rmdir()
+                except OSError:
+                    pass
+
             # Optional .tar.zst when zstd is installed
             if shutil.which("zstd"):
                 tar_zst = root / "release.tar.zst"

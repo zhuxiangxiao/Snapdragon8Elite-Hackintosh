@@ -1008,7 +1008,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `.agents/skills/piano-linux-build/SKILL.md` | `8585c7bb30b475476b08c0fb36dc27f9d4ca21633f8ee3c166d82998fcc3896d` | `7fcedfdff7977b29a6d75303e1839febc1a3f92dda4080fbf1abc0fcfd20f9f8` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `.github/workflows/build-artifacts.yml` | `a4ede25ee0008d6bb18e5db686987c7ad1f682cd706181b07bacd0728105e1f6` | `f9d6419cf42d79a4659a9a384682876cb21f59221c80fe8a4a03b8e8c7972338` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
 | `.github/workflows/build-container.yml` | `null` (new) | `2ba237de218a06066c1b6f1fb1290488fb5195ccc5606fb6b193bf9924bbdbc4` | `first-party Linux bootstrap & CI artifact pipeline` | A | committed |
-| `.github/workflows/build-installer.yml` | `null` (new) | `35b1c8f3b64169b1db514cc3824eb59579734570239e593860892ab4d10e4058` | `installer_img_feasibility` | A | committed |
+| `.github/workflows/build-installer.yml` | `null` (new) | `71cc63dcd6164e6d5ec57f4cdf739208de359897b4cdbb71f21b9b01be878865` | `installer_img_feasibility` | A | committed |
 | `AGENTS.md` | `e413b908f3e41983254e8817c244c14a661e8e3752d502a51b5e3e85de99eef0` | `2b97b16c6d83ba8732a1d95c734f182a1c111ce4d8dea563f1acf37174f585d9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `ARCHITECTURE.md` | `ad4d38084990bed9f4b9e388d6242ab40de7aaeb928f0d8f7caf058cf6aba2fd` | `ec25cb521022cfcd6b0090af93b4e1b35671d58338c6f9e39513e3151214a1a9` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `CLAUDE.md` | `75089cbe47759eb35cc730db7adf9c7c4385ff8b1a60b8a429f8f547d735d39f` | `c83fdb02f0fb9c4de0bed9ea5d35ec72be2893cbf5d0ff816db9c500c6deadc3` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
@@ -1275,7 +1275,7 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `tools/doctor.sh` | `cf1d95c8ad75cae42db1f71ed940ebf25d1ad6eb37d75207c77c762357ea1a19` | `488c2e0350f056513d53000d27285b5b731c5a3bbcc9a25474bf9bf13802f202` | `public-main` | A | committed |
 | `tools/gen-identity.py` | `34972c5ac14c3788d975700a2589e3c1854028aca755e4123635f266b46af63f` | `2b14a158c8c9134bc95d1a029a8b4b897e117c348aea1b481d868e0e845b29d4` | `feat/linux-build-and-ci` | A | committed |
 | `tools/installer-build` | `null` (new) | `487e8683af24845c034d369b87f7210fe750282b25afda7ebb31a2f9a658b7ff` | `installer_img_feasibility` | A | committed |
-| `tools/installer-pack` | `null` (new) | `c02724af81fa62d758d38dd8d6a1f51fd1f1f30f81febc484db7d4d95e71c642` | `installer_img_feasibility` | A | committed |
+| `tools/installer-pack` | `null` (new) | `c4af6d7bddff5547ad28c6ea836dbdff9f09348e1a87946f30df01f6f7b632ed` | `installer_img_feasibility` | A | committed |
 | `tools/live-regression-probe.sh` | `5e8db3abe687efbed1cbbb7c12f63dbf4383c1b3c9fa4a649f332dd3f749ac87` | `05088f88ed3e816aa927c51ba7cdbf5edc6015f0fd679e59b7da05cd8fbfe25f` | `installer_img_feasibility` | A | committed |
 | `tools/repro-check.py` | `2e1252fd1fb957cbd2638120826ef53a917308f59f2b51b5b67d7272c6c0388e` | `277f8fc6842e01f57a090fa7c7d6bc2ac2cf2286bb07dda40dad97bc19dcc423` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `tools/tests/test_adt_boot_gate.py` | `e49abed7037cdff5495a7fa02ecfdb35e9179423fa49fddef747a16cec727ef8` | `99944680ffaed940006242975c5553c4e2dbda9a861dabbf58223a7ef3b3faa8` | `public-main` | A | committed |
@@ -1299,6 +1299,6 @@ Linux 全链路和设备验证仍须使用相应构建产物的独立清单。
 | `tools/tests/test_oss_ecosystem_defaults.py` | `b5f331a4fd36dee04fc560842e9176e9115eb27bf5d96f8f1f17284c8b4abd49` | `7842aba86482f22976322c00ba8c006a38911cd15b87a899dd24eb4739638f8c` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_oss_parity.py` | `null` (new) | `a152f34530fff389eac200f750872594bf820a26eabdcb0efac1c2be63898d61` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |
 | `tools/tests/test_profile_and_userland.py` | `d07777e88ba3b47d1d2b8d390176d7c7e71886f137b7d8ab707b007d4d0472a9` | `984dbc2052c26b2b6baaa2ae3f8dc0442c6f16d3d47f016a6de222bce3c56b0b` | `installer_img_feasibility` | A | committed |
-| `tools/tests/test_release_assets.py` | `null` (new) | `835b911bff22eed8c57deb60a9ae0d70026f1e278bb3fb2ebd8a93165be7ecfb` | `installer_img_feasibility` | A | committed |
+| `tools/tests/test_release_assets.py` | `null` (new) | `43f7f172a3b3fef8075f3498d4d37d2523820713d02cf765a82e738e34f80ef2` | `installer_img_feasibility` | A | committed |
 | `tools/tests/test_vm_kva_policy.py` | `e33d4620ba8030399cc49ab58246a51b8374aa38701c8c8310d7a440a0d8edf8` | `af901b32766ad917a570517e614f1311f8bfb29f746a9c4e18d6c04cb5d61299` | `public-main` | A | committed |
 | `tools/windows/ram_boot.ps1` | `4f4dd8c9c477d856eab73825f6754112fe41c97c4081acbeceef6128d9958b1d` | `0ce74c3f10969db9098397088a7edcb56ac81c86dd5a83aab2e7d73812aa0b28` | `f4b02c7975877f9825035b59d6962baa53d8e4a0` | A | committed |

@@ -18,7 +18,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "35b1c8f3b64169b1db514cc3824eb59579734570239e593860892ab4d10e4058",
+      "new_sha256": "71cc63dcd6164e6d5ec57f4cdf739208de359897b4cdbb71f21b9b01be878865",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -1662,7 +1662,7 @@
     {
       "path": ".github/workflows/build-installer.yml",
       "old_sha256": null,
-      "new_sha256": "35b1c8f3b64169b1db514cc3824eb59579734570239e593860892ab4d10e4058",
+      "new_sha256": "71cc63dcd6164e6d5ec57f4cdf739208de359897b4cdbb71f21b9b01be878865",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -3798,7 +3798,7 @@
     {
       "path": "tools/installer-pack",
       "old_sha256": null,
-      "new_sha256": "c02724af81fa62d758d38dd8d6a1f51fd1f1f30f81febc484db7d4d95e71c642",
+      "new_sha256": "c4af6d7bddff5547ad28c6ea836dbdff9f09348e1a87946f30df01f6f7b632ed",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"
@@ -3990,7 +3990,7 @@
     {
       "path": "tools/tests/test_release_assets.py",
       "old_sha256": null,
-      "new_sha256": "835b911bff22eed8c57deb60a9ae0d70026f1e278bb3fb2ebd8a93165be7ecfb",
+      "new_sha256": "43f7f172a3b3fef8075f3498d4d37d2523820713d02cf765a82e738e34f80ef2",
       "source": "installer_img_feasibility",
       "class": "A",
       "status": "committed"

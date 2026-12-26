@@ -82,7 +82,7 @@ FORBIDDEN_GLOBS = (
     "MCU_Upgrade*",
     "gen80000_*",
     "vpu35_*",
-    "fs19xx*",
+    "fs19xx*.fsm",
     "bdwlan*",
     "fastrpc_shell*",
     "libc++.so*",

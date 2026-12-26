@@ -573,7 +573,7 @@ jobs:
           SUDO=""
           if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then SUDO=sudo; fi
           $SUDO apt-get update
-          $SUDO apt-get install -y --no-install-recommends libclang-rt-18-dev gnupg
+          $SUDO apt-get install -y --no-install-recommends libclang-rt-18-dev gnupg zstd
           $SUDO apt-get install -y --no-install-recommends libclang-rt-20-dev || true
           ls -la /usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.asan-x86_64.a
           if ! python3 -c 'import subprocess, sys; v=tuple(int(x) for x in subprocess.check_output(["meson","--version"],text=True).strip().split(".")[:2]); sys.exit(0 if v >= (1,4) else 1)' 2>/dev/null; then
