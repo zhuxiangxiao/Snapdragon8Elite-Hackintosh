@@ -568,12 +568,12 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL 2>/dev/null || true
           df -h /
 
-      - name: Install Clang sanitizer runtime & Meson >= 1.4
+      - name: Install Clang sanitizer runtime, Meson >= 1.4, and lld-24
         run: |
           SUDO=""
           if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then SUDO=sudo; fi
           $SUDO apt-get update
-          $SUDO apt-get install -y --no-install-recommends libclang-rt-18-dev
+          $SUDO apt-get install -y --no-install-recommends libclang-rt-18-dev gnupg
           $SUDO apt-get install -y --no-install-recommends libclang-rt-20-dev || true
           ls -la /usr/lib/llvm-18/lib/clang/18/lib/linux/libclang_rt.asan-x86_64.a
           if ! python3 -c 'import subprocess, sys; v=tuple(int(x) for x in subprocess.check_output(["meson","--version"],text=True).strip().split(".")[:2]); sys.exit(0 if v >= (1,4) else 1)' 2>/dev/null; then
@@ -581,6 +581,13 @@ jobs:
             $SUDO python3 -m pip install --no-cache-dir --break-system-packages 'meson>=1.7,<2'
           fi
           python3 -c 'import subprocess, sys; s=subprocess.check_output(["meson","--version"],text=True).strip(); v=tuple(int(x) for x in s.split(".")[:2]); assert v >= (1,4), s; print("meson:", s)'
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | $SUDO gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble main" \
+            | $SUDO tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends lld-24
+          ld64.lld-24 --version
 
       - name: Extract MacOSX SDK from Apple public CDN (zero Apple ID)
         run: |
@@ -723,7 +730,7 @@ jobs:
           export PATH="/usr/lib/llvm-20/bin:/opt/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/unixnu-linux/bin"
           export HOST_CC=/usr/bin/cc
           unset LLVM_BIN
-          export DARWIN_LLD=/usr/lib/llvm-20/bin/ld64.lld
+          export DARWIN_LLD="$(command -v ld64.lld-24)"
           export LLD_BIN=/usr/lib/llvm-20/bin
           export HEXAGON_BIN=/usr/lib/llvm-20/bin
           export AUTO_FETCH_MESA=1
